@@ -246,6 +246,26 @@ body {
   gap: 6px;
 }
 
+.empty-advanced {
+  margin-top: 4px;
+}
+
+.empty-advanced summary {
+  cursor: pointer;
+  width: fit-content;
+}
+
+.empty-advanced[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.channel-error {
+  margin: 0;
+  grid-column: 2;
+}
+
 /* --- feed view --- */
 
 .feed-view {
@@ -661,15 +681,10 @@ body {
 }
 
 .member-url {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  flex-wrap: wrap;
+  margin: 0;
 }
 
 .member-url .feed-url {
-  flex: 1;
-  min-width: 0;
   font-size: 0.74rem;
   word-break: break-all;
 }

@@ -6,14 +6,9 @@ export const MAX_MEMBER_CARD_BYTES = 4096;
 export const MAX_MEMBER_NAME_LEN = 128;
 export const MAX_MEMBER_COUNT = 64; // bound roster size per feed
 
-// Retention. Posts are deleted this long after creation; a feed with no posts
-// left and no activity for this long is purged along with its DO storage.
-export const POST_TTL_SEC = 30 * 86_400;
-export const FEED_IDLE_SEC = 30 * 86_400;
 // `last_used_at` is rewritten at most this often so an active feed costs one
 // row write per hour, not one per request.
 export const TOUCH_THROTTLE_SEC = 3600;
-export const ALARM_PERIOD_MS = 24 * 3600 * 1000;
 
 // R2 key for a post body. Bodies are the only thing in the bucket.
 export function slotKey(feedId: string, slotId: string): string {

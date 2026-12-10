@@ -1,7 +1,8 @@
 // localStorage persistence. The wire/crypto interop with the CLI is fixed by the
 // feed protocol; these local shapes simply mirror the CLI's identity.json /
 // feeds.json / known_peers.json for readability. NOTE (accepted tradeoff): the
-// Ed25519 seed (sig_priv) and the relay secret live here in plaintext, readable
+// Ed25519 seed (sig_priv), the channel keys and the relay secret live here in
+// plaintext (the channel password itself is never stored), readable
 // by any script on this origin — the same trust model as the CLI's
 // ~/.config/nomnom files. The app ships a strict CSP and no third-party scripts.
 // File payloads are NEVER persisted (they stay in memory during a transfer).
@@ -12,7 +13,7 @@ const K = {
   identity: "nomnom:identity",
   relay: "nomnom:relay",
   channel: "nomnom:channel",
-  // Legacy multi-feed keys; read once for migration, cleared on reset.
+  // Legacy multi-feed keys; no longer read, cleared on reset.
   feeds: "nomnom:feeds",
   lastSelectedFeed: "nomnom:lastSelectedFeed",
   peers: "nomnom:peers",
@@ -62,19 +63,23 @@ function isFeedIdentity(id: unknown): id is Identity {
 /** Tolerant feed shape check: requires the wire fields, leaves `auto_save`
  * optional so feeds saved before the toggle existed load cleanly.
  *
- * `last_seq` is required on purpose. A channel persisted by the pre-seq relay
- * protocol (it has `last_post_ts` / `expires_at` instead) points at a feed
- * that no longer exists on the relay; loading it would only spin the socket
- * backoff forever. Rejecting it drops the user to the bootstrap pane, where
- * re-joining is one paste. */
+ * The key fields are required on purpose. A channel persisted before
+ * passwords (it has `feed_token` / `url` instead) points at a feed the relay
+ * can no longer serve; loading it would only earn 401s. Rejecting it drops the
+ * user to the bootstrap pane, where joining is one password. */
+const HEX_KEY = /^[0-9a-f]{64}$/;
+
 function isFeed(f: unknown): f is Omit<Feed, "auto_save"> & { auto_save?: boolean } {
   if (!f || typeof f !== "object") return false;
   const x = f as Feed;
   return (
     typeof x.name === "string" &&
     typeof x.feed_id === "string" &&
-    typeof x.feed_token === "string" &&
-    typeof x.url === "string" &&
+    typeof x.relay_url === "string" &&
+    typeof x.auth_key === "string" &&
+    HEX_KEY.test(x.auth_key) &&
+    typeof x.feed_key === "string" &&
+    HEX_KEY.test(x.feed_key) &&
     typeof x.member_id === "string" &&
     typeof x.joined_at === "number" &&
     typeof x.last_seq === "number"
@@ -95,19 +100,12 @@ export const persistence = {
   loadRelay: (): RelayConfig | null => read<RelayConfig>(K.relay),
   saveRelay: (cfg: RelayConfig): void => write(K.relay, cfg),
 
-  // The single channel = one stored Feed. New installs use `nomnom:channel`;
-  // older multi-feed installs are migrated by taking the first valid feed out
-  // of the legacy `nomnom:feeds` array.
+  // The single channel = one stored Feed under `nomnom:channel`. (The legacy
+  // multi-feed `nomnom:feeds` array only ever held URL-token feeds, which no
+  // relay serves any more, so it is no longer read; reset still clears it.)
   loadChannel: (): Feed | null => {
     const direct = read<unknown>(K.channel);
-    if (isFeed(direct)) return withAutoSave(direct);
-    const legacy = read<{ feeds?: unknown }>(K.feeds);
-    if (legacy && Array.isArray(legacy.feeds)) {
-      for (const raw of legacy.feeds) {
-        if (isFeed(raw)) return withAutoSave(raw);
-      }
-    }
-    return null;
+    return isFeed(direct) ? withAutoSave(direct) : null;
   },
   saveChannel: (feed: Feed | null): void => {
     if (feed === null) {

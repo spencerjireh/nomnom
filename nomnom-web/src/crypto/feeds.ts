@@ -2,9 +2,9 @@
 // feed_open and their helpers. A transfer sealed in the browser must open on a
 // CLI Mac and vice-versa, so every byte here is fixed by the CLI.
 //
-// The user-facing credential is the URL token (host/f/<token>). Every member
-// derives the same symmetric feed key from it via HKDF; the Worker authenticates
-// requests with an HMAC keyed by that same key. Sender authenticity is separate:
+// Every device derives the same symmetric feed key from the channel password
+// (channel.ts). The relay never sees it: requests are authenticated with a
+// separate auth key. Sender authenticity is separate again:
 // each post carries an Ed25519 signature over a transcript that binds the feed,
 // the sender, the file metadata, and the AEAD nonce (so a signature can't be
 // replayed against different ciphertext).
@@ -14,11 +14,9 @@ import {
   FEED_NONCE_LEN,
   FEED_MAC_LEN,
   FEED_HEADER_LEN,
-  FEED_KEY_SALT,
   FEED_ENC_INFO,
   FEED_MAC_INFO,
   FEED_SIG_DOMAIN,
-  FEED_TOKEN_RE,
 } from "./constants";
 import { hkdf } from "./hkdf";
 import { hmacSha256, sha256, timingSafeEqual } from "./primitives";
@@ -43,29 +41,6 @@ export interface FeedHeader {
   sig: string; // Ed25519 signature over the transcript, hex
 }
 
-/** Decode URL-safe base64, tolerating missing padding (mirrors the CLI). */
-export function b64urlDecodeLoose(s: string): Uint8Array {
-  const t = s.trim().replace(/-/g, "+").replace(/_/g, "/");
-  const pad = (4 - (t.length % 4)) % 4;
-  const bin = atob(t + "=".repeat(pad));
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-/**
- * Derive the 32-byte feed key from the URL token. HKDF-SHA256 with
- * salt=`nomnom-feed-v1`, ikm=raw bytes of the token, info=the token string.
- */
-export function feedKeyFromToken(token: string): Uint8Array {
-  if (!token) throw new Error("feed token must not be empty");
-  if (!FEED_TOKEN_RE.test(token)) {
-    throw new Error("feed token must be 8-32 url-safe base64 chars");
-  }
-  const ikm = b64urlDecodeLoose(token);
-  return hkdf(FEED_KEY_SALT, ikm, enc.encode(token), 32);
-}
-
 /** Derive (encKey, macKey) from the feed key via HKDF-Expand. */
 export function feedSubkeys(feedKey: Uint8Array): { encKey: Uint8Array; macKey: Uint8Array } {
   return {
@@ -74,14 +49,14 @@ export function feedSubkeys(feedKey: Uint8Array): { encKey: Uint8Array; macKey: 
   };
 }
 
-/** Per-request signature for /feeds/:id/* endpoints (keyed by the feed key). */
+/** Per-request signature for /feeds/:id/* endpoints (keyed by the auth key). */
 export function feedRequestMac(
-  feedKey: Uint8Array,
+  authKey: Uint8Array,
   method: string,
   path: string,
   ts: number,
 ): string {
-  return bytesToHexDigest(hmacSha256(feedKey, enc.encode(`${method}\n${path}\n${ts}`)));
+  return bytesToHexDigest(hmacSha256(authKey, enc.encode(`${method}\n${path}\n${ts}`)));
 }
 
 function u64be(n: number): Uint8Array {

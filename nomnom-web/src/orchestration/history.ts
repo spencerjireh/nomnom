@@ -45,13 +45,12 @@ export interface HistoryResult {
 export async function runHistory(p: HistoryParams): Promise<HistoryResult> {
   const ctx = p.ctx ?? feedContext(p.feed, p.identity);
 
-  // Resolve sender names from the roster. Plain listMembers (no TOFU) — first-
-  // contact prompts are owned by the live watch's roster loop, so the rebuild
-  // never blocks delivery on a modal (mirrors receive.ts). Best-effort: fall
-  // back to the cached roster if the relay is unreachable.
+  // Resolve sender names from the roster. Plain listMembers: pinning new
+  // devices is owned by the live watch. Best-effort: fall back to the cached
+  // roster if the relay is unreachable.
   let roster: Member[] = ctx.feed.members_cache ?? [];
   try {
-    roster = await ctx.client.listMembers(ctx.feed.feed_id, ctx.feedKey, { signal: p.signal });
+    roster = await ctx.client.listMembers(ctx.feed.feed_id, ctx.authKey, { signal: p.signal });
   } catch {
     if (p.signal.aborted) return { rows: [], maxCursor: p.feed.last_seq };
     // keep the cached roster
@@ -59,7 +58,7 @@ export async function runHistory(p: HistoryParams): Promise<HistoryResult> {
 
   let slots;
   try {
-    slots = await ctx.client.listSlots(ctx.feed.feed_id, ctx.feedKey, {
+    slots = await ctx.client.listSlots(ctx.feed.feed_id, ctx.authKey, {
       since: 0,
       signal: p.signal,
     });
@@ -85,7 +84,7 @@ export async function runHistory(p: HistoryParams): Promise<HistoryResult> {
 
       let raw: ArrayBuffer | null;
       try {
-        raw = await ctx.client.getSlot(ctx.feed.feed_id, ctx.feedKey, slot.slot_id, { signal: p.signal });
+        raw = await ctx.client.getSlot(ctx.feed.feed_id, ctx.authKey, slot.slot_id, { signal: p.signal });
       } catch {
         return null; // transient fetch failure — skip; next refresh retries
       }

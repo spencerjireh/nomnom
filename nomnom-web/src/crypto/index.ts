@@ -11,6 +11,7 @@ export * from "./stream";
 export * from "./hkdf";
 export * from "./ed25519";
 export * from "./identity";
+export * from "./channel";
 export * from "./feeds";
 export * from "./feed-auth";
 export * from "./relay-auth";

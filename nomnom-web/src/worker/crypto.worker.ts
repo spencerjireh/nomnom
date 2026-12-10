@@ -4,7 +4,7 @@
 
 /// <reference lib="webworker" />
 
-import { feedSeal, feedOpen, hexToBytes } from "../crypto";
+import { bytesToHexDigest, deriveChannelKeys, feedSeal, feedOpen, hexToBytes } from "../crypto";
 import type {
   RequestMessage,
   ResponseMessage,
@@ -57,6 +57,21 @@ async function handle(req: RequestMessage): Promise<{ result: unknown; transfer:
       return {
         result: { header, body: buf } satisfies WorkerResults["feedOpen"],
         transfer: [buf],
+      };
+    }
+
+    case "deriveChannel": {
+      const p = req.payload;
+      const keys = await deriveChannelKeys(p.password, p.relayUrl, (fraction) =>
+        progress(id, "kdf", fraction),
+      );
+      return {
+        result: {
+          feedId: keys.feedId,
+          authKeyHex: bytesToHexDigest(keys.authKey),
+          feedKeyHex: bytesToHexDigest(keys.feedKey),
+        } satisfies WorkerResults["deriveChannel"],
+        transfer: [],
       };
     }
 

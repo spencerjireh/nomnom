@@ -4,19 +4,26 @@
 // Two auth schemes:
 //   - mintFeed (POST /feeds) is gated by the deployment-wide relay HMAC secret —
 //     only your relay's users can create feeds.
-//   - every /feeds/:id/* request is signed with the per-feed key derived from the
-//     URL token (see crypto/feed-auth). Possession of the URL grants access to
-//     that feed alone.
+//   - every /feeds/:id/* request is signed with the channel's auth key, which
+//     comes from the channel password (crypto/channel) and which the relay
+//     stored when the channel was created. A feed the relay does not know and
+//     a wrong key get the same 401 `unauthorized`; the relay counts those per
+//     network address and answers 429 once there are too many.
 //
 // The query string is appended to the fetched URL but stripped before signing
 // (the Worker signs over the bare pathname).
 
 import { feedAuthEnvelope, feedAuthHeader } from "../crypto/feed-auth";
 import { relayAuthHeader } from "../crypto/relay-auth";
-import { WS_PING_INTERVAL_MS, WS_RECONNECT_MAX_MS, WS_RECONNECT_MIN_MS } from "../config";
+import {
+  RELAY_THROTTLED_WAIT_MS,
+  WS_PING_INTERVAL_MS,
+  WS_RECONNECT_MAX_MS,
+  WS_RECONNECT_MIN_MS,
+} from "../config";
 import { sleep } from "../util/sleep";
 import type { Member, RelayConfig } from "../types";
-import { RelayError } from "./errors";
+import { RelayError, isAuthFailure, isThrottled } from "./errors";
 
 export interface MintResult {
   feed_id: string;
@@ -97,16 +104,19 @@ function stripTrailingSlash(u: string): string {
 }
 
 /**
- * Mint a new feed. HMAC-gated by the relay secret. Returns the relay-chosen
- * feed_id (the URL token) and creation time.
+ * Mint a feed. HMAC-gated by the relay secret. The caller names the feed and
+ * registers the key its requests will be signed with (both derived from the
+ * channel password). 409 `feed-exists` if the id is taken.
  */
 export async function mintFeed(
   relay: RelayConfig,
+  feedId: string,
+  authKeyHex: string,
   memberCard: Member,
   signal?: AbortSignal,
 ): Promise<MintResult> {
   const path = "/feeds";
-  const body = JSON.stringify({ member_card: memberCard });
+  const body = JSON.stringify({ feed_id: feedId, auth_key: authKeyHex, member_card: memberCard });
   const res = await fetch(stripTrailingSlash(relay.url) + path, {
     method: "POST",
     headers: {
@@ -120,7 +130,7 @@ export async function mintFeed(
   throw new RelayError(res.status, (await safeReason(res)) || "mint-failed");
 }
 
-/** Feed-key-signed client for a single relay host. */
+/** Auth-key-signed client for a single relay host. */
 export class FeedClient {
   constructor(private readonly host: string) {}
 
@@ -133,30 +143,30 @@ export class FeedClient {
   }
 
   private async send(
-    feedKey: Uint8Array,
+    authKey: Uint8Array,
     method: string,
     path: string,
     opts: { body?: BodyInit; contentType?: string; signal?: AbortSignal } = {},
   ): Promise<Response> {
-    const headers: Record<string, string> = { Authorization: feedAuthHeader(feedKey, method, path) };
+    const headers: Record<string, string> = { Authorization: feedAuthHeader(authKey, method, path) };
     if (opts.body !== undefined) headers["Content-Type"] = opts.contentType ?? "application/octet-stream";
     return fetch(this.url(path), { method, headers, body: opts.body, signal: opts.signal });
   }
 
-  async getMeta(feedId: string, feedKey: Uint8Array, signal?: AbortSignal): Promise<FeedMeta> {
-    const res = await this.send(feedKey, "GET", `/feeds/${feedId}/meta`, { signal });
+  async getMeta(feedId: string, authKey: Uint8Array, signal?: AbortSignal): Promise<FeedMeta> {
+    const res = await this.send(authKey, "GET", `/feeds/${feedId}/meta`, { signal });
     if (res.status === 200) return (await res.json()) as FeedMeta;
     throw new RelayError(res.status, (await safeReason(res)) || "meta-failed");
   }
 
   async putMember(
     feedId: string,
-    feedKey: Uint8Array,
+    authKey: Uint8Array,
     memberId: string,
     card: Member,
     signal?: AbortSignal,
   ): Promise<void> {
-    const res = await this.send(feedKey, "PUT", `/feeds/${feedId}/members/${memberId}`, {
+    const res = await this.send(authKey, "PUT", `/feeds/${feedId}/members/${memberId}`, {
       body: JSON.stringify(card),
       contentType: "application/json",
       signal,
@@ -166,9 +176,9 @@ export class FeedClient {
   }
 
   /** Leave a feed. Best-effort: never throws (mirrors _relay_delete_member). */
-  async deleteMember(feedId: string, feedKey: Uint8Array, memberId: string, signal?: AbortSignal): Promise<void> {
+  async deleteMember(feedId: string, authKey: Uint8Array, memberId: string, signal?: AbortSignal): Promise<void> {
     try {
-      await this.send(feedKey, "DELETE", `/feeds/${feedId}/members/${memberId}`, { signal });
+      await this.send(authKey, "DELETE", `/feeds/${feedId}/members/${memberId}`, { signal });
     } catch {
       // leave is opportunistic
     }
@@ -176,10 +186,10 @@ export class FeedClient {
 
   async listMembers(
     feedId: string,
-    feedKey: Uint8Array,
+    authKey: Uint8Array,
     opts: { signal?: AbortSignal } = {},
   ): Promise<Member[]> {
-    const res = await this.send(feedKey, "GET", `/feeds/${feedId}/members`, { signal: opts.signal });
+    const res = await this.send(authKey, "GET", `/feeds/${feedId}/members`, { signal: opts.signal });
     if (res.status === 200) {
       const parsed = (await res.json()) as { members?: Member[] };
       return parsed.members ?? [];
@@ -189,12 +199,12 @@ export class FeedClient {
 
   async putSlot(
     feedId: string,
-    feedKey: Uint8Array,
+    authKey: Uint8Array,
     slotId: string,
     body: Uint8Array,
     signal?: AbortSignal,
   ): Promise<void> {
-    const res = await this.send(feedKey, "PUT", `/feeds/${feedId}/slots/${slotId}`, {
+    const res = await this.send(authKey, "PUT", `/feeds/${feedId}/slots/${slotId}`, {
       body: body as BodyInit,
       signal,
     });
@@ -205,11 +215,11 @@ export class FeedClient {
   /** Fetch a post body. Returns null on 404 (never posted, deleted, or aged out). */
   async getSlot(
     feedId: string,
-    feedKey: Uint8Array,
+    authKey: Uint8Array,
     slotId: string,
     opts: { signal?: AbortSignal } = {},
   ): Promise<ArrayBuffer | null> {
-    const res = await this.send(feedKey, "GET", `/feeds/${feedId}/slots/${slotId}`, {
+    const res = await this.send(authKey, "GET", `/feeds/${feedId}/slots/${slotId}`, {
       signal: opts.signal,
     });
     if (res.status === 200) return await res.arrayBuffer();
@@ -221,8 +231,8 @@ export class FeedClient {
    * Hard-delete a post for every device. 204 and 404 both resolve: the goal is
    * "gone", and a post that is already gone satisfies it.
    */
-  async deleteSlot(feedId: string, feedKey: Uint8Array, slotId: string, signal?: AbortSignal): Promise<void> {
-    const res = await this.send(feedKey, "DELETE", `/feeds/${feedId}/slots/${slotId}`, { signal });
+  async deleteSlot(feedId: string, authKey: Uint8Array, slotId: string, signal?: AbortSignal): Promise<void> {
+    const res = await this.send(authKey, "DELETE", `/feeds/${feedId}/slots/${slotId}`, { signal });
     if (res.status === 204 || res.status === 404) return;
     throw new RelayError(res.status, (await safeReason(res)) || "delete-slot-failed");
   }
@@ -232,11 +242,11 @@ export class FeedClient {
    * Worker strips the query before signing. */
   async listSlots(
     feedId: string,
-    feedKey: Uint8Array,
+    authKey: Uint8Array,
     opts: { since?: number; signal?: AbortSignal } = {},
   ): Promise<SlotMeta[]> {
     const path = `/feeds/${feedId}/slots?since=${Math.floor(opts.since ?? 0)}`;
-    const res = await this.send(feedKey, "GET", path, { signal: opts.signal });
+    const res = await this.send(authKey, "GET", path, { signal: opts.signal });
     if (res.status === 200) {
       const parsed = (await res.json()) as { slots?: SlotMeta[] };
       return parsed.slots ?? [];
@@ -249,15 +259,20 @@ export class FeedClient {
    * getSince() on connect, then live), `member` (join/leave), and `deleted`
    * frames. The caller still GETs each post body.
    *
-   * A browser WebSocket can't set an Authorization header, so the feed-key MAC
+   * A browser WebSocket can't set an Authorization header, so the auth-key MAC
    * rides the `?auth=` query. On any drop the generator sleeps with doubling
    * backoff and reconnects with a freshly signed URL and the caller's current
-   * cursor (`getSince` is read at each connect). Stops only when `signal`
-   * aborts; there is no give-up path.
+   * cursor (`getSince` is read at each connect).
+   *
+   * A socket that fails before opening gives no status, so one signed GET
+   * finds out why. If the relay says the channel is unknown (401
+   * `unauthorized`) the generator throws: retrying cannot help and every try
+   * counts against this network's address. If it says 429 the generator waits
+   * the throttle out. Otherwise it stops only when `signal` aborts.
    */
   async *watch(
     feedId: string,
-    feedKey: Uint8Array,
+    authKey: Uint8Array,
     opts: { getSince: () => number; signal: AbortSignal },
   ): AsyncGenerator<FeedFrame> {
     const { getSince, signal } = opts;
@@ -265,10 +280,11 @@ export class FeedClient {
     let backoff = WS_RECONNECT_MIN_MS;
 
     while (!signal.aborted) {
-      const auth = feedAuthEnvelope(feedKey, "GET", barePath);
+      const auth = feedAuthEnvelope(authKey, "GET", barePath);
       const ws = new WebSocket(`${this.wsUrl(barePath)}?since=${getSince()}&auth=${auth}`);
 
       const queue: FeedFrame[] = [];
+      let opened = false;
       let dead = false;
       let wake: (() => void) | null = null;
       let pingTimer: ReturnType<typeof setInterval> | null = null;
@@ -280,6 +296,7 @@ export class FeedClient {
         }
       };
       ws.onopen = () => {
+        opened = true;
         backoff = WS_RECONNECT_MIN_MS;
         pingTimer = setInterval(() => {
           if (ws.readyState === ws.OPEN) ws.send("ping");
@@ -324,7 +341,18 @@ export class FeedClient {
       }
 
       if (signal.aborted) break;
-      await sleep(backoff, signal);
+      let wait = backoff;
+      if (!opened) {
+        try {
+          await this.getMeta(feedId, authKey, signal);
+        } catch (e) {
+          if (signal.aborted) break;
+          if (isAuthFailure(e)) throw e;
+          if (isThrottled(e)) wait = Math.max(wait, RELAY_THROTTLED_WAIT_MS);
+          // anything else (offline, 5xx): plain backoff
+        }
+      }
+      await sleep(wait, signal);
       backoff = Math.min(backoff * 2, WS_RECONNECT_MAX_MS);
     }
   }

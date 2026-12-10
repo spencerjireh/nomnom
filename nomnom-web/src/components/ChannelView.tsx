@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useSending } from "../state/store";
+import { useSending, useStore } from "../state/store";
 import { send } from "../state/actions";
 import { FileDrop, type StagedPayload } from "./FileDrop";
 import { Timeline } from "./Timeline";
@@ -9,6 +9,7 @@ import type { Feed } from "../types";
 /** Right pane: header, scrolling timeline, drop zone + send, devices footer. */
 export function ChannelView({ channel }: { channel: Feed }) {
   const globalSending = useSending();
+  const channelError = useStore((s) => s.channelError);
   const [staged, setStaged] = useState<StagedPayload[]>([]);
   // Local `sending` spans the whole batch: globalSending flickers false between
   // payloads, and both guard the button so a double-click can't fire two batches.
@@ -46,6 +47,12 @@ export function ChannelView({ channel }: { channel: Feed }) {
           {others} other device{others === 1 ? "" : "s"}
         </span>
       </header>
+
+      {channelError && (
+        <p className="err small channel-error" role="alert">
+          {channelError}
+        </p>
+      )}
 
       <div className="feed-composer">
         <FileDrop

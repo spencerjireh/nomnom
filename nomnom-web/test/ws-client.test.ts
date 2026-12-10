@@ -4,7 +4,8 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FeedClient, parseFrame } from "../src/relay/feed-client";
-import { WS_PING_INTERVAL_MS, WS_RECONNECT_MIN_MS } from "../src/config";
+import { RELAY_THROTTLED_WAIT_MS, WS_PING_INTERVAL_MS, WS_RECONNECT_MIN_MS } from "../src/config";
+import { RelayError } from "../src/relay/errors";
 
 class FakeWebSocket {
   static instances: FakeWebSocket[] = [];
@@ -49,10 +50,15 @@ class FakeWebSocket {
 
 const KEY = new Uint8Array(32);
 const FEED = "feedtoken01";
+let probe: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
   FakeWebSocket.instances = [];
   vi.stubGlobal("WebSocket", FakeWebSocket);
+  // After a socket that never opened, watch() asks the relay why with one
+  // signed GET /meta. Default: the channel is fine (a plain network blip).
+  probe = vi.fn(async () => new Response('{"created_at":1,"last_used_at":1}', { status: 200 }));
+  vi.stubGlobal("fetch", probe);
 });
 
 afterEach(() => {
@@ -186,6 +192,67 @@ describe("FeedClient.watch", () => {
     FakeWebSocket.last().drop();
     await vi.advanceTimersByTimeAsync(WS_RECONNECT_MIN_MS);
     expect(FakeWebSocket.instances).toHaveLength(5);
+
+    ac.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(pending).resolves.toMatchObject({ done: true });
+  });
+
+  it("asks the relay why only when the socket never opened", async () => {
+    vi.useFakeTimers();
+    const client = new FeedClient("https://relay.test");
+    const ac = new AbortController();
+    const gen = client.watch(FEED, KEY, { getSince: () => 0, signal: ac.signal });
+    const pending = gen.next();
+    await vi.advanceTimersByTimeAsync(0);
+
+    FakeWebSocket.last().open();
+    FakeWebSocket.last().drop(); // was open: an ordinary drop, no probe
+    await vi.advanceTimersByTimeAsync(WS_RECONNECT_MIN_MS);
+    expect(probe).not.toHaveBeenCalled();
+
+    FakeWebSocket.last().drop(); // never opened: probe once
+    await vi.advanceTimersByTimeAsync(0);
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(String(probe.mock.calls[0][0])).toBe(`https://relay.test/feeds/${FEED}/meta`);
+
+    ac.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(pending).resolves.toMatchObject({ done: true });
+  });
+
+  it("stops for good when the relay does not know the channel (401)", async () => {
+    vi.useFakeTimers();
+    probe.mockImplementation(async () => new Response('{"error":"unauthorized"}', { status: 401 }));
+    const client = new FeedClient("https://relay.test");
+    const gen = client.watch(FEED, KEY, { getSince: () => 0, signal: new AbortController().signal });
+    const pending = gen.next();
+    const settled = expect(pending).rejects.toMatchObject({ status: 401, reason: "unauthorized" });
+    await vi.advanceTimersByTimeAsync(0);
+    FakeWebSocket.last().drop();
+    await settled;
+    await expect(pending).rejects.toBeInstanceOf(RelayError);
+
+    // No reconnect, however long we wait: each one would be a counted failure.
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(probe).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits out a 429 instead of reconnecting on the normal backoff", async () => {
+    vi.useFakeTimers();
+    probe.mockImplementation(async () => new Response('{"error":"rate-limited"}', { status: 429 }));
+    const client = new FeedClient("https://relay.test");
+    const ac = new AbortController();
+    const gen = client.watch(FEED, KEY, { getSince: () => 0, signal: ac.signal });
+    const pending = gen.next();
+    await vi.advanceTimersByTimeAsync(0);
+
+    FakeWebSocket.last().drop();
+    await vi.advanceTimersByTimeAsync(RELAY_THROTTLED_WAIT_MS - 1);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(FakeWebSocket.instances).toHaveLength(2);
 
     ac.abort();
     await vi.advanceTimersByTimeAsync(0);

@@ -22,8 +22,9 @@ function makeFeed(): Feed {
   return {
     name: "channel",
     feed_id: "feedtoken01",
-    feed_token: "feedtoken01",
-    url: "https://relay.test/f/feedtoken01",
+    relay_url: "https://relay.test",
+    auth_key: "11".repeat(32),
+    feed_key: "22".repeat(32),
     joined_at: 1_700_000_000,
     member_id: "me-member-id",
     members_cache: [
@@ -59,7 +60,7 @@ function makeParams(client: FeedClient): HistoryParams {
   const ctx: FeedContext = {
     feed,
     identity: { name: "me", device_id: "dev", sig_priv: "00", sig_pub: SELF_PUB },
-    feedKey: new Uint8Array(32),
+    authKey: new Uint8Array(32),
     feedKeyHex: "00".repeat(32),
     client,
   };

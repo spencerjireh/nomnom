@@ -6,10 +6,29 @@ import {
   mintFeed,
   putSlot,
   randomBase64,
+  randomFeedId,
+  randomHex,
   randomMemberId,
   signedFeedRequest,
   signedHmacRequest,
 } from "./helpers";
+
+async function errorOf(res: Response): Promise<string> {
+  return ((await res.json()) as { error: string }).error;
+}
+
+function mintBody(over: Record<string, unknown> = {}): string {
+  return JSON.stringify({
+    feed_id: randomFeedId(),
+    auth_key: randomHex(32),
+    member_card: {
+      member_id: randomMemberId(),
+      identity_pubkey: randomBase64(32),
+      name: "d",
+    },
+    ...over,
+  });
+}
 
 async function feedGet(feedId: string, sub: string): Promise<Response> {
   return SELF.fetch(await signedFeedRequest("GET", `/feeds/${feedId}${sub}`, feedId));
@@ -67,13 +86,47 @@ describe("GET /auth (relay-secret probe)", () => {
 describe("POST /feeds (mint)", () => {
   it("mints a feed and returns id + created_at", async () => {
     const minted = await mintFeed(SELF);
-    expect(minted.feed_id).toMatch(/^[A-Za-z0-9_-]{12}$/);
+    expect(minted.feed_id).toMatch(/^[A-Za-z0-9_-]{22}$/);
     expect(minted.created_at).toBeGreaterThan(1_700_000_000);
+  });
+
+  it("uses the feed id the client names; a second mint of it is 409", async () => {
+    const feedId = randomFeedId();
+    const first = await SELF.fetch(
+      await signedHmacRequest("POST", "/feeds", { body: mintBody({ feed_id: feedId }) }),
+    );
+    expect(first.status).toBe(201);
+    expect(((await first.json()) as { feed_id: string }).feed_id).toBe(feedId);
+    const second = await SELF.fetch(
+      await signedHmacRequest("POST", "/feeds", { body: mintBody({ feed_id: feedId }) }),
+    );
+    expect(second.status).toBe(409);
+    expect(await errorOf(second)).toBe("feed-exists");
+  });
+
+  it("rejects a missing or malformed feed id", async () => {
+    for (const feed_id of [undefined, "short", "x".repeat(23), "bad!chars-bad!chars-ba"]) {
+      const res = await SELF.fetch(
+        await signedHmacRequest("POST", "/feeds", { body: mintBody({ feed_id }) }),
+      );
+      expect(res.status).toBe(400);
+      expect(await errorOf(res)).toBe("bad-feed-id");
+    }
+  });
+
+  it("rejects a missing or malformed auth key", async () => {
+    for (const auth_key of [undefined, "abc", "Z".repeat(64), "AB".repeat(32)]) {
+      const res = await SELF.fetch(
+        await signedHmacRequest("POST", "/feeds", { body: mintBody({ auth_key }) }),
+      );
+      expect(res.status).toBe(400);
+      expect(await errorOf(res)).toBe("bad-auth-key");
+    }
   });
 
   it("rejects malformed member_card", async () => {
     const req = await signedHmacRequest("POST", "/feeds", {
-      body: JSON.stringify({ member_card: { name: "x" } }),
+      body: mintBody({ member_card: { name: "x" } }),
     });
     const res = await SELF.fetch(req);
     expect(res.status).toBe(400);
@@ -87,7 +140,7 @@ describe("POST /feeds (mint)", () => {
 
   it("413 on an oversized member card", async () => {
     const req = await signedHmacRequest("POST", "/feeds", {
-      body: JSON.stringify({
+      body: mintBody({
         member_card: {
           member_id: randomMemberId(),
           identity_pubkey: "x".repeat(5000),
@@ -110,19 +163,30 @@ describe("GET /feeds/:id/meta", () => {
     expect(meta.last_used_at).toBeGreaterThanOrEqual(m.created_at);
   });
 
-  it("404 for unknown feed", async () => {
-    const fakeId = randomBase64(9);
-    const res = await feedGet(fakeId, "/meta");
-    expect(res.status).toBe(404);
+  it("an unknown feed and a wrong key are the same 401", async () => {
+    const unknown = await feedGet(randomFeedId(), "/meta");
+    expect(unknown.status).toBe(401);
+    const unknownBody = await unknown.text();
+
+    const m = await mintFeed(SELF);
+    // Signed with some other key but aimed at the real feed's path.
+    const wrongKey = await SELF.fetch(
+      await signedFeedRequest("GET", `/feeds/${m.feed_id}/meta`, randomFeedId()),
+    );
+    expect(wrongKey.status).toBe(401);
+    expect(await wrongKey.text()).toBe(unknownBody);
+    expect(JSON.parse(unknownBody)).toEqual({ error: "unauthorized" });
   });
 
-  it("rejects request signed with wrong feed id", async () => {
-    const m = await mintFeed(SELF);
-    // Sign with a DIFFERENT feed id but hit the real one's path → 401.
-    const wrongFeed = randomBase64(9);
-    const req = await signedFeedRequest("GET", `/feeds/${m.feed_id}/meta`, wrongFeed);
-    const res = await SELF.fetch(req);
-    expect(res.status).toBe(401);
+  it("probing an unknown feed leaves no storage behind", async () => {
+    const fakeId = randomFeedId();
+    await feedGet(fakeId, "/meta");
+    await runInDurableObject(feedStub(fakeId), async (_instance, state) => {
+      const tables = state.storage.sql
+        .exec("SELECT name FROM sqlite_master WHERE type='table' AND name='feed'")
+        .toArray();
+      expect(tables.length).toBe(0);
+    });
   });
 });
 
@@ -376,10 +440,17 @@ describe("slot lifecycle (multi-party broadcast)", () => {
     expect(Date.now() - t0).toBeLessThan(2000);
   });
 
-  it("GET /slots/:id 404s on a never-minted feed", async () => {
-    const fakeId = randomBase64(9);
-    const res = await feedGet(fakeId, "/slots/anything");
-    expect(res.status).toBe(404);
+  it("GET /slots/:id is 401 on a never-minted feed", async () => {
+    const res = await feedGet(randomFeedId(), "/slots/anything");
+    expect(res.status).toBe(401);
+  });
+
+  it("posts are kept: nothing schedules an expiry alarm", async () => {
+    const m = await mintFeed(SELF);
+    await putSlot(m.feed_id, "forever");
+    await runInDurableObject(feedStub(m.feed_id), async (_instance, state) => {
+      expect(await state.storage.getAlarm()).toBeNull();
+    });
   });
 
   it("DELETE /slots/:id removes the row and the blob, then 404s", async () => {
@@ -420,7 +491,8 @@ describe("close", () => {
     );
     expect(delRes.status).toBe(204);
 
-    expect((await feedGet(m.feed_id, "/meta")).status).toBe(404);
+    // Gone means unknown, and unknown is indistinguishable from a bad key.
+    expect((await feedGet(m.feed_id, "/meta")).status).toBe(401);
     expect(await env.BUCKET.head(key)).toBeNull();
     await runInDurableObject(feedStub(m.feed_id), async (_instance, state) => {
       const tables = state.storage.sql
@@ -431,12 +503,12 @@ describe("close", () => {
     });
   });
 
-  it("DELETE /feeds/:id 404s on an absent feed (not silently idempotent)", async () => {
-    const fakeId = randomBase64(9);
+  it("DELETE /feeds/:id is 401 on an absent feed", async () => {
+    const fakeId = randomFeedId();
     const delRes = await SELF.fetch(
       await signedFeedRequest("DELETE", `/feeds/${fakeId}`, fakeId),
     );
-    expect(delRes.status).toBe(404);
+    expect(delRes.status).toBe(401);
   });
 });
 

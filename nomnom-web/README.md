@@ -12,43 +12,52 @@ Deployed as a static-assets Cloudflare Worker at `nomnom.spencerjireh.com`.
 
 - **Crypto** (`src/crypto/`) is a byte-for-byte TypeScript port of `nomnom.py`'s
   feed primitives: Ed25519 sender signatures (via `@noble/curves`, identical to
-  the CLI's RFC 8032 reference impl), HKDF-SHA256 key derivation from the URL
-  token, the `feed_seal` / `feed_open` AEAD (HMAC-SHA256 keystream +
+  the CLI's RFC 8032 reference impl), the channel password stretch (scrypt via
+  `@noble/hashes`, then HKDF-SHA256 into a feed id, an auth key and a feed
+  key; `src/crypto/channel.ts`), the `feed_seal` / `feed_open` AEAD (HMAC-SHA256 keystream +
   encrypt-then-MAC over a signed, length-prefixed header), and the per-request
   `NMNM-FEEDKEY-SHA256` auth header. `@noble/hashes` provides sha256/hmac.
 - **Web Worker** (`src/worker/`) runs `feed_seal` / `feed_open` — the stream
-  cipher over big files (up to 100 MB) — off the main thread, reporting progress.
+  cipher over big files (up to 100 MB) — and the password stretch off the main
+  thread, reporting progress.
 - **Relay client** (`src/relay/`) implements the `/feeds/*` surface: mint
   (HMAC-gated), member cards, roster, post put/get/list/delete, and a WebSocket
   subscription to `/feeds/:id/ws` carrying `post`, `member`, and `deleted`
-  frames (the feed-key MAC rides the `?auth=` query, since a browser WebSocket
+  frames (the auth-key MAC rides the `?auth=` query, since a browser WebSocket
   can't set headers; it reconnects itself with a fresh signature and the
-  current `seq` cursor).
+  current `seq` cursor). It stops for good when the relay answers `401
+  unauthorized` (the channel is gone) and waits a minute on `429`, because the
+  relay counts failed lookups per network address.
 - **Orchestration** (`src/orchestration/`) implements create / join / send /
   receive as framework-free state machines over the relay client. Receive
   consumes the socket's frames — fetching + decrypting each new post, updating
   the roster on join/leave, dropping rows on delete — and on load rebuilds the
-  timeline from the relay's 30-day post window. Any relay-backed row offers
+  timeline from the posts the relay holds. Any relay-backed row offers
   "delete everywhere".
 - **UI** (`src/components/`, zustand store in `src/state/`) is an editorial
   two-pane "diner-receipt" interface: a brand/status rail beside the receipt,
   showing the one channel's timeline + Settings. nomnom has a single permanent
   **channel** shared across your devices, not a list of feeds.
 
-A channel is one-to-many: every device derives the same symmetric key from the
-shared secret, posts are encrypted under it, and each post carries an Ed25519
-signature so senders are authenticated even though the key is shared.
+A channel is one-to-many: every device derives the same keys from the channel
+password, posts are encrypted under the feed key, and each post carries an
+Ed25519 signature so senders are authenticated even though the key is shared.
+New devices are recorded silently; there is no trust prompt.
 
-Identity, the channel, TOFU pins, and the relay passphrase live in
-`localStorage`, with shapes matching the CLI's `identity.json` / feed record /
-`known_peers.json`. **Accepted tradeoff:** the Ed25519 seed (`sig_priv`) and the
-relay secret are readable by any script on this origin — the same trust model as
+Identity, the channel (its relay and derived keys, never the password), seen
+devices, and the relay passphrase live in `localStorage`, with shapes matching
+the CLI's `identity.json` / feed record / `known_peers.json`. **Accepted
+tradeoff:** the Ed25519 seed (`sig_priv`), the channel keys and the relay
+secret are readable by any script on this origin — the same trust model as
 the CLI's `~/.config/nomnom` files. The site ships a strict CSP
 (`public/_headers`) and no third-party scripts to keep the origin clean.
 
-A relay passphrase is only needed to **create** a channel; **joining** by pasting
-the channel secret needs nothing else, so the app is usable on first load — relay
-setup lives in Settings.
+**Joining** takes the channel password and nothing else, so the app is usable
+on first load. **Creating** a channel takes a password typed twice plus the
+relay passphrase, which lives in Settings. The relay defaults to
+`relay.spencerjireh.com`; the "advanced" field on the join form overrides it,
+but the deployed site's CSP (`public/_headers`) only allows connections to that
+relay, so the override is for local development.
 
 ## Develop
 
@@ -63,23 +72,28 @@ npm run build        # tsc --noEmit && vite build -> dist/
 ```
 
 `npm run dev` talks to the production relay; the Worker's CORS allowlist includes
-`http://localhost:5173`.
+`http://localhost:5173`. To use a local relay instead (`npx wrangler dev` in
+`relay-worker/`), enter `http://localhost:8787` under "advanced" when joining,
+and as the relay URL in Settings when creating.
 
 ## Tests
 
 Three layers, each proving a different thing:
 
 - **`npm test`** — cross-language crypto vectors (vitest). Proves the TS port
-  reproduces `nomnom.py` byte-for-byte: HKDF, Ed25519 sign/verify, feed-key
-  derivation, `feed_seal` (reseals to identical bytes) and `feed_open` (decrypts
+  reproduces `nomnom.py` byte-for-byte: HKDF, Ed25519 sign/verify, the channel
+  password stretch (real scrypt parameters; non-ASCII passwords; several relay
+  addresses), feed subkeys, `feed_seal` (reseals to identical bytes) and `feed_open` (decrypts
   a Python-sealed post), and the request MAC.
 - **`npm run test:e2e`** — Playwright UI smoke (`e2e/`). Drives the built app
   through `vite preview`, fully **offline and secret-free**: channel state is seeded
-  from `localStorage` and no relay is touched, so it guards the UI + state wiring.
+  from `localStorage` and every request to the relay is aborted or faked, so it
+  guards the UI + state wiring.
   First run needs `npx playwright install chromium`.
 - **Manual CLI↔browser round-trip** — the real interop proof, run by hand against
-  the live relay: create a channel with `nomnom init`, join it in the browser by
-  pasting the secret (or vice-versa), send a file each way, and checksum-compare.
+  the live relay: create a channel with `nomnom init`, join it in the browser
+  with the same password (or vice-versa), send a file each way, and
+  checksum-compare.
   Not in CI (it needs the relay passphrase + a running CLI).
 
 ## Crypto interop fixtures

@@ -5,26 +5,15 @@ import { leaveChannel } from "../state/actions";
 import { Fingerprint } from "./Fingerprint";
 import type { Feed } from "../types";
 
-/** Collapsible footer under the timeline: device list, auto-save toggle, copy
- * the channel secret, leave. Pure channel metadata — kept out of the timeline
+/** Collapsible footer under the timeline: device list, auto-save toggle, how
+ * to add a device, leave. Pure channel metadata — kept out of the timeline
  * so transfers stay the visual focus. */
 export function MembersFooter({ channel }: { channel: Feed }) {
   const setAutoSave = useStore((s) => s.setAutoSave);
   const sending = useSending();
-  const [copied, setCopied] = useState(false);
   const [confirmLeave, setConfirmLeave] = useState(false);
 
   const members = channel.members_cache ?? [];
-
-  async function copyUrl() {
-    try {
-      await navigator.clipboard.writeText(channel.url);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // clipboard blocked — leave the URL visible in the details
-    }
-  }
 
   return (
     <details className="members-footer">
@@ -54,12 +43,10 @@ export function MembersFooter({ channel }: { channel: Feed }) {
           </span>
         </label>
 
-        <div className="member-url">
-          <code className="feed-url">{channel.url}</code>
-          <button type="button" className="chip" onClick={copyUrl}>
-            {copied ? "copied!" : "copy secret"}
-          </button>
-        </div>
+        <p className="member-url dim small">
+          to add a device, open nomnom on it and enter your channel password. relay:{" "}
+          <code className="feed-url">{new URL(channel.relay_url).host}</code>
+        </p>
 
         {confirmLeave ? (
           <div className="member-leave">

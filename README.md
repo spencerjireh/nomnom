@@ -126,7 +126,7 @@ Never overwrites. Path-escape attempts (absolute paths, `..` segments) are refus
 
 Move a bundle (or any file) between your own devices over an end-to-end encrypted **channel**. No accounts and no shared third-party server — traffic flows through a small Cloudflare Worker you run yourself, and it only ever sees ciphertext.
 
-Your **channel** is one permanent, shared space across all of your own devices. You set it up once on the device that owns the relay; every other device joins it once by pasting a short secret and stays in forever. Anything you `send` reaches every other device. The secret is the password — but even a leaked secret can't impersonate a sender (see [Trust on first use](#trust) below).
+Your **channel** is one permanent, shared space across all of your own devices. You create it once, on the device that owns the relay, by choosing a **channel password**. Every other device joins by typing that password and nothing else: no URL to paste, no relay secret, no trust prompt. Anything you `send` reaches every other device.
 
 Five verbs: `init` · `join` · `channel` · `send` · `receive`.
 
@@ -135,17 +135,22 @@ Five verbs: `init` · `join` · `channel` · `send` · `receive`.
 ```sh
 # device 1 (the one that owns the relay) — first-time setup, run once
 nomnom init
-# (prompts for the Worker URL + HMAC secret if the relay isn't set up yet,
-#  then creates your channel and prints the secret to paste elsewhere:)
-# channel created. paste this secret on your other devices (`nomnom join <secret>`):
-# https://relay.your-subdomain.workers.dev/f/k4n2pX9qLm3T
+# (prompts for the Worker URL + HMAC secret if the relay isn't set up yet)
+# channel password:
+# again, to confirm:
+# channel created. on your other devices, run `nomnom join --relay https://relay.your-subdomain.workers.dev` and enter the same password.
 
-# device 2 (nothing to set up on this side — the secret is the credential)
-nomnom join 'https://relay.your-subdomain.workers.dev/f/k4n2pX9qLm3T'
+# device 2 (nothing to set up on this side)
+nomnom join --relay https://relay.your-subdomain.workers.dev
+# channel password:
 # joined the channel (2 device(s)).
 ```
 
-Re-display the secret (to add a third device) anytime with `nomnom channel`.
+`--relay` is only needed when the channel is not on the built-in default relay (`relay.spencerjireh.com`) and the device has no `relay.json` of its own. The password is never taken as an argument, so it stays out of your shell history; for scripts, pipe it with `--password-stdin` or set `NOMNOM_PASSWORD`.
+
+**Choose the password with care.** It must be at least 8 characters, and it is the only thing protecting the channel: anyone who guesses it can read and post. It cannot be changed or recovered. A different password is simply a different, empty channel. Four or five random words is a good shape.
+
+The password is turned into keys once per device and only the keys are stored (`~/.config/nomnom/feeds.json`); the password itself is never written to disk. This step needs `hashlib.scrypt`, which the Python that ships with macOS (`/usr/bin/python3`) lacks. If `init` or `join` says so, run nomnom with a Homebrew, python.org or uv-managed Python (`uv run nomnom.py join`).
 
 ### Send and receive
 
@@ -156,7 +161,7 @@ nomnom send report.txt  # send to every other device on your channel
 
 `receive` stays open after each delivery, so you can leave a laptop listening and fire off `send` from another machine all afternoon — the CLI long-polls the relay (each request is held open until a post lands), so new posts arrive within a second. Pass `--once` to exit after the first file (handy for scripting).
 
-The relay keeps each post for 30 days, so a device that was offline still finds everything from the last month. A channel that no device has used for 30 days is purged.
+The relay keeps posts until you delete them, so a device that was offline still finds everything it missed.
 
 Max transfer size is 256 MB (100 MB on Cloudflare's free tier — see [`relay-worker/README.md`](relay-worker/README.md)).
 
@@ -172,7 +177,7 @@ Creating a channel needs a relay — a small Cloudflare Worker you deploy once t
 1. Deploy the Worker — see [`relay-worker/README.md`](relay-worker/README.md).
 2. On the device that will own the relay, run `nomnom init`. If the relay isn't configured yet it prompts for the Worker URL, generates the HMAC secret, and prints the `wrangler` commands to push the secret and deploy — then it creates your channel.
 
-Other devices don't need any of this — they just `join` the channel secret. To let another *owner* device create channels on the same relay, copy the token from `nomnom relay show --token` over to it.
+Other devices don't need any of this — they just `join` with the channel password. To let another *owner* device create channels on the same relay, copy the token from `nomnom relay show --token` over to it.
 
 </details>
 
@@ -182,51 +187,47 @@ Other devices don't need any of this — they just `join` the channel secret. To
 There's one channel, shared across your devices. Inspect it anytime:
 
 ```sh
-nomnom channel   # print the channel secret (to add another device) + the device roster
+nomnom channel   # print the relay it lives on + the device roster
 ```
 
-To leave on a device, `nomnom reset` wipes that device's local state; re-join later with the secret. Re-pair a device by running `nomnom join <secret>` again (it replaces whatever channel that device had).
+There is no secret to print or copy: to add a device, run `nomnom join` on it and type the password. To leave on a device, `nomnom reset` wipes that device's local state; the channel itself is untouched, and you re-join later with the password. Re-pair a device by running `nomnom join` again (it replaces whatever channel that device had).
 
 </details>
 
 <details>
-<summary><b><a name="trust"></a>Trust on first use</b></summary>
+<summary><b><a name="trust"></a>Devices and identities</b></summary>
 
-Every post is encrypted with the channel key derived from the secret's URL token and signed by the sender's Ed25519 identity. Receivers verify the signature against the sender's pinned identity, so a hostile relay (or a leaked secret) can't impersonate a device without its private key.
+Every post is encrypted with the channel key and signed by the sending device's own Ed25519 identity. Receivers check the signature against the identity that device published to the channel's roster, so a post cannot be forged in another device's name without that device's private key.
 
-Each machine mints a long-term Ed25519 identity in `~/.config/nomnom/identity.json` on first run. The first time you see a device's identity on your channel, nomnom prompts:
-
-```text
-  first contact with 'bob-laptop'.
-    fingerprint: 9c01:7a4f:21bd:0e88
-  verify out-of-band if it matters.
-  trust and pin this device? [y/N]:
-```
-
-Once pinned, that identity is trusted wherever it appears — re-pairing the same device is silent. Possessing the channel secret grants access to the channel, but never impersonates anyone: the signature is the trust anchor, not the secret.
+Each machine mints a long-term Ed25519 identity in `~/.config/nomnom/identity.json` on first run. A channel is your own devices, all of which hold the password, so a newly seen device is recorded silently; there is no trust prompt. You can still see who is there:
 
 ```sh
-nomnom peers list                    # show pinned identities + fingerprints
-nomnom peers fingerprint alice-mac   # for out-of-band verification
-nomnom peers forget alice-mac        # drop a pin (TOFU fires fresh on next sighting)
+nomnom channel                       # the device roster
+nomnom peers list                    # every identity this device has seen, with fingerprints
+nomnom peers fingerprint alice-mac   # one fingerprint, to compare by eye
+nomnom peers forget alice-mac        # drop a record
 ```
 
-`--trust-new` auto-pins TOFU prompts for scripted callers (loses interactive verification; an audit line is still written to stderr).
+If a device you don't recognise shows up in the roster, someone else has the password: there is no way to evict them, so move to a new channel with a new password.
 
 </details>
 
 <details>
 <summary><b>Crypto</b></summary>
 
-**Feed transport.** Each feed has a 32-byte symmetric key derived via HKDF-SHA256 from the URL token. Every member with the URL derives the same key; the Worker derives it on the fly per request to verify signatures. Posts are encrypted with ChaCha20-style keystream (HMAC-SHA256 as PRF) and authenticated with HMAC-SHA256 over (magic ‖ nonce ‖ ciphertext). The plaintext is `len(header) ‖ JSON header ‖ raw body`; the header carries the sender's member id, identity pubkey, filename, file size, content hash, posted timestamp, and an Ed25519 signature over the transcript (including the AEAD nonce, so a captured signature can't be replayed against a different ciphertext).
+**Password to keys.** The channel password is NFKC-normalised and stretched with scrypt (N=2^16, r=8, p=1), salted with `nomnom-channel-v1|` plus the relay's `host[:port]`, into a 32-byte root. HKDF-SHA256 splits the root into three independent values: a 16-byte **feed id** (the channel's public address on the relay), a 32-byte **auth key** (given to the relay when the channel is created; signs every request), and a 32-byte **feed key** (never leaves your devices; encrypts posts). The relay holds the feed id and the auth key and can derive neither the feed key nor the password from them.
 
-**Sender authentication.** Each device has an Ed25519 keypair (`sig_priv` / `sig_pub`) generated on first run. Posts are signed by `sig_priv`; receivers verify against the sender's pinned `sig_pub`. Global TOFU (`~/.config/nomnom/known_peers.json`) gates first sightings; subsequent feeds where the same identity appears are silent.
+**Feed transport.** Posts are encrypted with a ChaCha20-style keystream (HMAC-SHA256 as PRF) and authenticated with HMAC-SHA256 over (magic ‖ nonce ‖ ciphertext), under subkeys of the feed key. The plaintext is `len(header) ‖ JSON header ‖ raw body`; the header carries the sender's member id, identity pubkey, filename, file size, content hash, posted timestamp, and an Ed25519 signature over the transcript (including the AEAD nonce, so a captured signature can't be replayed against a different ciphertext).
+
+**Sender authentication.** Each device has an Ed25519 keypair (`sig_priv` / `sig_pub`) generated on first run. Posts are signed by `sig_priv`; receivers verify against the `sig_pub` that device published to the roster.
 
 **Worker auth.** Two layers:
-- `POST /feeds` (mint) is gated by the per-deployment HMAC secret. Only people with your relay HMAC can create feeds on your Worker.
-- `/feeds/:id/*` (member roster, posts, delete, close, and the browser client's WebSocket) is gated by a per-request signature derived from the feed key via HKDF. Anyone with the URL can talk to the Worker about that feed; nothing else on the relay is reachable.
+- `POST /feeds` (create) is gated by the per-deployment HMAC secret. Only people with your relay HMAC can create channels on your Worker.
+- `/feeds/:id/*` (member roster, posts, delete, close, and the browser client's WebSocket) is gated by a per-request HMAC under the channel's auth key.
 
-This split means the channel secret can be safely shared cross-account: the recipient gets access to that one channel without seeing or holding your relay credential. Posts expire 30 days after they are made; a channel expires after 30 days with no activity. Any device holding the channel secret can delete a post for every device (the relay cannot tell devices apart beyond the signature inside each post). (The wire protocol still calls a channel a "feed" — `/feeds/:id/*` — for back-compat with the original feeds-v2 transport.)
+**What guessing costs.** The feed id is public (it is in every request path and in the relay's logs), and it is a deterministic function of the password. So the password is only as strong as it is hard to guess: scrypt makes each guess cost about 64 MiB and a noticeable fraction of a second, and the relay answers a wrong guess exactly like a channel that does not exist (`401`) and blocks an address for 15 minutes after 10 failures in 10 minutes. Someone who can read the relay's storage or logs can skip the relay and guess offline at scrypt speed. None of this rescues a short or common password.
+
+Posts are kept until deleted. Any device holding the password can delete a post for every device (the relay cannot tell devices apart beyond the signature inside each post). (The wire protocol calls a channel a "feed" — `/feeds/:id/*`.)
 
 </details>
 
@@ -235,15 +236,15 @@ This split means the channel secret can be safely shared cross-account: the reci
 
 | Command | Effect |
 | --- | --- |
-| `nomnom init` | First-device setup: configure the relay if needed (prompts URL, generates the HMAC secret, prints the `wrangler` commands), then create your one permanent channel and print its secret. |
-| `nomnom join <secret>` | Add this device to your channel by pasting its secret; replaces any channel already on this device. |
-| `nomnom channel` | Print the channel secret (to add a device) and the device roster. |
+| `nomnom init` | First-device setup: configure the relay if needed (prompts URL, generates the HMAC secret, prints the `wrangler` commands), then ask for a channel password and create your one permanent channel. `--password-stdin` for scripts. |
+| `nomnom join [--relay URL]` | Add this device to your channel by typing its password; replaces any channel already on this device. `--password-stdin` for scripts. |
+| `nomnom channel` | Print the relay the channel lives on and the device roster. |
 | `nomnom send <path>` | Send a file to every other device on your channel. |
 | `nomnom receive [--once]` | Watch your channel for incoming files. |
 | `nomnom relay show [--token]` | Print URL (secret redacted). `--token` prints the `host#secret` token, which lets another *owner* device run `nomnom init` against the same relay. |
 | `nomnom relay test` | Round-trip: `/health`, then mint a throwaway channel, post + read 1 KB through it, and delete it. |
 | `nomnom relay clear` | Delete `~/.config/nomnom/relay.json`. |
-| `nomnom peers list / fingerprint / forget` | Global identity pin management. |
+| `nomnom peers list / fingerprint / forget` | The device identities this device has seen. |
 
 </details>
 
@@ -256,11 +257,12 @@ This split means the channel secret can be safely shared cross-account: the reci
 nomnom reset
 # about to delete /Users/you/.config/nomnom and N entries
 # (identity.json, known_peers.json, feeds.json, relay.json).
-# this wipes identity, pinned identities, joined feeds, and relay config.
+# this wipes identity, pinned identities, the channel, and relay config. your
+# channel itself is untouched: rejoin it with `nomnom join` and its password.
 # proceed? [y/N]: y
 ```
 
-After reset the next `nomnom init` (or `nomnom join <secret>`) regenerates a fresh identity. Other devices that previously had this identity pinned will see a TOFU prompt on its next post to the channel.
+After reset the next `nomnom init` (or `nomnom join`) regenerates a fresh identity; the other devices record it silently the next time they see it.
 
 </details>
 
@@ -280,7 +282,7 @@ Each edit alphabetizes + dedupes the block and prints the diff. Conflicting kind
 
 ## Requirements
 
-Python 3.8+. macOS or Linux (Windows stock CPython lacks `curses`).
+Python 3.8+. macOS or Linux (Windows stock CPython lacks `curses`). Bundling works on any Python; the channel (`init` / `join`) additionally needs one built against OpenSSL 1.1+, which rules out macOS's `/usr/bin/python3`.
 
 ## Development
 

@@ -3,7 +3,7 @@
 // Routes:
 //   GET    /health                                   public; no auth
 //   GET    /auth                                     relay HMAC (auth probe, 204)
-//   POST   /feeds                                    relay HMAC
+//   POST   /feeds                                    relay HMAC; body names the feed id + auth key
 //   DELETE /feeds/:id                                feed-key sig
 //   GET    /feeds/:id/meta                           feed-key sig
 //   GET    /feeds/:id/members?wait=&since=           feed-key sig (long-poll on new joins)
@@ -15,6 +15,11 @@
 //   DELETE /feeds/:id/slots/:slot_id                 feed-key sig
 //   GET    /feeds/:id/ws?since=&auth=                feed-key sig (WebSocket; auth may ride the query)
 //
+// "feed-key sig" is a MAC under the feed's stored auth key (src/feed-auth.ts).
+// A request to an unknown feed and one with a wrong MAC get the same 401, and
+// both count against the caller's address in the AuthLimiter (src/limiter.ts):
+// the feed id is derived from the channel password, so each is a guess.
+//
 // The Worker authenticates, validates ids and bodies, and hands everything
 // feed-scoped to the feed's Durable Object (src/feed.ts). Downloads are the
 // one exception: they read R2 directly so ciphertext never crosses the DO.
@@ -23,8 +28,9 @@
 // which is NOT CORS-safelisted, so every cross-origin request is preflighted.
 
 import { verifyHmac } from "./auth";
-import { verifyFeedKey } from "./feed-auth";
+import { parseFeedAuth, verifyFeedMac } from "./feed-auth";
 import { Feed } from "./feed";
+import { AuthLimiter, type LimiterPolicy } from "./limiter";
 import {
   MAX_MEMBER_CARD_BYTES,
   slotKey,
@@ -41,19 +47,109 @@ import {
 } from "./http";
 import {
   byteLength,
-  generateFeedId,
   isValidCard,
+  validateAuthKey,
   validateFeedId,
   validateMemberId,
+  validateMintFeedId,
   validateSlotId,
 } from "./validate";
 
-export { Feed };
+export { Feed, AuthLimiter };
 
 interface Env {
   BUCKET: R2Bucket;
   NOMNOM_HMAC_SECRET: string;
   FEED: DurableObjectNamespace<Feed>;
+  AUTH_LIMITER: DurableObjectNamespace<AuthLimiter>;
+  // Failed-auth throttle (wrangler.toml [vars]); strings, defaults below.
+  AUTH_FAIL_LIMIT?: string;
+  AUTH_FAIL_WINDOW_SEC?: string;
+  AUTH_BLOCK_SEC?: string;
+}
+
+function positiveInt(raw: string | undefined, fallback: number): number {
+  const n = Number.parseInt(raw ?? "", 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function limiterPolicy(env: Env): LimiterPolicy {
+  return {
+    limit: positiveInt(env.AUTH_FAIL_LIMIT, 10),
+    windowSec: positiveInt(env.AUTH_FAIL_WINDOW_SEC, 600),
+    blockSec: positiveInt(env.AUTH_BLOCK_SEC, 900),
+  };
+}
+
+// The address failures are counted against. IPv6 is cut to its /64 (one
+// subscriber, typically). Absent only off Cloudflare's edge (local dev).
+function clientKey(req: Request): string {
+  const ip = req.headers.get("CF-Connecting-IP") ?? "";
+  if (ip === "") return "local";
+  if (!ip.includes(":")) return ip;
+  return ip.split(":").slice(0, 4).join(":");
+}
+
+// Per-isolate caches. Both are optimisations only; correctness never depends
+// on a hit, and an isolate restart just empties them.
+//
+// AUTH_KEYS: feed id -> auth key, so a download (which otherwise never
+// touches the feed's object) does not pay an RPC per request. Misses are not
+// cached. A purged feed can linger here for up to the TTL in other isolates;
+// its rows and blobs are already gone, so such a request finds nothing.
+//
+// PROVEN: client|feed pairs that authenticated recently, so the steady state
+// (one device talking to its own channel) skips the limiter entirely.
+const AUTH_KEY_TTL_MS = 60_000;
+const PROVEN_TTL_MS = 600_000;
+const CACHE_MAX = 1024;
+const AUTH_KEYS = new Map<string, { key: string; exp: number }>();
+const PROVEN = new Map<string, number>();
+
+function cachePut<V>(map: Map<string, V>, k: string, v: V): void {
+  if (map.size >= CACHE_MAX) map.clear();
+  map.set(k, v);
+}
+
+async function feedAuthKey(env: Env, feedId: string): Promise<string | null> {
+  const now = Date.now();
+  const hit = AUTH_KEYS.get(feedId);
+  if (hit !== undefined && hit.exp > now) return hit.key;
+  const stub = env.FEED.get(env.FEED.idFromName(feedId));
+  const key = await stub.authKey();
+  if (key !== null) cachePut(AUTH_KEYS, feedId, { key, exp: now + AUTH_KEY_TTL_MS });
+  return key;
+}
+
+// Authenticate a /feeds/:id/* request. Returns null to proceed, or the
+// Response to send instead.
+async function authFeed(
+  req: Request,
+  env: Env,
+  url: URL,
+  feedId: string,
+): Promise<Response | null> {
+  const envelope = parseFeedAuth(req, url);
+  if (!envelope.ok) return errorResponse(envelope.reason, envelope.status);
+
+  const ok = await verifyFeedMac(req, url, envelope, await feedAuthKey(env, feedId));
+  const client = clientKey(req);
+  const proven = `${client}|${feedId}`;
+  const now = Date.now();
+  if (ok && (PROVEN.get(proven) ?? 0) > now) return null;
+
+  // Consulted on success too: a blocked client must not learn that a guess
+  // was right.
+  const limiter = env.AUTH_LIMITER.get(env.AUTH_LIMITER.idFromName(client));
+  const verdict = await limiter.hit(ok, limiterPolicy(env));
+  if (verdict.blocked) {
+    const res = errorResponse("rate-limited", 429);
+    res.headers.set("Retry-After", String(verdict.retryAfter));
+    return res;
+  }
+  if (!ok) return errorResponse("unauthorized", 401);
+  cachePut(PROVEN, proven, now + PROVEN_TTL_MS);
+  return null;
 }
 
 const CORS_ORIGINS = new Set([
@@ -126,15 +222,20 @@ function checkCard(
 // ---------- POST /feeds ----------
 
 async function mintFeed(env: Env, req: Request): Promise<Response> {
-  const body = parseJson(await req.text()) as { member_card?: unknown } | undefined;
-  if (body === undefined) return errorResponse("bad-json", 400);
-  const parsed = checkCard(body?.member_card);
+  const body = parseJson(await req.text()) as
+    | { feed_id?: unknown; auth_key?: unknown; member_card?: unknown }
+    | undefined;
+  if (body === undefined || body === null) return errorResponse("bad-json", 400);
+  // The client names the feed: both values are derived from the channel
+  // password, so every device that knows the password computes the same id.
+  // A taken id is a 409 `feed-exists` (the channel already exists: join it).
+  if (!validateMintFeedId(body.feed_id)) return errorResponse("bad-feed-id", 400);
+  if (!validateAuthKey(body.auth_key)) return errorResponse("bad-auth-key", 400);
+  const parsed = checkCard(body.member_card);
   if (parsed instanceof Response) return parsed;
-  // 72-bit ids never collide in practice; `feed-exists` surfaces as a 409
-  // like any other unexpected DO result.
-  const feedId = generateFeedId();
+  const feedId = body.feed_id;
   const stub = env.FEED.get(env.FEED.idFromName(feedId));
-  const r = await stub.create(feedId, parsed.card, parsed.json);
+  const r = await stub.create(feedId, body.auth_key, parsed.card, parsed.json);
   if (!r.ok) return errorResponse(r.error, r.status);
   return jsonResponse({ feed_id: feedId, created_at: r.value.created_at }, 201);
 }
@@ -165,7 +266,11 @@ async function routeFeed(
     {
       re: /^\/?$/,
       methods: {
-        DELETE: async () => fromResult(await stub.purge(), 204),
+        DELETE: async () => {
+          const r = await stub.purge();
+          AUTH_KEYS.delete(feedId);
+          return fromResult(r, 204);
+        },
       },
     },
     {
@@ -216,8 +321,8 @@ async function routeFeed(
         },
         GET: async (m) => {
           // Straight from R2: blob existence is the liveness proof (only a
-          // created feed produces blobs; purge/alarm/failed-insert remove
-          // them), and ciphertext never has to cross the DO.
+          // created feed produces blobs; purge/failed-insert remove them),
+          // and ciphertext never has to cross the DO.
           const obj = await env.BUCKET.get(slotKey(feedId, m[1]));
           if (obj === null) return errorResponse("not-found", 404);
           return new Response(obj.body, {
@@ -303,12 +408,12 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
     if (!validateFeedId(feedId)) {
       return errorResponse("bad-feed-id", 400);
     }
-    const auth = await verifyFeedKey(req, feedId);
-    if (!auth.ok) return errorResponse(auth.reason, auth.status);
     // Every DO interaction shares one fault contract: a rejected stub call
     // (object evicted mid-call, runtime fault) is 502, so clients can tell
     // "retry" from "your request is wrong".
     try {
+      const denied = await authFeed(req, env, url, feedId);
+      if (denied !== null) return denied;
       return await routeFeed(env, feedId, subpath, req, url);
     } catch {
       return errorResponse("feed-unavailable", 502);

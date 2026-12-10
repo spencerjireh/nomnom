@@ -1,8 +1,8 @@
-// SEND = broadcast one file into a feed. Refresh the roster (TOFU on new
-// members), seal the post, PUT it to a random slot. Mirrors nomnom.py cmd_send.
+// SEND = broadcast one file into a feed. Refresh the roster (pinning new
+// devices), seal the post, PUT it to a random slot. Mirrors nomnom.py cmd_send.
 
 import { cryptoClient } from "../worker/cryptoClient";
-import { feedContext, refreshRoster, type TofuHooks } from "./feed-actions";
+import { feedContext, refreshRoster, type PinHooks } from "./feed-actions";
 import { randomToken } from "../util/ids";
 import { MAX_PAYLOAD_BYTES } from "../config";
 import type { Feed, Identity, Member, OnProgress } from "../types";
@@ -11,7 +11,7 @@ export interface SendParams {
   feed: Feed;
   identity: Identity;
   payload: { name: string; data: ArrayBuffer };
-  hooks: TofuHooks;
+  hooks: PinHooks;
   onProgress: OnProgress;
   onRoster?: (roster: Member[]) => void;
   signal: AbortSignal;
@@ -57,7 +57,7 @@ export async function runSend(p: SendParams): Promise<{ recipients: number; slot
 
   p.onProgress(SEAL_FRACTION);
   const slotId = randomToken(12);
-  await ctx.client.putSlot(ctx.feed.feed_id, ctx.feedKey, slotId, new Uint8Array(blob), p.signal);
+  await ctx.client.putSlot(ctx.feed.feed_id, ctx.authKey, slotId, new Uint8Array(blob), p.signal);
   p.onProgress(1);
   return { recipients: others.length, slotId };
 }

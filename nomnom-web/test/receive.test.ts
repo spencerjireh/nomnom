@@ -4,6 +4,7 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runReceive, type ReceiveParams } from "../src/orchestration/receive";
+import { RelayError } from "../src/relay/errors";
 import type { FeedContext } from "../src/orchestration/feed-actions";
 import type { FeedClient, FeedFrame } from "../src/relay/feed-client";
 import { WS_RECONNECT_MIN_MS } from "../src/config";
@@ -23,8 +24,9 @@ function makeFeed(): Feed {
   return {
     name: "channel",
     feed_id: "feedtoken01",
-    feed_token: "feedtoken01",
-    url: "https://relay.test/f/feedtoken01",
+    relay_url: "https://relay.test",
+    auth_key: "11".repeat(32),
+    feed_key: "22".repeat(32),
     joined_at: 1_700_000_000,
     member_id: "me-member-id",
     members_cache: [
@@ -110,14 +112,14 @@ function makeParams(
   const ctx: FeedContext = {
     feed,
     identity: { name: "me", device_id: "dev", sig_priv: "00", sig_pub: SELF_PUB },
-    feedKey: new Uint8Array(32),
+    authKey: new Uint8Array(32),
     feedKeyHex: "00".repeat(32),
     client,
   };
   return {
     feed,
     identity: ctx.identity,
-    hooks: { isPinned: () => true, onTofu: async () => true, pinPeer: vi.fn(), ...hooks },
+    hooks: { isPinned: () => true, pinPeer: vi.fn(), ...hooks },
     onFile: vi.fn(),
     onAdvance: vi.fn(),
     onRoster: vi.fn(),
@@ -261,37 +263,58 @@ describe("runReceive (WebSocket frames)", () => {
     await expect(done).resolves.toBe(2);
   });
 
-  it("runs TOFU on an unseen member join and updates the roster; leave removes", async () => {
+  it("pins an unseen member on join without prompting and updates the roster; leave removes", async () => {
     vi.useFakeTimers();
-    const onTofu = vi.fn(async () => true);
     const pinPeer = vi.fn();
     const { client, source } = makeStub();
     const ac = new AbortController();
-    const p = makeParams(client, ac.signal, { isPinned: () => false, onTofu, pinPeer });
+    const p = makeParams(client, ac.signal, { isPinned: () => false, pinPeer });
     const done = runReceive(p);
     await vi.advanceTimersByTimeAsync(0);
-    onTofu.mockClear(); // ignore anything the initial refresh did
-    pinPeer.mockClear();
+    pinPeer.mockClear(); // ignore anything the initial refresh did
 
     const carol: Member = { member_id: "carol-id", identity_pubkey: NEW_PUB, name: "carol", joined_at: 5 };
     source.push({ type: "member", action: "join", member: carol });
     await vi.advanceTimersByTimeAsync(0);
-    expect(onTofu).toHaveBeenCalledTimes(1);
-    expect(onTofu).toHaveBeenCalledWith(expect.objectContaining({ peerName: "carol", sigPub: NEW_PUB }));
+    expect(pinPeer).toHaveBeenCalledTimes(1);
     expect(pinPeer).toHaveBeenCalledWith(NEW_PUB, "carol");
     const rosterAfterJoin = p.onRoster.mock.calls.at(-1)![0] as Member[];
     expect(rosterAfterJoin.map((m) => m.member_id)).toContain("carol-id");
 
-    // A repeat join (rename) does not re-prompt.
+    // A repeat join (rename) is not pinned a second time.
     source.push({ type: "member", action: "join", member: { ...carol, name: "carol2" } });
     await vi.advanceTimersByTimeAsync(0);
-    expect(onTofu).toHaveBeenCalledTimes(1);
+    expect(pinPeer).toHaveBeenCalledTimes(1);
 
     source.push({ type: "member", action: "leave", member: carol });
     await vi.advanceTimersByTimeAsync(0);
     const rosterAfterLeave = p.onRoster.mock.calls.at(-1)![0] as Member[];
     expect(rosterAfterLeave.map((m) => m.member_id)).not.toContain("carol-id");
 
+    ac.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    await done;
+  });
+
+  it("stops for good when the relay does not know the channel", async () => {
+    // A roster fetch that 401s must reject the watch instead of opening the
+    // socket and retrying: each retry is a counted failure at the relay.
+    const { client, source, listMembers } = makeStub();
+    listMembers.mockImplementation(() => Promise.reject(new RelayError(401, "unauthorized")));
+    const p = makeParams(client, new AbortController().signal);
+    await expect(runReceive(p)).rejects.toMatchObject({ status: 401, reason: "unauthorized" });
+    expect(source.opens).toEqual([]);
+    expect(listMembers).toHaveBeenCalledTimes(1);
+  });
+
+  it("a transient roster failure still opens the socket", async () => {
+    vi.useFakeTimers();
+    const { client, source, listMembers } = makeStub();
+    listMembers.mockImplementationOnce(() => Promise.reject(new RelayError(503, "boom")));
+    const ac = new AbortController();
+    const done = runReceive(makeParams(client, ac.signal));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(source.opens).toEqual([0]);
     ac.abort();
     await vi.advanceTimersByTimeAsync(0);
     await done;

@@ -1,7 +1,7 @@
 // RECEIVE = watch a feed for new posts. The relay pushes typed frames over a
 // WebSocket (post / member / deleted). For each post, GET it, feed_open
 // (verifies signature + content hash), skip our own posts, then hand the file
-// to onFile. Member frames keep the roster fresh (TOFU on first sight);
+// to onFile. Member frames keep the roster fresh (new devices are pinned);
 // deleted frames drop rows. Runs until the signal aborts. Mirrors nomnom.py
 // cmd_receive, which long-polls the same index instead.
 
@@ -10,12 +10,13 @@ import {
   feedContext,
   knownIdentities,
   refreshRoster,
-  tofuMember,
+  pinMember,
   type FeedContext,
-  type TofuHooks,
+  type PinHooks,
 } from "./feed-actions";
 import { WS_RECONNECT_MIN_MS } from "../config";
 import { sleep } from "../util/sleep";
+import { isAuthFailure } from "../relay/errors";
 import type { FeedHeader } from "../crypto/feeds";
 import type { FeedFrame } from "../relay/feed-client";
 import type { Feed, Identity, Member } from "../types";
@@ -31,7 +32,7 @@ export interface ReceivedFile {
 export interface ReceiveParams {
   feed: Feed;
   identity: Identity;
-  hooks: TofuHooks;
+  hooks: PinHooks;
   onFile: (f: ReceivedFile) => void;
   /** Persist forward progress (last_seq). */
   onAdvance: (lastSeq: number) => void;
@@ -43,7 +44,9 @@ export interface ReceiveParams {
   ctx?: FeedContext;
 }
 
-/** Watch until aborted; returns the number of files received. */
+/** Watch until aborted; returns the number of files received. Rejects (with
+ * the relay's 401) if the relay does not know this channel: the caller should
+ * tell the user rather than keep asking. */
 export async function runReceive(p: ReceiveParams): Promise<number> {
   const ctx = p.ctx ?? feedContext(p.feed, p.identity);
   let lastSeq = p.feed.last_seq;
@@ -57,17 +60,19 @@ export async function runReceive(p: ReceiveParams): Promise<number> {
     }
   };
 
-  // Identities TOFU has already considered this session (seeded from the
-  // cache), so a member frame for a known device never re-prompts.
+  // Identities already considered this session (seeded from the cache), so a
+  // member frame for a known device is not pinned twice.
   const known = knownIdentities(p.feed);
 
-  // One roster fetch up front so TOFU runs on members already present before
-  // any post arrives. Non-fatal: the socket's member frames take over from here.
+  // One roster fetch up front so devices already present are known before
+  // any post arrives. Non-fatal (the socket's member frames take over from
+  // here) unless the relay does not know the channel at all.
   try {
     roster = await refreshRoster(ctx, p.hooks, p.signal, known);
     p.onRoster?.(roster);
-  } catch {
+  } catch (e) {
     if (p.signal.aborted) return count;
+    if (isAuthFailure(e)) throw e;
   }
 
   // Process one post frame: fetch, open, verify, emit. Returns false only on a
@@ -80,7 +85,7 @@ export async function runReceive(p: ReceiveParams): Promise<number> {
 
     let raw: ArrayBuffer | null;
     try {
-      raw = await ctx.client.getSlot(ctx.feed.feed_id, ctx.feedKey, slotId, { signal: p.signal });
+      raw = await ctx.client.getSlot(ctx.feed.feed_id, ctx.authKey, slotId, { signal: p.signal });
     } catch {
       return false;
     }
@@ -110,13 +115,12 @@ export async function runReceive(p: ReceiveParams): Promise<number> {
     }
 
     // Resolve the sender from the roster. A post frame can beat its join frame
-    // only across a reconnect, so if the sender is unknown, do a plain
-    // (no-TOFU) roster fetch to name them. TOFU is advisory — delivery never
-    // blocks on it.
+    // only across a reconnect, so if the sender is unknown, do a plain roster
+    // fetch to name them.
     let found = roster.find((m) => m.member_id === header.smid);
     if (!found) {
       try {
-        roster = await ctx.client.listMembers(ctx.feed.feed_id, ctx.feedKey, {
+        roster = await ctx.client.listMembers(ctx.feed.feed_id, ctx.authKey, {
           signal: p.signal,
         });
         p.onRoster?.(roster);
@@ -147,7 +151,7 @@ export async function runReceive(p: ReceiveParams): Promise<number> {
       roster = roster.filter((x) => x.member_id !== m.member_id);
     } else {
       roster = [...roster.filter((x) => x.member_id !== m.member_id), m];
-      await tofuMember(m, ctx, p.hooks, known);
+      pinMember(m, ctx, p.hooks, known);
     }
     p.onRoster?.(roster);
   };
@@ -157,7 +161,7 @@ export async function runReceive(p: ReceiveParams): Promise<number> {
   // the watch for the rest of the session.
   while (!p.signal.aborted) {
     try {
-      for await (const frame of ctx.client.watch(ctx.feed.feed_id, ctx.feedKey, {
+      for await (const frame of ctx.client.watch(ctx.feed.feed_id, ctx.authKey, {
         getSince: () => lastSeq,
         signal: p.signal,
       })) {
@@ -170,8 +174,9 @@ export async function runReceive(p: ReceiveParams): Promise<number> {
         }
       }
       if (p.signal.aborted) break;
-    } catch {
+    } catch (e) {
       if (p.signal.aborted) break;
+      if (isAuthFailure(e)) throw e; // the channel is gone: stop asking
     }
     await sleep(WS_RECONNECT_MIN_MS, p.signal);
   }
