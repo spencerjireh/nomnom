@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+import curses
+import io
 import json
 import os
 import subprocess
@@ -17,6 +19,7 @@ import sys
 import threading
 import time
 import zipfile
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -824,10 +827,12 @@ class TestMoreMenu:
         # `v` cycle; those must NOT be in the "more" overlay.
         for excluded in ("Bundle", "Send", "Commit", "PR", "Item"):
             assert excluded not in nomnom._MORE_VERBS
-        assert nomnom._MORE_VERBS == ("Receive", "Channel", "Rebuild", "Extensions")
+        assert nomnom._MORE_VERBS == ("Feed", "Receive", "Channel", "Rebuild", "Extensions")
 
-    def test_open_more_verb_mapping(self):
+    def test_open_more_verb_mapping(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
         expected = {
+            "Feed": nomnom.FeedScreen,
             "Receive": nomnom.ReceiveScreen,
             "Channel": nomnom.ChannelScreen,
             "Rebuild": nomnom.RebuildScreen,
@@ -6335,3 +6340,728 @@ class TestCmdChannel:
         rc = nomnom.cmd_channel(argparse.Namespace())
         assert rc == 1
         assert "no channel yet" in capsys.readouterr().err
+
+
+# ---------- the feed: cache, sync, commands, TUI screen ----------
+
+
+def _cached(sid: str, **over) -> dict:
+    """A post in the cache's form."""
+    return {
+        "sid": sid, "seq": 1, "rev": 1, "pinned": False, "pa": 1_800_000_000,
+        "ea": 0, "smid": "m", "sik": "ab" * 32, "sender": "bob",
+        "text": f"text of {sid}", "att": [], **over,
+    }
+
+
+@pytest.fixture
+def feed_pair(mock_relay, tmp_path, monkeypatch):
+    """A channel on the mock relay with two devices. `alice` is this device
+    (its channel is the one stored in feeds.json, and it holds the identity
+    that signs); `bob` is a second device that only reads."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    cfg = mock_relay.cfg()
+    ident = nomnom._load_identity()
+    fid = nomnom.secrets.token_urlsafe(16)
+    key = nomnom.secrets.token_bytes(32)
+    alice_id, bob_id = "a" * 32, "b" * 32
+    nomnom._relay_mint_feed(
+        cfg, feed_id=fid, auth_key=key,
+        member_card={"member_id": alice_id, "identity_pubkey": ident["sig_pub"], "name": "alice"},
+    )
+    nomnom._relay_put_member(
+        cfg, fid, key, bob_id,
+        {"member_id": bob_id, "identity_pubkey": "11" * 32, "name": "bob"},
+    )
+
+    def device(member_id: str, name: str) -> nomnom.Feed:
+        return nomnom.Feed(
+            name=name, feed_id=fid, relay_url=cfg["url"],
+            auth_key=key.hex(), feed_key=_TEST_FEED_KEY.hex(),
+            joined_at=1, member_id=member_id, allow_private=True,
+        )
+
+    alice = device(alice_id, nomnom._CHANNEL_NAME)
+    bob = device(bob_id, "bobs-copy")  # a name feeds.json does not hold
+    store = nomnom._empty_feeds_config()
+    nomnom._add_or_replace_feed(store, alice)
+    nomnom._save_feeds_config(store)
+    return cfg, key, alice, bob
+
+
+class TestFeedCache:
+    @pytest.fixture
+    def db(self, tmp_path):
+        conn = nomnom._cache_open(tmp_path / "cache.db")
+        yield conn
+        conn.close()
+
+    def test_starts_empty_and_is_private(self, db, tmp_path):
+        assert nomnom._cache_load(db, "feed-a") == ({}, 0)
+        assert (tmp_path / "cache.db").stat().st_mode & 0o777 == 0o600
+
+    def test_put_replace_remove_and_channels_stay_apart(self, db):
+        att = [{"bid": "b1", "fn": "写真.png", "fs": 3, "ch": "aa" * 32, "mime": "image/png"}]
+        nomnom._cache_apply(db, "feed-a", put=[_cached("s1"), _cached("s2", att=att, pinned=True)], cursor=2)
+        nomnom._cache_apply(db, "feed-b", put=[_cached("s1", text="other channel")], cursor=9)
+        nomnom._cache_apply(
+            db, "feed-a", put=[_cached("s1", rev=2, text="edited")], remove=["s2"], cursor=4,
+        )
+        posts, cursor = nomnom._cache_load(db, "feed-a")
+        assert cursor == 4
+        assert posts == {"s1": _cached("s1", rev=2, text="edited")}
+        posts_b, cursor_b = nomnom._cache_load(db, "feed-b")
+        assert (posts_b["s1"]["text"], cursor_b) == ("other channel", 9)
+
+    def test_attachments_and_pin_round_trip(self, db):
+        att = [{"bid": "b1", "fn": "写真.png", "fs": 3, "ch": "aa" * 32, "mime": "image/png"}]
+        nomnom._cache_apply(db, "f", put=[_cached("s1", att=att, pinned=True, text="多言語 #tag")])
+        post = nomnom._cache_load(db, "f")[0]["s1"]
+        assert post["att"] == att
+        assert post["pinned"] is True
+        assert post["text"] == "多言語 #tag"
+
+    def test_cursor_never_moves_backwards(self, db):
+        nomnom._cache_apply(db, "f", cursor=10)
+        nomnom._cache_apply(db, "f", cursor=3)
+        nomnom._cache_apply(db, "f", put=[_cached("s1")])
+        assert nomnom._cache_load(db, "f")[1] == 10
+
+    def test_survives_reopen(self, tmp_path):
+        path = tmp_path / "c.db"
+        first = nomnom._cache_open(path)
+        nomnom._cache_apply(first, "f", put=[_cached("s1")], cursor=5)
+        first.close()
+        second = nomnom._cache_open(path)
+        assert nomnom._cache_load(second, "f") == ({"s1": _cached("s1")}, 5)
+        second.close()
+
+    def test_a_cache_from_another_schema_version_is_emptied(self, tmp_path):
+        path = tmp_path / "c.db"
+        db = nomnom._cache_open(path)
+        nomnom._cache_apply(db, "f", put=[_cached("s1")], cursor=5)
+        db.execute("PRAGMA user_version = 99")
+        db.commit()
+        db.close()
+        db = nomnom._cache_open(path)
+        assert nomnom._cache_load(db, "f") == ({}, 0)
+        db.close()
+
+    def test_a_failed_step_changes_nothing(self, db):
+        nomnom._cache_apply(db, "f", put=[_cached("s1")], cursor=1)
+        with pytest.raises(KeyError):
+            nomnom._cache_apply(db, "f", put=[_cached("s2"), {"sid": "broken"}], remove=["s1"], cursor=9)
+        assert nomnom._cache_load(db, "f") == ({"s1": _cached("s1")}, 1)
+
+    def test_drop_removes_the_file(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+        nomnom._cache_open().close()
+        assert nomnom._cache_path().exists()
+        nomnom._cache_drop()
+        assert not nomnom._cache_path().exists()
+        nomnom._cache_drop()  # already gone is fine
+
+    def test_joining_a_different_channel_drops_the_cache(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+        relay = {"url": "https://relay.example.com"}
+        kw = dict(member_id="m", joined_at=1, members=[])
+        nomnom._store_channel(relay, "feed-one", b"\x01" * 32, b"\x02" * 32, **kw)
+        db = nomnom._cache_open()
+        nomnom._cache_apply(db, "feed-one", put=[_cached("s1")], cursor=3)
+        db.close()
+        # Re-joining the same channel keeps what is cached.
+        nomnom._store_channel(relay, "feed-one", b"\x01" * 32, b"\x02" * 32, **kw)
+        assert nomnom._cache_path().exists()
+        nomnom._store_channel(relay, "feed-two", b"\x03" * 32, b"\x04" * 32, **kw)
+        assert not nomnom._cache_path().exists()
+
+
+class TestFeedSync:
+    """A second device follows the first through the change cursor, against
+    the mock relay over real HTTP."""
+
+    @pytest.fixture
+    def bob_db(self, tmp_path):
+        conn = nomnom._cache_open(tmp_path / "bob.db")
+        yield conn
+        conn.close()
+
+    def _sync(self, bob, db, posts, cursor):
+        return nomnom._feed_sync(bob, db, posts, cursor)
+
+    def test_post_edit_pin_delete_all_arrive(self, feed_pair, bob_db, monkeypatch):
+        cfg, key, alice, bob = feed_pair
+        s1, _ = nomnom._feed_post(alice, "first draft #work", [("a.txt", b"alpha")])
+        s2, _ = nomnom._feed_post(alice, "second", [])
+        posts: dict = {}
+        cursor, complete = self._sync(bob, bob_db, posts, 0)
+        assert complete
+        assert set(posts) == {s1, s2}
+        assert posts[s1]["text"] == "first draft #work"
+        assert posts[s1]["sender"] == "alice"
+        assert [(a["fn"], a["fs"]) for a in posts[s1]["att"]] == [("a.txt", 5)]
+        assert (posts[s1]["rev"], posts[s1]["pinned"], posts[s1]["ea"]) == (1, False, 0)
+
+        # Edit: the new revision replaces the old, posted-at is unchanged.
+        nomnom._feed_edit(alice, posts[s1], "final #work")
+        cursor, _ = self._sync(bob, bob_db, posts, cursor)
+        assert (posts[s1]["text"], posts[s1]["rev"]) == ("final #work", 2)
+        assert posts[s1]["ea"] >= posts[s1]["pa"] > 0
+        assert posts[s1]["att"][0]["fn"] == "a.txt"
+
+        # Pin: same revision, so nothing is downloaded.
+        fetched = []
+        real = nomnom._fetch_post
+        monkeypatch.setattr(nomnom, "_fetch_post", lambda **kw: fetched.append(kw) or real(**kw))
+        nomnom._feed_set_pinned(alice, posts[s1], True)
+        cursor, _ = self._sync(bob, bob_db, posts, cursor)
+        assert posts[s1]["pinned"] is True and fetched == []
+        nomnom._feed_set_pinned(alice, posts[s1], False)
+        cursor, _ = self._sync(bob, bob_db, posts, cursor)
+        assert posts[s1]["pinned"] is False and fetched == []
+
+        # Delete: gone here too, and from the cache on disk.
+        nomnom._feed_delete(alice, posts[s2])
+        cursor, _ = self._sync(bob, bob_db, posts, cursor)
+        assert set(posts) == {s1}
+        on_disk, disk_cursor = nomnom._cache_load(bob_db, bob.feed_id)
+        assert on_disk == posts and disk_cursor == cursor
+
+        # Nothing new: nothing changes.
+        assert self._sync(bob, bob_db, posts, cursor) == (cursor, True)
+
+    def test_a_post_created_and_deleted_between_syncs_never_appears(self, feed_pair, bob_db):
+        _, _, alice, bob = feed_pair
+        s1, _ = nomnom._feed_post(alice, "blink", [])
+        nomnom._feed_delete(alice, {"sid": s1})
+        posts: dict = {}
+        _, complete = self._sync(bob, bob_db, posts, 0)
+        assert complete and posts == {}
+
+    def test_edit_conflict_is_refused(self, feed_pair, bob_db):
+        _, _, alice, bob = feed_pair
+        s1, _ = nomnom._feed_post(alice, "v1", [])
+        posts: dict = {}
+        self._sync(bob, bob_db, posts, 0)
+        stale = dict(posts[s1])
+        nomnom._feed_edit(alice, posts[s1], "v2")
+        with pytest.raises(nomnom.NomnomError, match="changed on another device"):
+            nomnom._feed_edit(alice, stale, "v2 from a stale copy")
+
+    def test_edit_cannot_empty_a_post_without_files(self, feed_pair):
+        _, _, alice, _ = feed_pair
+        with pytest.raises(nomnom.NomnomError, match="needs text or a file"):
+            nomnom._feed_edit(alice, _cached("s1"), "")
+
+    def test_a_failed_download_stops_the_step_before_that_post(self, feed_pair, bob_db, monkeypatch):
+        _, _, alice, bob = feed_pair
+        s1, _ = nomnom._feed_post(alice, "one", [])
+        s2, _ = nomnom._feed_post(alice, "two", [])
+        s3, _ = nomnom._feed_post(alice, "three", [])
+        real = nomnom._fetch_post
+        broken = {s2}
+
+        def flaky(**kw):
+            if kw["slot_id"] in broken:
+                raise nomnom.NomnomTransportError("network down")
+            return real(**kw)
+
+        monkeypatch.setattr(nomnom, "_fetch_post", flaky)
+        posts: dict = {}
+        cursor, complete = self._sync(bob, bob_db, posts, 0)
+        # s3 is fine but is not taken ahead of s2: the cursor would pass s2.
+        assert not complete and set(posts) == {s1}
+        assert cursor == posts[s1]["seq"]
+
+        broken.clear()
+        cursor, complete = self._sync(bob, bob_db, posts, cursor)
+        assert complete and set(posts) == {s1, s2, s3}
+
+    def test_a_post_that_fails_verification_is_skipped_for_good(self, feed_pair, bob_db, monkeypatch):
+        _, _, alice, bob = feed_pair
+        s1, _ = nomnom._feed_post(alice, "bad", [])
+        s2, _ = nomnom._feed_post(alice, "good", [])
+        real = nomnom._fetch_post
+
+        def tampered(**kw):
+            if kw["slot_id"] == s1:
+                raise nomnom.NomnomError("feed post rejected: authentication failed")
+            return real(**kw)
+
+        monkeypatch.setattr(nomnom, "_fetch_post", tampered)
+        posts: dict = {}
+        cursor, complete = self._sync(bob, bob_db, posts, 0)
+        assert complete and set(posts) == {s2}
+        assert cursor == posts[s2]["seq"]
+
+    def test_a_post_signed_by_the_wrong_key_for_its_member_is_dropped(self, feed_pair, bob_db):
+        _, _, alice, bob = feed_pair
+        # The roster says bob's key is 11.., but this post claims to be bob's
+        # and is signed with this machine's key.
+        nomnom._feed_post(bob, "i am bob, honest", [])
+        good, _ = nomnom._feed_post(alice, "real", [])
+        posts: dict = {}
+        self._sync(bob, bob_db, posts, 0)
+        assert set(posts) == {good}
+
+    def test_auth_failure_is_not_swallowed(self, feed_pair, bob_db):
+        _, _, _, bob = feed_pair
+        bob.auth_key = "00" * 32
+        with pytest.raises(nomnom.NomnomAuthError):
+            self._sync(bob, bob_db, {}, 0)
+
+    def test_sync_rows_ignores_rows_at_or_below_the_cursor(self, feed_pair, monkeypatch):
+        cfg, key, alice, bob = feed_pair
+        monkeypatch.setattr(nomnom, "_fetch_post", lambda **kw: pytest.fail("fetched"))
+        held = {"s1": _cached("s1", rev=2, seq=5)}
+        rows = [
+            {"seq": 4, "slot_id": "old", "rev": 1, "pinned": 0, "deleted": 0},
+            {"seq": 5, "slot_id": "s1", "rev": 2, "pinned": 0, "deleted": 0},
+            {"seq": 6, "slot_id": "s1", "rev": 2, "pinned": 1, "deleted": 0},
+        ]
+        put, remove, cursor, complete = nomnom._sync_rows(
+            bob, cfg, key, _TEST_FEED_KEY, rows, 5, held,
+        )
+        assert (remove, cursor, complete) == ([], 6, True)
+        assert put == [_cached("s1", rev=2, seq=6, pinned=True)]
+
+    def test_save_attachments_writes_verified_files_without_overwriting(self, feed_pair, bob_db, tmp_path):
+        _, _, alice, bob = feed_pair
+        s1, _ = nomnom._feed_post(alice, "", [("a.txt", b"alpha"), ("b.bin", b"\x00\x01")])
+        posts: dict = {}
+        self._sync(bob, bob_db, posts, 0)
+        out = tmp_path / "out"
+        out.mkdir()
+        (out / "a.txt").write_bytes(b"already here")
+        saved = nomnom._feed_save_attachments(bob, posts[s1], out)
+        assert (out / "a.txt").read_bytes() == b"already here"
+        assert sorted(p.read_bytes() for p in saved) == [b"\x00\x01", b"alpha"]
+        assert len({p.name for p in saved}) == 2 and "a.txt" not in {p.name for p in saved}
+
+        nomnom._feed_delete(alice, posts[s1])
+        with pytest.raises(nomnom.NomnomError):
+            nomnom._feed_save_attachments(bob, posts[s1], out)
+
+
+class TestFeedViewHelpers:
+    def test_sorted_puts_pinned_first_then_newest(self):
+        posts = [
+            _cached("old", pa=10), _cached("new", pa=30),
+            _cached("pinned-old", pa=5, pinned=True), _cached("mid", pa=20, seq=99),
+            _cached("pinned-new", pa=6, pinned=True),
+        ]
+        assert [p["sid"] for p in nomnom._feed_sorted(posts)] == [
+            "pinned-new", "pinned-old", "new", "mid", "old",
+        ]
+
+    def test_filter_needs_every_word_and_understands_tags(self):
+        p = _cached(
+            "s", text="Dentist on Tuesday #health/teeth and #Todo", sender="macmini",
+            att=[{"bid": "b", "fn": "Invoice-March.pdf", "fs": 1, "ch": "aa" * 32, "mime": ""}],
+        )
+        hit = lambda q: nomnom._feed_filter([p], q) == [p]
+        assert hit("") and hit("   ")
+        assert hit("tuesday DENTIST") and not hit("dentist friday")
+        assert hit("invoice") and hit("macmini")
+        assert hit("#todo") and hit("#health") and hit("#health/teeth")
+        assert not hit("#heal") and not hit("#work")
+        assert hit("#todo dentist") and not hit("#todo plumber")
+        assert hit("#")  # a lone # is just a character to look for
+
+    def test_summary_is_the_first_line_or_the_file_names(self):
+        att = [{"bid": "b", "fn": "a.txt", "fs": 1, "ch": "", "mime": ""},
+               {"bid": "c", "fn": "b.png", "fs": 1, "ch": "", "mime": ""}]
+        assert nomnom._post_summary(_cached("s", text="\n\n  hello there  \nmore")) == "hello there"
+        assert nomnom._post_summary(_cached("s", text="note", att=att)) == "note  [2 files]"
+        assert nomnom._post_summary(_cached("s", text="note", att=att[:1])) == "note  [1 file]"
+        assert nomnom._post_summary(_cached("s", text="", att=att)) == "a.txt, b.png"
+        assert nomnom._post_summary(_cached("s", text="")) == "(empty)"
+
+    def test_when_shows_the_year_only_for_other_years(self):
+        now = datetime(2026, 12, 10, 12, 0).timestamp()
+        assert nomnom._fmt_when(int(datetime(2026, 3, 4, 9, 5).timestamp()), now) == "03-04 09:05"
+        assert nomnom._fmt_when(int(datetime(2025, 3, 4, 9, 5).timestamp()), now) == "2025-03-04 09:05"
+
+    def test_post_lines(self):
+        feed = _make_feed()
+        now = datetime(2026, 12, 10, 12, 0).timestamp()
+        post = _cached(
+            "s", pa=int(datetime(2026, 12, 9, 8, 30).timestamp()), ea=5, pinned=True,
+            smid=feed.member_id, text="line one\nline two",
+            att=[{"bid": "b", "fn": "a.txt", "fs": 2048, "ch": "", "mime": ""}],
+        )
+        lines = nomnom._post_lines(post, feed, now=now)
+        assert lines[0] == "12-09 08:30  you  (edited)  [pinned]"
+        assert lines[1:3] == ["  line one", "  line two"]
+        assert lines[3].startswith("  + a.txt (")
+        other = nomnom._post_lines(_cached("s", pa=post["pa"]), feed, now=now)
+        assert other[0] == "12-09 08:30  bob"
+
+    @pytest.mark.parametrize("text", ["é", "日本", "🙂", "a"])
+    def test_utf8_key_assembles_characters_from_bytes(self, text):
+        pending, out = b"", ""
+        for b in text.encode():
+            pending, piece = nomnom._utf8_key(pending, b)
+            out += piece
+        assert (pending, out) == (b"", text)
+
+    def test_utf8_key_drops_bytes_that_are_not_utf8(self):
+        assert nomnom._utf8_key(b"", 0xFF) == (b"", "")
+        assert nomnom._utf8_key(b"\xc3", 0x41) == (b"", "")
+
+
+class TestCmdFeedAndPost:
+    def _post(self, monkeypatch, *argv, stdin=None, tty=True):
+        if stdin is not None:
+            monkeypatch.setattr(sys, "stdin", io.StringIO(stdin))
+        else:
+            monkeypatch.setattr(sys.stdin, "isatty", lambda: tty, raising=False)
+        return nomnom._dispatch_subcommand(["post", *argv])
+
+    def _feed(self, *argv):
+        return nomnom._dispatch_subcommand(["feed", *argv])
+
+    def test_post_then_feed_round_trip(self, feed_pair, monkeypatch, capsys, tmp_path):
+        f = tmp_path / "list.txt"
+        f.write_bytes(b"milk")
+        assert self._post(monkeypatch, "buy", "milk", "#errands", "-a", str(f)) == 0
+        assert "posted to your channel (1 other device(s))" in capsys.readouterr().err
+        assert self._post(monkeypatch, stdin="from a pipe\nsecond line\n") == 0
+        capsys.readouterr()
+
+        assert self._feed() == 0
+        out = capsys.readouterr().out
+        assert "  buy milk #errands" in out and "  + list.txt (4B)" in out
+        assert "  from a pipe\n  second line" in out
+        assert out.count("  you") == 2
+        # Newest first.
+        assert out.index("from a pipe") < out.index("buy milk")
+
+    def test_feed_filters_limits_and_reads_offline(self, feed_pair, monkeypatch, capsys):
+        _, _, alice, _ = feed_pair
+        for i in range(3):
+            nomnom._feed_post(alice, f"note {i} #n{i}", [])
+        assert self._feed("-n", "2") == 0
+        cap = capsys.readouterr()
+        assert cap.out.count("note ") == 2 and "1 older not shown" in cap.err
+        assert self._feed("#n1") == 0
+        assert capsys.readouterr().out.count("note ") == 1
+        assert self._feed("nothing-like-this") == 0
+        cap = capsys.readouterr()
+        assert cap.out == "" and "no posts match" in cap.err
+
+        # With the relay unreachable the cached feed still prints.
+        monkeypatch.setattr(
+            nomnom, "_relay_list_feed_slots",
+            lambda *a, **k: (_ for _ in ()).throw(nomnom.NomnomError("relay down")),
+        )
+        assert self._feed("--all") == 0
+        cap = capsys.readouterr()
+        assert cap.out.count("note ") == 3 and "as last synced" in cap.err
+        monkeypatch.setattr(nomnom, "_relay_list_feed_slots", lambda *a, **k: pytest.fail("contacted"))
+        monkeypatch.setattr(nomnom, "_relay_list_members", lambda *a, **k: pytest.fail("contacted"))
+        assert self._feed("--offline") == 0
+        assert capsys.readouterr().out.count("note ") == 3
+
+    def test_empty_feed_says_how_to_start(self, feed_pair, capsys):
+        assert self._feed() == 0
+        assert "no posts yet" in capsys.readouterr().err
+
+    def test_post_refuses_nothing_and_missing_files(self, feed_pair, monkeypatch, capsys):
+        assert self._post(monkeypatch) == 1
+        assert "nothing to post" in capsys.readouterr().err
+        assert self._post(monkeypatch, "hi", "-a", "/no/such/file") == 1
+        assert "not a file" in capsys.readouterr().err
+        assert self._post(monkeypatch, stdin="   \n") == 1
+
+    def test_both_need_a_channel(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+        assert self._feed() == 1
+        assert self._post(monkeypatch, "hi") == 1
+        assert capsys.readouterr().err.count("no channel yet") == 2
+
+    def test_are_subcommands(self):
+        assert "feed" in nomnom.SUBCOMMANDS and "post" in nomnom.SUBCOMMANDS
+
+
+class TestFeedScreen:
+    """The TUI feed, driven by key codes. The background sync thread is not
+    started (nothing calls on_idle); `sync` stands in for it."""
+
+    CTRL_D, CTRL_T, ESC, ENTER = 4, 20, 27, 10
+
+    def sync(self, screen):
+        before = dict(screen.posts)
+        posts = dict(screen.posts)
+        db = nomnom._cache_open(nomnom._cache_path().with_name("scratch.db"))
+        try:
+            nomnom._cache_apply(db, screen.feed.feed_id, put=list(before.values()), cursor=screen.cursor)
+            cursor, _ = nomnom._feed_sync(screen.feed, db, posts, screen.cursor)
+        finally:
+            db.close()
+            nomnom._cache_path().with_name("scratch.db").unlink()
+        put = [p for sid, p in posts.items() if before.get(sid) != p]
+        remove = [sid for sid in before if sid not in posts]
+        screen.apply_changes(put, remove, cursor)
+
+    def keys(self, screen, text):
+        for c in text:
+            screen.handle_key(ord(c))
+
+    def text(self, screen, h=24, w=80):
+        rows = screen.view(h, w)
+        assert len(rows) == h and all(len(t) <= w for t, _ in rows)
+        return "\n".join(t for t, _ in rows)
+
+    def test_without_a_channel_it_explains_and_backs_out(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+        screen = nomnom.FeedScreen()
+        assert "no channel yet" in self.text(screen)
+        assert screen.handle_key(ord("n")) == nomnom.ScreenAction.CONTINUE
+        assert screen.mode == "list"
+        assert screen.handle_key(self.ESC) == nomnom.ScreenAction.BACK
+
+    def test_write_a_post_and_see_it(self, feed_pair):
+        screen = nomnom.FeedScreen()
+        assert "nothing here yet" in self.text(screen)
+        screen.handle_key(ord("n"))
+        self.keys(screen, "hello #world")
+        screen.handle_key(self.ENTER)
+        self.keys(screen, "line two")
+        assert "hello #world" in self.text(screen) and "new post" in self.text(screen)
+        screen.handle_key(self.CTRL_D)
+        assert (screen.mode, screen.status, screen.error) == ("list", "posted", "")
+        self.sync(screen)
+        [post] = screen.posts.values()
+        assert post["text"] == "hello #world\nline two"
+
+        # A second post becomes the selected one when it arrives.
+        screen.handle_key(ord("n"))
+        self.keys(screen, "newest")
+        screen.handle_key(self.CTRL_D)
+        self.sync(screen)
+        assert screen.current()["text"] == "newest"
+        nomnom._feed_delete(screen.feed, screen.current())
+        self.sync(screen)
+        assert "hello #world" in self.text(screen) and "1 post" in self.text(screen)
+
+        # Open it: the whole text shows.
+        screen.handle_key(self.ENTER)
+        assert screen.mode == "detail"
+        assert "line two" in self.text(screen) and "you ·" in self.text(screen)
+        screen.handle_key(self.ESC)
+        assert screen.mode == "list"
+
+    def test_opens_on_the_cache_with_no_relay(self, feed_pair, monkeypatch):
+        screen = nomnom.FeedScreen()
+        screen.handle_key(ord("n"))
+        self.keys(screen, "kept offline")
+        screen.handle_key(self.CTRL_D)
+        self.sync(screen)
+        screen.handle_key(ord("q"))
+
+        monkeypatch.setattr(nomnom, "_feed_request", lambda *a, **k: pytest.fail("contacted"))
+        again = nomnom.FeedScreen()
+        assert "kept offline" in self.text(again)
+        assert again.cursor == screen.cursor > 0
+
+    def test_escape_keeps_a_draft_for_next_time(self, feed_pair):
+        screen = nomnom.FeedScreen()
+        screen.handle_key(ord("n"))
+        self.keys(screen, "half a thought")
+        screen.handle_key(self.ESC)
+        assert screen.mode == "list" and "draft kept" in screen.status
+        screen.handle_key(ord("n"))
+        assert screen.buf == "half a thought"
+        screen.handle_key(127)
+        assert screen.buf == "half a though"
+
+    def test_publishing_nothing_is_refused_and_a_relay_error_keeps_the_text(self, feed_pair, monkeypatch):
+        screen = nomnom.FeedScreen()
+        screen.handle_key(ord("n"))
+        screen.handle_key(self.CTRL_D)
+        assert screen.mode == "compose" and "nothing to post" in screen.error
+        self.keys(screen, "important")
+        monkeypatch.setattr(
+            nomnom, "_feed_post",
+            lambda *a, **k: (_ for _ in ()).throw(nomnom.NomnomError("your channel is full")),
+        )
+        screen.handle_key(self.CTRL_D)
+        assert screen.mode == "compose" and screen.buf == "important"
+        assert "channel is full" in self.text(screen)
+
+    def test_non_ascii_typing(self, feed_pair):
+        screen = nomnom.FeedScreen()
+        screen.handle_key(ord("n"))
+        for b in "café 日本".encode():
+            screen.handle_key(b)
+        assert screen.buf == "café 日本"
+
+    def test_attach_a_file_to_a_new_post(self, feed_pair, tmp_path):
+        f = tmp_path / "pic.png"
+        f.write_bytes(b"\x89PNG")
+        screen = nomnom.FeedScreen()
+        screen.handle_key(ord("n"))
+        screen.handle_key(self.CTRL_T)
+        assert screen.mode == "attach"
+        self.keys(screen, "/no/such/file")
+        screen.handle_key(self.ENTER)
+        assert screen.mode == "attach" and "not a file" in screen.error
+        screen.path_buf = ""
+        self.keys(screen, str(f))
+        assert "file to attach" in self.text(screen)
+        screen.handle_key(self.ENTER)
+        assert screen.mode == "compose" and screen.attach == [str(f)]
+        assert "+ pic.png" in self.text(screen)
+        screen.handle_key(self.CTRL_D)  # files alone are a post
+        assert screen.status == "posted" and screen.attach == []
+        self.sync(screen)
+        [post] = screen.posts.values()
+        assert [(a["fn"], a["fs"]) for a in post["att"]] == [("pic.png", 4)]
+        assert "pic.png" in self.text(screen)
+
+    def test_edit_pin_delete(self, feed_pair):
+        _, _, alice, _ = feed_pair
+        nomnom._feed_post(alice, "older", [])
+        sid, _ = nomnom._feed_post(alice, "newer", [])
+        screen = nomnom.FeedScreen()
+        self.sync(screen)
+        # Make the order certain whatever second the two posts landed in.
+        screen.posts[sid]["pa"] += 10
+        assert screen.current()["sid"] == sid
+
+        screen.handle_key(ord("e"))
+        assert (screen.mode, screen.buf) == ("edit", "newer")
+        self.keys(screen, " and better")
+        screen.handle_key(self.CTRL_D)
+        assert (screen.mode, screen.status) == ("list", "saved")
+        self.sync(screen)
+        assert screen.posts[sid]["text"] == "newer and better"
+        assert screen.posts[sid]["rev"] == 2
+
+        # An edit that changes nothing sends nothing.
+        screen._select(sid)
+        screen.handle_key(ord("e"))
+        screen.handle_key(self.CTRL_D)
+        assert screen.status == "no changes"
+
+        screen.handle_key(ord("p"))
+        assert screen.status == "pinned"
+        self.sync(screen)
+        assert screen.posts[sid]["pinned"] is True
+        assert self.text(screen).splitlines()[1].startswith(" * ")
+        screen._select(sid)
+        screen.handle_key(ord("p"))
+        self.sync(screen)
+        assert screen.posts[sid]["pinned"] is False
+
+        # Delete asks first; anything but y keeps the post.
+        screen._select(sid)
+        screen.handle_key(ord("d"))
+        assert screen.mode == "confirm" and "every device" in self.text(screen)
+        screen.handle_key(ord("n"))
+        assert screen.mode == "list" and sid in screen.posts
+        screen.handle_key(ord("d"))
+        screen.handle_key(ord("y"))
+        assert sid not in screen.posts and screen.status == "deleted"
+        assert sid not in nomnom._cache_load(screen.db, alice.feed_id)[0]
+        self.sync(screen)
+        assert [p["text"] for p in screen.posts.values()] == ["older"]
+
+    def test_an_edit_that_lost_a_race_says_so_and_keeps_the_text(self, feed_pair):
+        _, _, alice, _ = feed_pair
+        sid, _ = nomnom._feed_post(alice, "v1", [])
+        screen = nomnom.FeedScreen()
+        self.sync(screen)
+        nomnom._feed_edit(alice, dict(screen.posts[sid]), "v2 from elsewhere")
+        screen.handle_key(ord("e"))
+        self.keys(screen, " mine")
+        screen.handle_key(self.CTRL_D)
+        assert screen.mode == "edit" and screen.buf == "v1 mine"
+        assert "changed on another device" in screen.error
+
+    def test_search_and_tags(self, feed_pair):
+        _, _, alice, _ = feed_pair
+        for text in ("groceries #errands", "invoice due #work/billing", "call mum"):
+            nomnom._feed_post(alice, text, [])
+        screen = nomnom.FeedScreen()
+        self.sync(screen)
+        screen.handle_key(ord("/"))
+        self.keys(screen, "#work")
+        assert [p["text"] for p in screen.visible()] == ["invoice due #work/billing"]
+        assert "1 of 3" in self.text(screen) and "/#work_" in self.text(screen)
+        screen.handle_key(self.ENTER)  # keep the filter, leave the box
+        assert not screen.searching and screen.query == "#work"
+        # Keys act on the filtered list again.
+        screen.handle_key(self.ENTER)
+        assert screen.mode == "detail" and "invoice due" in self.text(screen)
+        screen.handle_key(self.ESC)
+        screen.handle_key(self.ESC)  # first esc in the list clears the filter
+        assert screen.query == "" and len(screen.visible()) == 3
+        screen.handle_key(ord("/"))
+        self.keys(screen, "zzz")
+        assert "no posts match" in self.text(screen)
+        screen.handle_key(self.ESC)
+        assert screen.query == ""
+        assert screen.handle_key(self.ESC) == nomnom.ScreenAction.BACK
+
+    def test_moving_and_scrolling_stay_in_bounds(self, feed_pair):
+        _, _, alice, _ = feed_pair
+        for i in range(30):
+            nomnom._feed_post(alice, f"note {i:02d}", [])
+        screen = nomnom.FeedScreen()
+        self.sync(screen)
+        screen.handle_key(curses.KEY_UP)
+        assert screen.sel == 0
+        for _ in range(100):
+            screen.handle_key(ord("j"))
+        assert screen.sel == 29
+        # The selected row is on screen even in a short terminal.
+        rows = screen.view(10, 60)
+        assert [style for _, style in rows].count("cursor") == 1
+        screen.handle_key(ord("g"))
+        assert screen.sel == 0
+        screen.handle_key(ord("G"))
+        assert screen.sel == 29
+        # A tiny terminal still renders.
+        assert len(screen.view(4, 10)) == 4
+
+    def test_the_cursor_follows_its_post_when_the_list_changes(self, feed_pair):
+        _, _, alice, _ = feed_pair
+        a, _ = nomnom._feed_post(alice, "a", [])
+        screen = nomnom.FeedScreen()
+        self.sync(screen)
+        assert screen.current()["sid"] == a
+        screen.apply_changes([_cached("newer", pa=screen.posts[a]["pa"] + 100)], [], screen.cursor + 1)
+        assert screen.current()["sid"] == a and screen.sel == 1
+
+    def test_a_post_deleted_elsewhere_closes_its_detail_view(self, feed_pair):
+        _, _, alice, _ = feed_pair
+        a, _ = nomnom._feed_post(alice, "a", [])
+        screen = nomnom.FeedScreen()
+        self.sync(screen)
+        screen.handle_key(self.ENTER)
+        screen.apply_changes([], [a], screen.cursor + 1)
+        assert screen.mode == "list" and "deleted on another device" in screen.status
+
+    def test_save_files(self, feed_pair, tmp_path, monkeypatch):
+        _, _, alice, _ = feed_pair
+        nomnom._feed_post(alice, "with file", [("a.txt", b"alpha")])
+        screen = nomnom.FeedScreen()
+        self.sync(screen)
+        out = tmp_path / "out"
+        out.mkdir()
+        monkeypatch.chdir(out)
+        screen.handle_key(ord("s"))
+        assert screen.status == "saved a.txt"
+        assert (out / "a.txt").read_bytes() == b"alpha"
+
+    def test_leaving_the_channel_drops_the_cache(self, feed_pair, monkeypatch):
+        _, _, alice, _ = feed_pair
+        nomnom._feed_post(alice, "x", [])
+        feed = nomnom.FeedScreen()
+        self.sync(feed)
+        feed.handle_key(ord("q"))
+        assert nomnom._cache_path().exists()
+        nomnom.ChannelScreen().handle_key(ord("l"))
+        assert not nomnom._cache_path().exists()

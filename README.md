@@ -8,6 +8,7 @@ It does three things:
 
 - **Bundle** a repo (or git/PR/issue context) into one text file shaped for an LLM.
 - **Send** that file between your own machines over an end-to-end encrypted channel.
+- **Keep notes** there too: the channel is a private feed of markdown notes and files, shared by your devices and a browser.
 - **Rebuild** the original tree on the other side.
 
 ## Install
@@ -27,7 +28,7 @@ Opens a picker for the current directory. Pick files, hit `Enter`, get `./<repo>
 
 `.zip` is the one binary exception: zips show up in the picker and are embedded base64-encoded (`<file path="…" encoding="base64">`), so `nomnom rebuild` restores them byte-for-byte.
 
-Run bare `nomnom` on a TTY to open a launcher with tiles for Bundle, Send, Receive, Channel, Commit, PR, Item, Rebuild, and Extensions. Inside the picker, `v` cycles bundle / `commit` / `pr` / `item` when run from inside a git repo.
+Run bare `nomnom` on a TTY to open the file picker on the current directory. Inside it, `d` cycles the destination (file, clipboard, stdout, send to your channel), `v` cycles bundle / `commit` / `pr` / `item` when run from inside a git repo, and `m` opens a menu with the rest: Feed, Receive, Channel, Rebuild, and Extensions.
 
 Output mirrors [repomix](https://github.com/yamadashy/repomix)'s shape:
 
@@ -60,6 +61,7 @@ nomnom --include 'src/**/*.py' .    # pre-check matches in the picker
 | `/` | filter (Esc clears) |
 | `a` `s` | toggle all visible / sort alpha vs size |
 | `d` `t` `p` | cycle destination / toggle file-tree section / toggle preview pane |
+| `m` | more: Feed, Receive, Channel, Rebuild, Extensions |
 | `Enter` / `q` | write / cancel |
 | Click / dbl-click | toggle row / expand folder |
 
@@ -126,9 +128,9 @@ Never overwrites. Path-escape attempts (absolute paths, `..` segments) are refus
 
 Move a bundle (or any file) between your own devices over an end-to-end encrypted **channel**. No accounts and no shared third-party server — traffic flows through a small Cloudflare Worker you run yourself, and it only ever sees ciphertext.
 
-Your **channel** is one permanent, shared space across all of your own devices. You create it once, on the device that owns the relay, by choosing a **channel password**. Every other device joins by typing that password and nothing else: no URL to paste, no relay secret, no trust prompt. Anything you `send` reaches every other device.
+Your **channel** is one permanent, shared space across all of your own devices. You create it once, on the device that owns the relay, by choosing a **channel password**. Every other device joins by typing that password and nothing else: no URL to paste, no relay secret, no trust prompt. Anything you `send` or `post` reaches every other device.
 
-Five verbs: `init` · `join` · `channel` · `send` · `receive`.
+Seven verbs: `init` · `join` · `channel` · `send` · `receive` · `post` · `feed`.
 
 ### Create your channel and add a device
 
@@ -165,6 +167,42 @@ The relay keeps posts until you delete them, so a device that was offline still 
 
 Max transfer size is 256 MB (100 MB on Cloudflare's free tier — see [`relay-worker/README.md`](relay-worker/README.md)).
 
+### The feed
+
+The channel is more than a drop box. Everything in it is a **post**: a markdown note, one or more files, or both. Posts stay until you delete them, and any device can edit, pin or delete any post.
+
+```sh
+nomnom post "renew passport by friday #todo"      # a note
+nomnom post "march invoice #work/billing" -a invoice.pdf -a receipt.png
+git log --oneline -5 | nomnom post                # text from a pipe
+nomnom feed                                       # newest 20, pinned on top
+nomnom feed '#work' invoice                       # every word must match; #word matches a tag
+nomnom feed --all --offline                       # everything, without touching the relay
+```
+
+`#tags` are just words in the text that start with `#` (letters, digits, `_`, `-`, and `/` for nesting: `#work` also finds `#work/billing`). `nomnom send report.txt` is the same as a post with one file and no text.
+
+For reading and writing interactively, run bare `nomnom`, press `m`, and open **Feed**:
+
+| Key | Does |
+| --- | --- |
+| `j` / `k`, `g` / `G` | move; first / last |
+| `enter` / `esc` | open the selected post / back |
+| `n` | write a post. `enter` is a new line, `ctrl-d` publishes, `ctrl-t` attaches a file by path, `esc` cancels (the draft is kept for next time) |
+| `e` | edit the post's text (its files stay) |
+| `p` | pin / unpin |
+| `d` | delete from every device (asks first) |
+| `s` | save the post's files into the current directory (never overwrites) |
+| `/` | search: words and `#tags`; `enter` keeps the filter, `esc` clears it |
+
+The feed screen stays live: a post made in the browser or on another machine shows up within a second.
+
+**It works offline.** Each device keeps its own copy of the feed in `~/.config/nomnom/cache.db` (SQLite, readable only by you; decrypted text, no file contents). `nomnom feed` and the feed screen open from that copy first, then catch up from where they left off. The copy is disposable: delete it and the next sync rebuilds it. Writing, editing and deleting need the relay.
+
+If two devices edit the same post at once, the second is told the post changed and nothing is overwritten.
+
+`receive` and `feed` are two views of the same channel. `receive` saves each newly arrived file into the current directory, once. `feed` shows everything and saves nothing until you ask.
+
 ### From a browser
 
 [`nomnom-web/`](nomnom-web/README.md) is a browser client (Vite + React) that joins the same channel as the CLI with nothing but the channel password; its crypto is a byte-for-byte TypeScript port of `nomnom.py`. There the channel is a feed: write markdown notes with `#tags`, attach files, and edit, pin, search or delete posts from any device. Posts are cached in the browser, so the feed opens instantly and stays readable offline. It is deployed as a static Cloudflare Worker, and the relay Worker allowlists its origin for CORS.
@@ -190,7 +228,7 @@ There's one channel, shared across your devices. Inspect it anytime:
 nomnom channel   # print the relay it lives on + the device roster
 ```
 
-There is no secret to print or copy: to add a device, run `nomnom join` on it and type the password. To leave on a device, `nomnom reset` wipes that device's local state; the channel itself is untouched, and you re-join later with the password. Re-pair a device by running `nomnom join` again (it replaces whatever channel that device had).
+There is no secret to print or copy: to add a device, run `nomnom join` on it and type the password. To leave on a device, `nomnom reset` wipes that device's local state; the channel itself is untouched, and you re-join later with the password. Re-pair a device by running `nomnom join` again (it replaces whatever channel that device had, and drops the cached copy of the old channel's posts).
 
 </details>
 
@@ -247,6 +285,8 @@ Posts are kept until deleted, up to the relay's storage limit for the channel (5
 | `nomnom channel` | Print the relay the channel lives on and the device roster. |
 | `nomnom send <path>` | Send a file to every other device on your channel. |
 | `nomnom receive [--once]` | Watch your channel for incoming files. |
+| `nomnom post [text...] [-a FILE]...` | Publish a note, files, or both as one post. Reads the text from stdin when none is given. |
+| `nomnom feed [words...] [-n N] [--all] [--offline]` | Print the feed, newest first, pinned on top. Words filter it; `'#tag'` matches a tag. `--offline` skips the relay. |
 | `nomnom relay show [--token]` | Print URL (secret redacted). `--token` prints the `host#secret` token, which lets another *owner* device run `nomnom init` against the same relay. |
 | `nomnom relay test` | Round-trip: `/health`, then mint a throwaway channel, post + read 1 KB through it, and delete it. |
 | `nomnom relay clear` | Delete `~/.config/nomnom/relay.json`. |
@@ -257,14 +297,15 @@ Posts are kept until deleted, up to the relay's storage limit for the channel (5
 <details>
 <summary><b>Reset all state</b></summary>
 
-`nomnom reset` wipes `~/.config/nomnom/` after a y/N prompt — identity, pinned identities, the channel, and relay config in one shot. Refuses on a non-tty stdin so a piped invocation can't accidentally blow it away.
+`nomnom reset` wipes `~/.config/nomnom/` after a y/N prompt — identity, pinned identities, the channel, its cached posts, and relay config in one shot. Refuses on a non-tty stdin so a piped invocation can't accidentally blow it away.
 
 ```sh
 nomnom reset
 # about to delete /Users/you/.config/nomnom and N entries
-# (identity.json, known_peers.json, feeds.json, relay.json).
-# this wipes identity, pinned identities, the channel, and relay config. your
-# channel itself is untouched: rejoin it with `nomnom join` and its password.
+# (cache.db, feeds.json, identity.json, known_peers.json, relay.json).
+# this wipes identity, pinned identities, the channel, its cached posts, and
+# relay config. your channel itself is untouched: rejoin it with `nomnom join`
+# and its password.
 # proceed? [y/N]: y
 ```
 
@@ -288,7 +329,7 @@ Each edit alphabetizes + dedupes the block and prints the diff. Conflicting kind
 
 ## Requirements
 
-Python 3.8+. macOS or Linux (Windows stock CPython lacks `curses`). Bundling works on any Python; the channel (`init` / `join`) additionally needs one built against OpenSSL 1.1+, which rules out macOS's `/usr/bin/python3`.
+Python 3.8+. macOS or Linux (Windows stock CPython lacks `curses`). Bundling works on any Python; the channel (`init` / `join`) additionally needs one built against OpenSSL 1.1+, which rules out macOS's `/usr/bin/python3`. The feed cache uses the standard library's `sqlite3`.
 
 ## Development
 
