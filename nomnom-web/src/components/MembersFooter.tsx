@@ -1,15 +1,12 @@
 import { useState } from "react";
-import { useStore } from "../state/store";
 import { useSending } from "../state/store";
 import { leaveChannel } from "../state/actions";
 import { Fingerprint } from "./Fingerprint";
 import type { Feed } from "../types";
 
-/** Collapsible footer under the timeline: device list, auto-save toggle, how
- * to add a device, leave. Pure channel metadata — kept out of the timeline
- * so transfers stay the visual focus. */
+/** Collapsible footer under the feed: device list, how to add a device,
+ * leave. Channel metadata, kept out of the way of the posts. */
 export function MembersFooter({ channel }: { channel: Feed }) {
-  const setAutoSave = useStore((s) => s.setAutoSave);
   const sending = useSending();
   const [confirmLeave, setConfirmLeave] = useState(false);
 
@@ -30,19 +27,6 @@ export function MembersFooter({ channel }: { channel: Feed }) {
           ))}
         </ul>
 
-        <label className="member-toggle">
-          <input
-            type="checkbox"
-            checked={channel.auto_save}
-            onChange={(e) => setAutoSave(e.target.checked)}
-          />
-          <span>auto-save files from this channel</span>
-          <span className="dim small">
-            off: every incoming file holds for [save] / [discard]. on: files write
-            straight to Downloads.
-          </span>
-        </label>
-
         <p className="member-url dim small">
           to add a device, open nomnom on it and enter your channel password. relay:{" "}
           <code className="feed-url">{new URL(channel.relay_url).host}</code>
@@ -50,7 +34,10 @@ export function MembersFooter({ channel }: { channel: Feed }) {
 
         {confirmLeave ? (
           <div className="member-leave">
-            <span className="err small">leave the channel on this device?</span>
+            <span className="err small">
+              leave the channel on this device? its posts stay on the relay and on your other
+              devices.
+            </span>
             <button type="button" className="chip" onClick={() => setConfirmLeave(false)}>
               keep it
             </button>

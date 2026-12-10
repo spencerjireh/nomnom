@@ -3,25 +3,28 @@
 // slices are read across components, and the orchestration layer runs OUTSIDE
 // React and needs imperative get()/set().
 //
-// nomnom has exactly one "channel" — a single permanent feed shared across the
-// user's own devices — so the store holds a `channel` singleton and one flat
-// session `timeline`, not a list of feeds.
+// nomnom has exactly one "channel" (a single permanent feed shared across the
+// user's own devices), so the store holds a `channel` singleton and that
+// channel's posts, not a list of feeds. Posts here mirror the IndexedDB cache
+// (postStore.ts); actions.ts keeps the two in step.
 
 import { create } from "zustand";
 import { persistence } from "./persistence";
 import { generateIdentity } from "../crypto/identity";
 import { cryptoClient } from "../worker/cryptoClient";
+import type { PostChanges } from "./postStore";
 import {
   feedPeerId,
   type Feed,
+  type FeedPost,
   type Identity,
   type PeerStore,
+  type PendingPost,
   type RelayConfig,
-  type TimelineEntry,
 } from "../types";
 
-/** Explicit user-driven send in flight. Per-file progress/errors live on the
- * timeline rows; this slice only gates the composer and owns the abort. */
+/** A post being published right now. Its progress and errors live on its
+ * pending row; this slice only gates the composer and owns the abort. */
 interface TransferSlice {
   sending: boolean;
   abort: AbortController | null;
@@ -38,10 +41,15 @@ interface Store {
   channel: Feed | null;
   peers: PeerStore;
   transfer: TransferSlice;
-  /** The channel's session timeline. In-memory only — never persisted. */
-  timeline: TimelineEntry[];
+  /** The channel's posts, by slot id. */
+  posts: Record<string, FeedPost>;
+  /** Posts on their way out, newest first. Session only. */
+  pending: PendingPost[];
+  /** False until the cached posts have been read, so the feed can tell
+   * "nothing yet" from "still loading". */
+  postsLoaded: boolean;
   /** Why the channel is not live right now (the relay no longer has it, or is
-   * throttling this network), for the banner above the timeline. Session only. */
+   * throttling this network), for the banner above the feed. Session only. */
   channelError: string | null;
 
   hydrate: () => void;
@@ -51,7 +59,6 @@ interface Store {
   // channel
   setChannel: (feed: Feed) => void;
   patchChannel: (patch: Partial<Feed>) => void;
-  setAutoSave: (autoSave: boolean) => void;
   setChannelError: (message: string | null) => void;
   leaveChannel: () => void;
 
@@ -64,22 +71,20 @@ interface Store {
   beginSend: (abort: AbortController) => void;
   endSend: () => void;
 
-  // timeline
-  appendTimeline: (entry: TimelineEntry) => void;
-  patchTimelineEntry: (id: string, patch: Partial<TimelineEntry>) => void;
-  removeTimelineEntry: (id: string) => void;
-  /** Drop every row backed by this relay post (a `deleted` frame, or our own
-   * delete landing). Rows without a slot_id are untouched. */
-  removeTimelineEntryBySlot: (slotId: string) => void;
-  /** Swap in the load-time history rebuild, preserving any live-only rows (an
-   * in-flight or failed user send) the relay can't reconstruct. */
-  rebuildTimeline: (rows: TimelineEntry[]) => void;
+  // posts
+  /** Replace the posts wholesale (the cache was just read). */
+  setPosts: (posts: FeedPost[]) => void;
+  /** Apply one sync step or one local change. */
+  applyPostChanges: (changes: PostChanges) => void;
+  addPending: (post: PendingPost) => void;
+  patchPending: (id: string, patch: Partial<PendingPost>) => void;
+  removePending: (id: string) => void;
 
   factoryReset: () => void;
 }
 
-/** True while an explicit user-driven send is in flight. The ambient receive
- * watch never sets this — it must not lock the composer. */
+/** True while a post is being published. The ambient sync never sets this:
+ * it must not lock the composer. */
 export const useSending = (): boolean => useStore((s) => s.transfer.sending);
 
 export const useStore = create<Store>((set, get) => {
@@ -91,7 +96,9 @@ export const useStore = create<Store>((set, get) => {
     channel: null,
     peers: {},
     transfer: IDLE_TRANSFER,
-    timeline: [],
+    posts: {},
+    pending: [],
+    postsLoaded: false,
     channelError: null,
 
     hydrate: () => {
@@ -124,13 +131,13 @@ export const useStore = create<Store>((set, get) => {
     // --- channel ---
 
     setChannel: (feed) => {
-      // Re-pairing to a different channel clears the previous timeline.
+      // Joining a different channel drops the previous one's posts.
       const replacing = get().channel?.feed_id !== feed.feed_id;
-      set({
-        channel: feed,
-        timeline: replacing ? [] : get().timeline,
-        channelError: replacing ? null : get().channelError,
-      });
+      set(
+        replacing
+          ? { channel: feed, posts: {}, pending: [], postsLoaded: false, channelError: null }
+          : { channel: feed },
+      );
       persistChannel();
     },
 
@@ -141,14 +148,12 @@ export const useStore = create<Store>((set, get) => {
       persistChannel();
     },
 
-    setAutoSave: (autoSave) => get().patchChannel({ auto_save: autoSave }),
-
     setChannelError: (message) => {
       if (get().channelError !== message) set({ channelError: message });
     },
 
     leaveChannel: () => {
-      set({ channel: null, timeline: [], channelError: null });
+      set({ channel: null, posts: {}, pending: [], postsLoaded: false, channelError: null });
       persistChannel();
     },
 
@@ -195,39 +200,27 @@ export const useStore = create<Store>((set, get) => {
 
     endSend: () => set({ transfer: IDLE_TRANSFER }),
 
-    // --- timeline ---
+    // --- posts ---
 
-    appendTimeline: (entry) =>
-      set((s) => ({ timeline: [entry, ...s.timeline] })),
+    setPosts: (posts) =>
+      set({ posts: Object.fromEntries(posts.map((p) => [p.sid, p])), postsLoaded: true }),
 
-    patchTimelineEntry: (id, patch) =>
-      set((s) => ({
-        timeline: s.timeline.map((r) => (r.id === id ? { ...r, ...patch } : r)),
-      })),
-
-    removeTimelineEntry: (id) =>
-      set((s) => ({ timeline: s.timeline.filter((r) => r.id !== id) })),
-
-    removeTimelineEntryBySlot: (slotId) =>
-      set((s) => ({ timeline: s.timeline.filter((r) => r.slot_id !== slotId) })),
-
-    // The rebuild computes the full history from the relay and swaps it in
-    // near-atomically. But a user-driven send appended while the async sweep was
-    // in flight lives ONLY in this timeline (its slot wasn't in the relay list
-    // yet, and its client-generated id has no relay twin), so a wholesale
-    // replace would silently drop it. Keep those in-flight send rows above the
-    // rebuilt history; everything else is relay-derived and safe to replace.
-    // A *failed* send is deliberately NOT kept: if its PUT never committed the
-    // post is genuinely absent, and if it did commit the rebuild already
-    // reconstructs it as a served row — keeping it would duplicate that post.
-    // In-memory only, like the rest of the timeline.
-    rebuildTimeline: (rows) =>
+    applyPostChanges: (c) => {
+      if (!c.put?.length && !c.remove?.length) return;
       set((s) => {
-        const liveOnly = s.timeline.filter(
-          (r) => r.kind === "send" && r.status === "in_flight",
-        );
-        return { timeline: [...liveOnly, ...rows] };
-      }),
+        const posts = { ...s.posts };
+        for (const p of c.put ?? []) posts[p.sid] = p;
+        for (const sid of c.remove ?? []) delete posts[sid];
+        return { posts };
+      });
+    },
+
+    addPending: (post) => set((s) => ({ pending: [post, ...s.pending] })),
+
+    patchPending: (id, patch) =>
+      set((s) => ({ pending: s.pending.map((p) => (p.id === id ? { ...p, ...patch } : p)) })),
+
+    removePending: (id) => set((s) => ({ pending: s.pending.filter((p) => p.id !== id) })),
 
     factoryReset: () => {
       // Tear down any in-flight transfer first so its abort controller and
@@ -243,7 +236,9 @@ export const useStore = create<Store>((set, get) => {
         channel: null,
         peers: {},
         transfer: IDLE_TRANSFER,
-        timeline: [],
+        posts: {},
+        pending: [],
+        postsLoaded: false,
         channelError: null,
       });
     },

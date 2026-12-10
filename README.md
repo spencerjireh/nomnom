@@ -167,7 +167,7 @@ Max transfer size is 256 MB (100 MB on Cloudflare's free tier — see [`relay-wo
 
 ### From a browser
 
-[`nomnom-web/`](nomnom-web/README.md) is a browser client (Vite + React) that joins the same channel as the CLI — its crypto is a byte-for-byte TypeScript port of `nomnom.py`. It's deployed to Cloudflare Pages, and the relay Worker allowlists its origin for CORS.
+[`nomnom-web/`](nomnom-web/README.md) is a browser client (Vite + React) that joins the same channel as the CLI with nothing but the channel password; its crypto is a byte-for-byte TypeScript port of `nomnom.py`. There the channel is a feed: write markdown notes with `#tags`, attach files, and edit, pin, search or delete posts from any device. Posts are cached in the browser, so the feed opens instantly and stays readable offline. It is deployed as a static Cloudflare Worker, and the relay Worker allowlists its origin for CORS.
 
 <details>
 <summary><b>First-time setup: deploy your relay</b></summary>

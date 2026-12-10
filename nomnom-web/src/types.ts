@@ -19,10 +19,9 @@ export interface Member {
 /** The channel this device is on. Shape mirrors the CLI's feeds.json: the relay
  * it lives on and the keys its password derives to (hex; the password itself is
  * never stored). `auth_key` signs requests to the relay, `feed_key` seals and
- * opens posts; they are not interchangeable. Plus a local-only `auto_save` toggle: when true, received files decrypt
- * straight to disk; when false (the safe default) they hold in the timeline
- * awaiting an explicit [save] / [discard]. `last_seq` is the relay's monotonic
- * post cursor: the highest seq this device has processed. */
+ * opens posts; they are not interchangeable. How far this device has read is
+ * not here: it lives with the post cache (state/postStore), so the two can
+ * never disagree. */
 export interface Feed {
   name: string; // local nickname
   feed_id: string;
@@ -32,8 +31,6 @@ export interface Feed {
   joined_at: number;
   member_id: string; // this device's id within the feed
   members_cache: Member[];
-  last_seq: number;
-  auto_save: boolean;
 }
 
 /**
@@ -50,40 +47,36 @@ export interface PeerPin {
 
 export type PeerStore = Record<string, PeerPin>; // peerId -> pin
 
-/** Progress callback: overall fraction in [0, 1]. Rendered on timeline rows. */
+/** Progress callback: overall fraction in [0, 1]. */
 export type OnProgress = (fraction: number) => void;
 
-/** A row in a feed's session timeline: one piece of a post, either its text
- * (shown as `message.txt`) or one of its attached files. A post with text and
- * two files is three rows sharing a `slot_id`. `body` stays attached across
- * held → saved so view/copy/re-save keep working after a download; discarding
- * removes the row (and with it the bytes). */
-export type TimelineKind = "send" | "receive";
-export type TimelineStatus =
-  | "in_flight"   // send: still encrypting/uploading
-  | "served"      // send: delivered
-  | "saved"       // receive: written to Downloads (or already-trusted auto-save)
-  | "held"        // receive: decrypted, waiting for the user to save or discard
-  | "failed";     // send: error
+/**
+ * A post as the feed shows it and the cache stores it: the verified contents
+ * of its newest revision, plus what the relay says about it.
+ */
+export interface FeedPost {
+  sid: string; // slot id: the post's identity, stable across edits
+  rev: number; // revision, 1 = as first posted
+  seq: number; // the relay's change counter when this post last changed
+  smid: string; // author's member id
+  sik: string; // author's signing key, hex
+  senderName: string; // author's device name when the post was read
+  pa: number; // posted-at, unix seconds
+  ea: number; // edited-at, unix seconds; 0 = never edited
+  text: string; // markdown
+  att: Attachment[];
+  pinned: boolean;
+}
 
-export interface TimelineEntry {
+/** A post being published from this device: shown in the feed with a progress
+ * bar until the relay has it, or with an error if it failed. */
+export interface PendingPost {
   id: string;
-  kind: TimelineKind;
-  name: string;
-  bytes: number;
+  text: string;
+  files: { name: string; size: number }[];
   at: number; // epoch ms
-  status: TimelineStatus;
-  peerName?: string;   // receive only
-  recipients?: number; // send only
-  progress?: number;   // 0..1, for in_flight sends
-  error?: string;      // failed sends
-  body?: ArrayBuffer;  // receive only; present from "held" through "saved"
-  slot_id?: string;    // the post's id on the relay. Set on every relay-backed
-                       // row (send and receive); absent only on in-flight or
-                       // failed sends. Lets [delete] target the post.
-  att?: Attachment;    // set when the row is an attached file: what the post
-                       // signed about it, so the bytes can be fetched (and
-                       // checked) lazily on save.
+  progress: number; // 0..1
+  error?: string;
 }
 
 /** The synthetic global pin id for an Ed25519 identity (matches CLI `_feed_peer_id`). */

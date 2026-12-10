@@ -95,8 +95,6 @@ function newFeed(
     joined_at: joinedAt,
     member_id: memberId,
     members_cache: members,
-    last_seq: 0,
-    auto_save: false,
   };
 }
 

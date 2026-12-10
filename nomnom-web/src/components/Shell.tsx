@@ -1,19 +1,19 @@
 import { useEffect, useState } from "react";
 import { useStore } from "../state/store";
 import { persistence } from "../state/persistence";
-import { receive } from "../state/actions";
+import { startSync } from "../state/actions";
 import { ChannelRail } from "./ChannelRail";
 import { ChannelView } from "./ChannelView";
 import { EmptyPane } from "./EmptyPane";
 import { Settings } from "./Settings";
 
-/** Two-pane shell. Left: brand + settings. Right: the channel timeline, or
+/** Two-pane shell. Left: brand + settings. Right: the channel's feed, or
  * (when there's no channel yet) the join-with-password / create pane. */
 export function Shell() {
   const identity = useStore((s) => s.identity);
   const channel = useStore((s) => s.channel);
-  // Key the watch on feed_id only: roster/last_seq mutations on the
-  // channel object would otherwise restart the loop on every poll.
+  // Key the sync on feed_id only: roster updates on the channel object would
+  // otherwise restart it every time a device joins.
   const channelFeedId = channel?.feed_id;
 
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -30,16 +30,16 @@ export function Shell() {
     });
   }
 
-  // Ambient watch: keep a receive loop running on the channel. Receiving needs
-  // only what the channel password derived (stored on the channel) — NOT the
-  // relay mint credential, which gates create() alone. So a join-only device (no relay
-  // configured) still receives. Re-pairing aborts the old loop.
+  // Keep the feed in sync for as long as the channel is on screen. Syncing
+  // needs only what the channel password derived (stored on the channel), not
+  // the relay secret, which gates creating a channel alone. So a join-only
+  // device (no relay configured) still syncs. Re-joining aborts the old loop.
   useEffect(() => {
     if (!channelFeedId) return;
     const ch = useStore.getState().channel;
     if (!ch) return;
     const abort = new AbortController();
-    receive(ch, abort.signal);
+    void startSync(ch, abort.signal);
     return () => abort.abort();
   }, [channelFeedId]);
 
