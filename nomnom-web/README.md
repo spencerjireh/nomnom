@@ -1,9 +1,36 @@
 # nomnom-web
 
-A browser sender / receiver for [nomnom](../README.md), speaking the same
-**feeds v2** relay protocol as the Python CLI with **full crypto interop** — a
-file broadcast from the browser opens on a CLI Mac and vice-versa. The browser
-is just another nomnom device with its own Ed25519 identity.
+A browser client for [nomnom](../README.md): your channel as a private feed
+of notes and files. It speaks the same relay protocol as the Python CLI with
+**full crypto interop**: a post written in the browser opens on a CLI Mac and
+vice versa. The browser is just another nomnom device with its own Ed25519
+identity.
+
+## Using it
+
+Open the site, type your channel password, and the feed appears. Nothing else
+is needed on a new device.
+
+- **Write** in the box at the top. Text is markdown; `#tags` (and nested
+  `#tags/like-this`) are picked up automatically. Attach files with the
+  button, by dropping them on the box, or by pasting. Text, files or both go
+  out as one post. Ctrl/Cmd+Enter posts.
+- **Read** newest first, grouped by day, with pinned posts on top. Small
+  images (PNG, JPEG, GIF, WebP up to 1 MB) show inline; text files have a
+  "view" button; everything has "download".
+- **Find** with the search box (every word must appear in a post's text, a
+  file name or the author's name) or by clicking a tag.
+- **Change** any post from any device: copy, edit (the text; files stay),
+  pin, delete. Delete removes the post and its files from the relay and
+  every device. If two devices edit the same post at once, the second is
+  told the post changed and nothing is overwritten.
+- **Offline**, the feed you last saw is still there: posts and small files
+  are cached in the browser. Posting, editing and deleting need the relay.
+- **Settings** shows how much of the channel's storage is used (5 GB by
+  default; a full channel refuses new posts until something is deleted).
+
+Posts are kept until you delete them. Limits: 100 MB per file, 32 files per
+post.
 
 Stack: Vite + React + TypeScript. The stream cipher runs in a Web Worker.
 Deployed as a static-assets Cloudflare Worker at `nomnom.spencerjireh.com`.
@@ -31,20 +58,37 @@ Deployed as a static-assets Cloudflare Worker at `nomnom.spencerjireh.com`.
   current `seq` cursor). It stops for good when the relay answers `401
   unauthorized` (the channel is gone) and waits a minute on `429`, because the
   relay counts failed lookups per network address.
-- **Orchestration** (`src/orchestration/`) implements create / join / send /
-  receive as framework-free state machines over the relay client. Send
-  uploads the file as an attachment, then the post that names it. Receive
-  consumes the socket's frames: fetching + decrypting each new or edited post,
-  updating the roster on join/leave, dropping rows on delete. On load it
-  rebuilds the timeline from the posts the relay holds. A post's text shows as
-  a `message.txt` row and each attached file as its own row (`post-map.ts`);
-  a file's bytes are fetched only when it is saved, and checked against what
-  the post signed. Any relay-backed row offers "delete everywhere", which
-  deletes the whole post.
-- **UI** (`src/components/`, zustand store in `src/state/`) is an editorial
-  two-pane "diner-receipt" interface: a brand/status rail beside the receipt,
-  showing the one channel's timeline + Settings. nomnom has a single permanent
+- **Sync** (`src/orchestration/sync.ts`) keeps the device's copy of the feed
+  equal to the relay's. The relay numbers every change (a post created,
+  edited, pinned, unpinned or deleted) with one rising counter; the device
+  remembers the last number it applied (its cursor). On load it lists the
+  changes after its cursor, fetches and decrypts what it needs (a pin change
+  needs no download; a delete needs none either), applies them as one step,
+  then holds a WebSocket open for what comes next. The cursor never moves
+  past a post that failed to download, so nothing is skipped; a post that
+  fails its signature or decryption is skipped for good.
+- **Publishing** (`src/orchestration/post.ts`) uploads each attached file as
+  its own sealed blob, then the post that names them (by id, size and hash).
+  An edit reseals the post one revision up; the relay refuses it if the post
+  moved on meanwhile.
+- **Post cache** (`src/state/postStore.ts`) is IndexedDB database `nomnom`:
+  decrypted posts, the cursor, and attachment bytes up to 1 MB each. It makes
+  a reload instant and the feed readable offline. If IndexedDB is unavailable
+  (some private-browsing modes) it falls back to memory and the feed is
+  re-downloaded on each load. Leaving the channel or resetting the device
+  empties it.
+- **UI** (`src/components/`, zustand store in `src/state/`): `Composer`,
+  `Feed` (search, tags, pinned section, day groups), `PostCard`,
+  `AttachmentView`, Settings. The ordering, search, tag and date rules are
+  pure functions in `src/feedView.ts`. Styling is the two-pane "diner
+  receipt" look in `src/styles.css`. nomnom has a single permanent
   **channel** shared across your devices, not a list of feeds.
+- **What is shown inline** is deliberately narrow. Markdown is rendered
+  without raw HTML. An attachment is displayed as an image only if its file
+  name ends in png/jpg/jpeg/gif/webp and it is at most 1 MB, and it is
+  displayed under a media type chosen from that list, never one the sender
+  supplied. SVG is never inlined. Every attachment's bytes are checked
+  against the size and hash its post signed before they are shown or saved.
 
 A channel is one-to-many: every device derives the same keys from the channel
 password, posts are encrypted under the feed key, and each post carries an
@@ -53,9 +97,10 @@ New devices are recorded silently; there is no trust prompt.
 
 Identity, the channel (its relay and derived keys, never the password), seen
 devices, and the relay passphrase live in `localStorage`, with shapes matching
-the CLI's `identity.json` / feed record / `known_peers.json`. **Accepted
-tradeoff:** the Ed25519 seed (`sig_priv`), the channel keys and the relay
-secret are readable by any script on this origin — the same trust model as
+the CLI's `identity.json` / feed record / `known_peers.json`. Decrypted posts
+live in IndexedDB. **Accepted tradeoff:** the Ed25519 seed (`sig_priv`), the
+channel keys, the relay secret and the cached posts are readable by any
+script on this origin, and by anyone with access to this browser profile — the same trust model as
 the CLI's `~/.config/nomnom` files. The site ships a strict CSP
 (`public/_headers`) and no third-party scripts to keep the origin clean.
 
@@ -72,7 +117,7 @@ relay, so the override is for local development.
 npm install
 npm run dev          # http://localhost:5173 — hits the live relay (allowlisted in the Worker CORS)
 npm run typecheck
-npm test             # feeds-v2 crypto interop vectors (vitest)
+npm test             # crypto interop vectors + sync, cache and feed logic (vitest)
 npm run test:e2e     # Playwright UI smoke (offline; builds + previews on :4173)
 npm run gen:fixtures # regenerate the crypto vectors from nomnom.py (needs uv)
 npm run build        # tsc --noEmit && vite build -> dist/
@@ -87,20 +132,28 @@ and as the relay URL in Settings when creating.
 
 Three layers, each proving a different thing:
 
-- **`npm test`** — cross-language crypto vectors (vitest). Proves the TS port
-  reproduces `nomnom.py` byte-for-byte: HKDF, Ed25519 sign/verify, the channel
-  password stretch (real scrypt parameters; non-ASCII passwords; several relay
-  addresses), feed subkeys, `feed_seal` (reseals to identical bytes) and `feed_open` (decrypts
-  a Python-sealed post), and the request MAC.
+- **`npm test`** (vitest), two kinds:
+  - Cross-language crypto vectors (`feeds.vectors.test.ts`). Proves the TS
+    port reproduces `nomnom.py` byte-for-byte: HKDF, Ed25519 sign/verify, the
+    channel password stretch (real scrypt parameters; non-ASCII passwords;
+    several relay addresses), feed subkeys, post and attachment seal/open,
+    the tag grammar, and the request MAC.
+  - Feed logic with the relay stubbed: sync (`sync.test.ts`: catch-up, live
+    changes, failed downloads, spoofed posts, a channel the relay no longer
+    has), publishing and editing (`post.test.ts`), the post cache against
+    both IndexedDB (via `fake-indexeddb`) and memory (`post-store.test.ts`),
+    the store and cache changing together (`actions.test.ts`), and the
+    ordering/search/tag/date rules (`feed-view.test.ts`).
 - **`npm run test:e2e`** — Playwright UI smoke (`e2e/`). Drives the built app
-  through `vite preview`, fully **offline and secret-free**: channel state is seeded
-  from `localStorage` and every request to the relay is aborted or faked, so it
-  guards the UI + state wiring.
+  through `vite preview`, fully **offline and secret-free**: the channel is seeded
+  into `localStorage`, posts into IndexedDB, and every request to the relay is
+  aborted or faked. It covers joining, the composer, the cached feed (pinned,
+  day groups, markdown), search and tags, edit/delete failure paths and reset.
   First run needs `npx playwright install chromium`.
 - **Manual CLI↔browser round-trip** — the real interop proof, run by hand against
   the live relay: create a channel with `nomnom init`, join it in the browser
-  with the same password (or vice-versa), send a file each way, and
-  checksum-compare.
+  with the same password (or vice versa), post text and a file each way,
+  edit and delete from one side, and watch the other follow.
   Not in CI (it needs the relay passphrase + a running CLI).
 
 ## Crypto interop fixtures

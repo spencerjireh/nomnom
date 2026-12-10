@@ -1,15 +1,28 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useStore } from "../state/store";
 import { RelayClient, type AuthCheck } from "../relay/client";
 import { Fingerprint } from "./Fingerprint";
 import { DEFAULT_RELAY_URL } from "../config";
+import { resetDevice, storageUsage } from "../state/actions";
+import { fmtSize } from "../util/format";
 
 export function Settings({ onClose }: { onClose: () => void }) {
   const identity = useStore((s) => s.identity);
   const relay = useStore((s) => s.relay);
   const setName = useStore((s) => s.setName);
   const setRelay = useStore((s) => s.setRelay);
-  const factoryReset = useStore((s) => s.factoryReset);
+  const hasChannel = useStore((s) => s.channel !== null);
+  const [usage, setUsage] = useState<{ used: number; quota: number } | null>(null);
+
+  // Ask the relay how full the channel is, once, when Settings opens.
+  useEffect(() => {
+    if (!hasChannel) return;
+    let gone = false;
+    void storageUsage().then((u) => !gone && setUsage(u));
+    return () => {
+      gone = true;
+    };
+  }, [hasChannel]);
 
   const [name, setNameDraft] = useState(identity?.name ?? "");
   const [url, setUrl] = useState(relay?.url ?? DEFAULT_RELAY_URL);
@@ -71,6 +84,30 @@ export function Settings({ onClose }: { onClose: () => void }) {
           </p>
         )}
 
+        {usage && (
+          <>
+            <hr className="dashed" />
+            <p className="field-label">channel storage</p>
+            <div
+              className="row-progress"
+              role="progressbar"
+              aria-label="channel storage used"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={Math.min(100, Math.round((usage.used / usage.quota) * 100))}
+            >
+              <div
+                className="row-progress-fill"
+                style={{ width: `${Math.min(100, (usage.used / usage.quota) * 100)}%` }}
+              />
+            </div>
+            <p className="kv small dim">
+              {fmtSize(usage.used)} of {fmtSize(usage.quota)} used on the relay. posts are kept
+              until you delete them; a full channel refuses new posts.
+            </p>
+          </>
+        )}
+
         <hr className="dashed" />
 
         <p className="field-label">relay (only needed to create a channel)</p>
@@ -122,8 +159,9 @@ export function Settings({ onClose }: { onClose: () => void }) {
         {confirmReset ? (
           <div className="reset-confirm">
             <p className="err">
-              this wipes your identity, the channel and pins, and the relay passphrase from this
-              browser. you&apos;ll need to re-create or re-join your channel.
+              this wipes your identity, the channel, its cached posts and pins, and the relay
+              passphrase from this browser. the posts stay on the relay: join again with the
+              channel password to get them back.
             </p>
             <div className="modal-actions">
               <button type="button" className="btn ghost" onClick={() => setConfirmReset(false)}>
@@ -133,7 +171,7 @@ export function Settings({ onClose }: { onClose: () => void }) {
                 type="button"
                 className="btn danger"
                 onClick={() => {
-                  factoryReset();
+                  void resetDevice();
                   onClose();
                 }}
               >

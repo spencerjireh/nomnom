@@ -37,7 +37,7 @@ body,
 /* Paint the paper on the root element so it covers the whole canvas — the
  * full scrollable height — not just the first viewport. Anchoring it to
  * `body` (which is only one viewport tall) left bare canvas below the fold
- * once the timeline grew past the screen. */
+ * once the feed grew past the screen. */
 html {
   background:
     radial-gradient(120% 80% at 50% -10%, var(--paper-lit), transparent 55%),
@@ -308,76 +308,249 @@ body {
   flex-wrap: wrap;
 }
 
-/* --- timeline --- */
+/* --- feed --- */
 
-.timeline {
-  list-style: none;
-  margin: 0;
-  padding: 0;
+.feed {
   display: flex;
   flex-direction: column;
+  gap: 14px;
 }
 
-.timeline-empty {
+.feed-tools {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.feed-search {
+  width: 100%;
+}
+
+.feed-tags,
+.post-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tag {
+  appearance: none;
+  font: inherit;
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  cursor: pointer;
+  padding: 1px 7px;
+  border: 1px solid transparent;
+  background: rgba(201, 138, 18, 0.12);
+  color: var(--ink);
+}
+
+.tag:hover {
+  border-color: var(--mustard);
+}
+
+.tag.active {
+  background: var(--mustard);
+  color: #fff8ee;
+}
+
+.tag.active .dim {
+  color: inherit;
+}
+
+.feed-count {
+  margin: 0;
+}
+
+.feed-empty {
   padding: 32px 8px;
   text-align: center;
   line-height: 1.7;
 }
 
-.timeline-row {
-  padding: 12px 4px;
-  border-bottom: 1.5px dashed var(--line-soft);
+.feed-section {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 10px;
 }
 
-.timeline-row:last-child {
-  border-bottom: none;
+.feed-day {
+  margin: 6px 0 0;
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--ink-dim);
+  display: flex;
+  align-items: center;
+  gap: 10px;
 }
 
-.row-head {
+.feed-day::after {
+  content: "";
+  flex: 1;
+  border-top: 1.5px dashed var(--line-soft);
+}
+
+.feed-more {
+  align-self: center;
+}
+
+/* --- post card --- */
+
+.post {
+  background: var(--paper-lit);
+  border: 1.5px solid var(--line);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.post.pinned {
+  border-color: var(--mustard);
+  box-shadow: 3px 3px 0 rgba(201, 138, 18, 0.25);
+}
+
+.post.pending {
+  border-style: dashed;
+}
+
+.post.failed {
+  border-color: var(--ketchup-dark);
+}
+
+.post-head {
   display: flex;
   align-items: baseline;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
-.row-arrow {
-  color: var(--ink-dim);
-}
-
-.row-peer {
+.post-author {
   font-weight: 600;
 }
 
-.row-tag {
+.post-pin {
   margin-left: auto;
   border: 1px solid var(--mustard);
   color: var(--mustard);
   padding: 0 6px;
 }
 
-.row-body {
-  padding-left: 4px;
+.post-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.post-text.folded {
+  max-height: 22em;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 75%, transparent);
+  mask-image: linear-gradient(to bottom, #000 75%, transparent);
+}
+
+.post-text .md-body > :first-child {
+  margin-top: 0;
+}
+
+.post-text .md-body > :last-child {
+  margin-bottom: 0;
+}
+
+.pending-text {
+  white-space: pre-wrap;
+  color: var(--ink-dim);
+}
+
+.post-fold {
+  align-self: flex-start;
+}
+
+.post-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.post-edit .textbox {
+  width: 100%;
+}
+
+.post-files {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.post-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* Actions stay out of the way until the card is pointed at or focused; on
+ * touch screens (no hover) they are always there. */
+@media (hover: hover) {
+  .post:not(:hover):not(:focus-within) > .post-actions {
+    opacity: 0.35;
+  }
+}
+
+.post-error {
+  margin: 0;
+}
+
+/* --- attachments --- */
+
+.attachment {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.attachment-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.attachment-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.attachment-image {
+  appearance: none;
+  border: 1.5px solid var(--line);
+  background: #fff;
+  padding: 0;
+  cursor: pointer;
+  align-self: flex-start;
+  max-width: 100%;
+  line-height: 0;
+}
+
+.attachment-image img {
+  display: block;
+  max-width: 100%;
+  max-height: 360px;
+}
+
+.attachment-error {
+  margin: 0;
 }
 
 .row-name {
   font-family: var(--mono);
-}
-
-.row-stamp {
-  color: var(--ketchup);
-  font-weight: 600;
-}
-
-.row-stamp.dim {
-  color: var(--ink-dim);
-  font-weight: 400;
-  text-decoration: line-through;
-}
-
-.row-stamp.err {
-  color: var(--ketchup-dark);
 }
 
 .row-progress {
@@ -394,50 +567,7 @@ body {
   transition: width 0.2s ease;
 }
 
-.row-held-actions {
-  margin-top: 6px;
-  display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.row-delete-confirm {
-  display: inline-flex;
-  gap: 6px;
-  align-items: center;
-}
-
-/* inline text preview: the row grows a torn-off receipt slip */
-
-.row-view-toggle {
-  appearance: none;
-  font: inherit;
-  font-size: 0.8rem;
-  cursor: pointer;
-  margin-left: 8px;
-  padding: 0 2px;
-  border: none;
-  background: none;
-  color: var(--ketchup);
-  letter-spacing: 0.02em;
-}
-
-.row-view-toggle:hover {
-  color: var(--ketchup-dark);
-  text-decoration: underline;
-}
-
-.row-slip {
-  position: relative;
-  margin: 8px 2px 4px;
-  padding: 11px 13px 10px;
-  background: var(--paper-lit);
-  border: 1.5px dashed var(--line);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.55),
-    inset 0 0 0 1px rgba(43, 38, 32, 0.03);
-  animation: rise 0.22s cubic-bezier(0.2, 0.8, 0.2, 1) both;
-}
+/* --- text preview --- */
 
 .row-slip-text {
   margin: 0;
@@ -457,37 +587,6 @@ body {
 
 /* slip toolbar: render-markdown toggle + full-screen, left-aligned so the
  * copied stamp can land top-right without collisions */
-.row-slip-tools {
-  display: flex;
-  gap: 6px;
-  margin-bottom: 8px;
-}
-
-/* copy feedback: a rubber stamp slammed askew over the slip corner */
-.row-copied-stamp {
-  position: absolute;
-  top: 9px;
-  right: 9px;
-  font-family: var(--mono);
-  font-weight: 700;
-  font-size: 0.82rem;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--ketchup);
-  border: 2px solid var(--ketchup);
-  border-radius: 3px;
-  padding: 1px 8px;
-  transform: rotate(-9deg);
-  opacity: 0.92;
-  pointer-events: none;
-  animation: stamp 0.5s cubic-bezier(0.2, 1.1, 0.3, 1) both;
-}
-
-.row-copied-stamp.err {
-  color: var(--ketchup-dark);
-  border-color: var(--ketchup-dark);
-}
-
 /* --- full-screen viewer --- */
 
 .viewer-backdrop {
@@ -606,12 +705,45 @@ body {
 
 /* --- composer --- */
 
-.feed-composer {
-  border-bottom: 2px dashed var(--line);
-  padding-bottom: 14px;
+.composer {
+  border: 2px dashed var(--line);
+  padding: 10px;
   display: flex;
   flex-direction: column;
+  gap: 8px;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.composer.over {
+  border-color: var(--ketchup);
+  background: rgba(191, 59, 43, 0.06);
+}
+
+.composer-text {
+  width: 100%;
+  min-height: 4.5em;
+}
+
+.composer-bar {
+  display: flex;
+  align-items: center;
   gap: 10px;
+}
+
+.composer-post {
+  margin-left: auto;
+  padding: 7px 22px;
+  font-weight: 700;
+}
+
+.composer-error {
+  margin: 0;
+}
+
+@media (max-width: 680px) {
+  .composer-hint {
+    display: none;
+  }
 }
 
 /* --- members footer --- */
@@ -658,26 +790,6 @@ body {
   gap: 6px;
   align-items: baseline;
   flex-wrap: wrap;
-}
-
-.member-toggle {
-  display: grid;
-  grid-template-columns: auto 1fr;
-  gap: 4px 10px;
-  align-items: start;
-  padding: 8px 0;
-  border-top: 1.5px dashed var(--line-soft);
-  border-bottom: 1.5px dashed var(--line-soft);
-  cursor: pointer;
-}
-
-.member-toggle input {
-  width: auto;
-  margin-top: 4px;
-}
-
-.member-toggle > span:nth-child(3) {
-  grid-column: 2;
 }
 
 .member-url {
@@ -752,13 +864,7 @@ textarea:focus {
   resize: vertical;
 }
 
-/* --- file drop --- */
-
-.filedrop {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
+/* --- staged files (composer) --- */
 
 .staged-list {
   list-style: none;
@@ -786,20 +892,6 @@ textarea:focus {
   margin-left: auto;
   padding: 0 7px;
   line-height: 1.4;
-}
-
-.dropzone {
-  border: 2px dashed var(--line);
-  padding: 22px 16px;
-  text-align: center;
-  cursor: pointer;
-  transition: border-color 0.15s, background 0.15s;
-}
-
-.dropzone:hover,
-.dropzone.over {
-  border-color: var(--ketchup);
-  background: rgba(191, 59, 43, 0.06);
 }
 
 /* --- buttons --- */
@@ -1045,21 +1137,6 @@ hr.dashed {
   }
   to {
     opacity: 1;
-  }
-}
-
-@keyframes stamp {
-  0% {
-    opacity: 0;
-    transform: rotate(-9deg) scale(1.8);
-  }
-  60% {
-    opacity: 0.95;
-    transform: rotate(-9deg) scale(0.92);
-  }
-  100% {
-    opacity: 0.92;
-    transform: rotate(-9deg) scale(1);
   }
 }
 

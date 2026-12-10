@@ -5,7 +5,7 @@
 // plaintext (the channel password itself is never stored), readable
 // by any script on this origin — the same trust model as the CLI's
 // ~/.config/nomnom files. The app ships a strict CSP and no third-party scripts.
-// File payloads are NEVER persisted (they stay in memory during a transfer).
+// Posts are cached separately, in IndexedDB (see postStore.ts).
 
 import type { Feed, Identity, PeerStore, RelayConfig } from "../types";
 
@@ -22,12 +22,22 @@ const K = {
 } as const;
 
 // Schema 2 = feeds v2 (Ed25519 identity). A schema-1 (legacy DH) identity is
-// incompatible and gets discarded on hydrate. Adding per-feed `auto_save` is
-// not a schema bump — missing fields are filled with safe defaults on load.
+// incompatible and gets discarded on hydrate.
 export const SCHEMA = 2;
 
-function withAutoSave(raw: Omit<Feed, "auto_save"> & { auto_save?: boolean }): Feed {
-  return { ...(raw as Feed), auto_save: raw.auto_save === true };
+/** Keep exactly the fields a Feed has: channels saved by earlier versions
+ * carry extras (`auto_save`, `last_seq`) that mean nothing now. */
+function cleanFeed(x: Feed): Feed {
+  return {
+    name: x.name,
+    feed_id: x.feed_id,
+    relay_url: x.relay_url,
+    auth_key: x.auth_key,
+    feed_key: x.feed_key,
+    joined_at: x.joined_at,
+    member_id: x.member_id,
+    members_cache: Array.isArray(x.members_cache) ? x.members_cache : [],
+  };
 }
 
 function read<T>(key: string): T | null {
@@ -60,8 +70,7 @@ function isFeedIdentity(id: unknown): id is Identity {
   );
 }
 
-/** Tolerant feed shape check: requires the wire fields, leaves `auto_save`
- * optional so feeds saved before the toggle existed load cleanly.
+/** Feed shape check.
  *
  * The key fields are required on purpose. A channel persisted before
  * passwords (it has `feed_token` / `url` instead) points at a feed the relay
@@ -69,7 +78,7 @@ function isFeedIdentity(id: unknown): id is Identity {
  * user to the bootstrap pane, where joining is one password. */
 const HEX_KEY = /^[0-9a-f]{64}$/;
 
-function isFeed(f: unknown): f is Omit<Feed, "auto_save"> & { auto_save?: boolean } {
+function isFeed(f: unknown): f is Feed {
   if (!f || typeof f !== "object") return false;
   const x = f as Feed;
   return (
@@ -81,8 +90,7 @@ function isFeed(f: unknown): f is Omit<Feed, "auto_save"> & { auto_save?: boolea
     typeof x.feed_key === "string" &&
     HEX_KEY.test(x.feed_key) &&
     typeof x.member_id === "string" &&
-    typeof x.joined_at === "number" &&
-    typeof x.last_seq === "number"
+    typeof x.joined_at === "number"
   );
 }
 
@@ -105,7 +113,7 @@ export const persistence = {
   // relay serves any more, so it is no longer read; reset still clears it.)
   loadChannel: (): Feed | null => {
     const direct = read<unknown>(K.channel);
-    return isFeed(direct) ? withAutoSave(direct) : null;
+    return isFeed(direct) ? cleanFeed(direct) : null;
   },
   saveChannel: (feed: Feed | null): void => {
     if (feed === null) {

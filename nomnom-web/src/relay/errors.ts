@@ -45,7 +45,7 @@ export function friendlyRelayMessage(e: unknown): string {
         return "a channel with this password already exists. join it instead.";
       }
       if (e.reason === "rev-conflict") {
-        return "this post was changed on another device. reload it and try again.";
+        return "this post was changed on another device, so your edit was not saved. check the new version and try again.";
       }
       return "a post with that id already exists on the relay. retry.";
     case 413:
