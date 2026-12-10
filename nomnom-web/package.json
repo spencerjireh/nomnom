@@ -12,7 +12,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "playwright test",
-    "gen:fixtures": "uv run python tools/gen_feeds_fixtures.py"
+    "gen:fixtures": "uv run --python 3.12 python tools/gen_feeds_fixtures.py"
   },
   "dependencies": {
     "@noble/curves": "^1.9.7",

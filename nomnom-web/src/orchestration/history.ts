@@ -1,26 +1,24 @@
-// HISTORY = rebuild the channel timeline from the relay on load. The relay keeps
-// each channel's encrypted posts (slots) for ~30 days (not delete-on-read), so a
-// page refresh can re-fetch, decrypt, and reconstruct the session timeline —
-// sent AND received — instead of starting blank. Nothing is persisted locally;
-// bodies are decrypted in memory only.
+// HISTORY = rebuild the channel timeline from the relay on load. The relay
+// keeps the channel's encrypted posts, so a page refresh can re-fetch, decrypt
+// and reconstruct the timeline (sent AND received) instead of starting blank.
+// Nothing is persisted locally; attachment bytes are not fetched at all until
+// a row is saved.
 //
-// This is a one-shot sweep, distinct from the live watch (runReceive): it lists
-// every slot since seq 0 (the relay only serves posts inside its 30-day window,
-// so there is no client-side age filter), and unlike the live watch it INCLUDES
-// our own posts (as `send` rows) — after a refresh the original in-memory send
-// rows are gone, so they must be rebuilt too.
+// This is a one-shot sweep, distinct from the live watch (runReceive): it
+// lists every row since seq 0, skips tombstones, and unlike the live watch it
+// INCLUDES our own posts (as `send` rows), since after a refresh the original
+// in-memory send rows are gone.
 
 import { cryptoClient } from "../worker/cryptoClient";
 import { feedContext, type FeedContext } from "./feed-actions";
-import { newId } from "../util/ids";
+import { postToEntries, resolveSender } from "./post-map";
 import { mapLimit } from "../util/concurrency";
-import type { FeedHeader } from "../crypto/feeds";
+import type { Post } from "../crypto/feeds";
 import type { Feed, Identity, Member, TimelineEntry } from "../types";
 
-// Fetch + decrypt this many slots at once during the rebuild. Overlaps the relay
-// round-trips (the decrypts still serialize behind the single crypto worker) and
-// bounds peak memory: only ~this-many decrypted bodies are alive at once, since
-// rebuilt receive rows keep just a slot_id and re-fetch their body lazily.
+// Fetch + decrypt this many posts at once during the rebuild. Overlaps the
+// relay round-trips; the decrypts still serialize behind the single crypto
+// worker. Post bodies are text only, so memory is not a concern.
 const HISTORY_FETCH_CONCURRENCY = 6;
 
 export interface HistoryParams {
@@ -34,16 +32,20 @@ export interface HistoryParams {
 export interface HistoryResult {
   /** Newest-first, matching the store's timeline convention. */
   rows: TimelineEntry[];
-  /** seq to resume the live watch from — the newest slot that existed at sweep
-   * time, so runReceive won't re-emit anything we just rebuilt. */
+  /** seq to resume the live watch from: the newest change that existed at
+   * sweep time, so runReceive won't re-emit anything we just rebuilt. */
   maxCursor: number;
+  /** slot id -> revision for every post rebuilt, for runReceive's `seen`. */
+  revs: Map<string, number>;
 }
 
-/** Rebuild the timeline from the relay's retained posts. Best-effort: any relay
- * or decode failure yields the rows gathered so far (or none) — the live watch
+/** Rebuild the timeline from the relay's posts. Best-effort: any relay or
+ * decode failure yields the rows gathered so far (or none); the live watch
  * still takes over, and the next refresh re-sweeps from scratch. */
 export async function runHistory(p: HistoryParams): Promise<HistoryResult> {
   const ctx = p.ctx ?? feedContext(p.feed, p.identity);
+  const revs = new Map<string, number>();
+  const nothing = (): HistoryResult => ({ rows: [], maxCursor: p.feed.last_seq, revs });
 
   // Resolve sender names from the roster. Plain listMembers: pinning new
   // devices is owned by the live watch. Best-effort: fall back to the cached
@@ -52,7 +54,7 @@ export async function runHistory(p: HistoryParams): Promise<HistoryResult> {
   try {
     roster = await ctx.client.listMembers(ctx.feed.feed_id, ctx.authKey, { signal: p.signal });
   } catch {
-    if (p.signal.aborted) return { rows: [], maxCursor: p.feed.last_seq };
+    if (p.signal.aborted) return nothing();
     // keep the cached roster
   }
 
@@ -63,83 +65,58 @@ export async function runHistory(p: HistoryParams): Promise<HistoryResult> {
       signal: p.signal,
     });
   } catch {
-    return { rows: [], maxCursor: p.feed.last_seq };
+    return nothing();
   }
 
-  // Resume the live watch after the newest slot that existed now — computed from
-  // the list, not per-slot success, so a post that fails to fetch/decode this
-  // round is simply absent until the next refresh (never a duplicate). The
-  // relay lists ascending by seq, so the newest is last.
+  // Resume the live watch after the newest change that existed now: computed
+  // from the list, not per-post success, so a post that fails to fetch/decode
+  // this round is simply absent until the next refresh (never a duplicate).
+  // The relay lists ascending by seq, so the newest is last.
   const maxCursor = slots.length ? Math.max(p.feed.last_seq, slots[slots.length - 1].seq) : p.feed.last_seq;
 
-  // Fetch + decrypt with bounded concurrency (overlaps network waits) instead of
-  // strictly serially. mapLimit preserves slot order, so the oldest-first input
-  // yields oldest-first rows; a slot that fails to fetch/decode becomes null and
-  // is compacted out (never a duplicate, mirroring the serial version).
   const built = await mapLimit(
-    slots,
+    slots.filter((s) => !s.deleted),
     HISTORY_FETCH_CONCURRENCY,
-    async (slot): Promise<TimelineEntry | null> => {
-      if (p.signal.aborted) return null;
+    async (slot): Promise<TimelineEntry[]> => {
+      if (p.signal.aborted) return [];
 
       let raw: ArrayBuffer | null;
       try {
-        raw = await ctx.client.getSlot(ctx.feed.feed_id, ctx.authKey, slot.slot_id, { signal: p.signal });
+        raw = await ctx.client.getSlot(ctx.feed.feed_id, ctx.authKey, slot.slot_id, {
+          rev: slot.rev,
+          signal: p.signal,
+        });
       } catch {
-        return null; // transient fetch failure — skip; next refresh retries
+        return []; // transient fetch failure: skip; next refresh retries
       }
-      if (raw === null) return null; // slot gone / already cleaned up
+      if (raw === null) return []; // edited or deleted since the list
 
-      let header: FeedHeader;
+      let post: Post;
       try {
-        // Read only the header; the decrypted body is intentionally dropped so a
-        // refresh never holds every retained file in memory at once. Received
-        // rows carry a slot_id and re-fetch their body lazily on save.
-        const opened = await cryptoClient.feedOpen({
+        post = await cryptoClient.feedOpen({
           feedKeyHex: ctx.feedKeyHex,
           feedId: ctx.feed.feed_id,
           blob: raw,
+          expectSlotId: slot.slot_id,
+          expectRev: slot.rev,
         });
-        header = opened.header;
       } catch {
-        return null; // foreign / tampered / undecryptable post
+        return []; // foreign / tampered / undecryptable post
       }
 
-      const at = (header.pa || slot.created_at) * 1000;
-
-      if (header.smid === ctx.feed.member_id) {
-        // Our own post — reconstruct as a delivered send row (no body needed).
-        return {
-          id: newId(),
-          kind: "send",
-          name: header.fn,
-          bytes: header.fs,
-          at,
-          status: "served",
-          slot_id: slot.slot_id,
-        };
-      }
-
-      // A received post. Resolve the sender and reject a changed identity key
-      // (spoof), mirroring the live watch.
-      const found = roster.find((m) => m.member_id === header.smid);
-      if (found && found.identity_pubkey && found.identity_pubkey !== header.sik) {
-        return null;
-      }
-      return {
-        id: newId(),
-        kind: "receive",
-        name: header.fn,
-        bytes: header.fs,
-        at,
-        status: "held", // rebuild never auto-downloads; auto_save gates live receipt only
-        peerName: found?.name || "(unknown)",
-        slot_id: slot.slot_id, // body fetched lazily on save
-      };
+      const mine = post.smid === ctx.feed.member_id;
+      // Reject a changed identity key (spoof), mirroring the live watch.
+      const sender = mine ? { name: "" } : resolveSender(post, roster);
+      if (!sender) return [];
+      revs.set(slot.slot_id, slot.rev);
+      // rebuild never auto-downloads; auto_save gates live receipt only
+      return postToEntries(post, { mine, peerName: sender.name, fallbackAt: slot.created_at });
     },
   );
 
-  const rows = built.filter((r): r is TimelineEntry => r !== null);
-  rows.reverse(); // newest-first
-  return { rows, maxCursor };
+  // The list is in change order (an edited or pinned post moves to the end);
+  // the timeline is by when each post was written, newest first. The sort is
+  // stable, so a post's rows stay together, text first.
+  const rows = built.flat().sort((a, b) => b.at - a.at);
+  return { rows, maxCursor, revs };
 }

@@ -445,6 +445,20 @@ describe("slot lifecycle (multi-party broadcast)", () => {
     expect(res.status).toBe(401);
   });
 
+  it("pages with limit and more", async () => {
+    const m = await mintFeed(SELF);
+    for (const id of ["a", "b", "c"]) await putSlot(m.feed_id, id);
+    type Page = { slots: { slot_id: string; seq: number }[]; more: boolean };
+    const one = (await (await feedGet(m.feed_id, "/slots?since=0&limit=2")).json()) as Page;
+    expect(one.slots.map((s) => s.slot_id)).toEqual(["a", "b"]);
+    expect(one.more).toBe(true);
+    const two = (await (
+      await feedGet(m.feed_id, `/slots?since=${one.slots[1].seq}&limit=2`)
+    ).json()) as Page;
+    expect(two.slots.map((s) => s.slot_id)).toEqual(["c"]);
+    expect(two.more).toBe(false);
+  });
+
   it("posts are kept: nothing schedules an expiry alarm", async () => {
     const m = await mintFeed(SELF);
     await putSlot(m.feed_id, "forever");
@@ -472,10 +486,14 @@ describe("slot lifecycle (multi-party broadcast)", () => {
     expect(again.status).toBe(404);
     expect((await feedGet(m.feed_id, "/slots/gone")).status).toBe(404);
 
-    const list = (await (await feedGet(m.feed_id, "/slots?since=0")).json()) as {
-      slots: { slot_id: string }[];
+    // The row stays as a tombstone, restamped, so a device that already saw
+    // the post (cursor at 2) still hears that it went.
+    const list = (await (await feedGet(m.feed_id, "/slots?since=2")).json()) as {
+      slots: { slot_id: string; seq: number; deleted: number; size: number }[];
     };
-    expect(list.slots.map((s) => s.slot_id)).toEqual(["keep"]);
+    expect(list.slots).toMatchObject([{ slot_id: "gone", seq: 3, deleted: 1, size: 0 }]);
+    // A tombstone keeps its id: the slot cannot be reused.
+    expect((await putSlot(m.feed_id, "gone")).status).toBe(409);
   });
 });
 
@@ -535,5 +553,247 @@ describe("malformed ids + removed routes", () => {
     );
     expect(ext.status).toBe(404);
     expect((await feedGet(m.feed_id, "/stream")).status).toBe(404);
+  });
+});
+
+// ---------- the feed row store: edit, pin, attachments, quota, migration ----------
+
+type Row = {
+  seq: number;
+  slot_id: string;
+  size: number;
+  rev: number;
+  pinned: number;
+  deleted: number;
+};
+
+async function rowsSince(feedId: string, since = 0): Promise<Row[]> {
+  const res = await feedGet(feedId, `/slots?since=${since}`);
+  return ((await res.json()) as { slots: Row[] }).slots;
+}
+
+async function put(feedId: string, sub: string, body: string | Uint8Array): Promise<Response> {
+  const bytes = typeof body === "string" ? new TextEncoder().encode(body) : body;
+  return SELF.fetch(
+    await signedFeedRequest("PUT", `/feeds/${feedId}${sub}`, feedId, {
+      body: bytes,
+      contentLength: bytes.byteLength,
+    }),
+  );
+}
+
+async function send(method: string, feedId: string, sub: string): Promise<Response> {
+  return SELF.fetch(await signedFeedRequest(method, `/feeds/${feedId}${sub}`, feedId));
+}
+
+describe("editing a post (revisions)", () => {
+  it("PUT rev/2 replaces the body, restamps the row, and drops rev 1", async () => {
+    const m = await mintFeed(SELF);
+    await putSlot(m.feed_id, "note", "first");
+    await putSlot(m.feed_id, "other", "x");
+    expect((await put(m.feed_id, "/slots/note/rev/2", "second!")).status).toBe(204);
+
+    expect(await (await feedGet(m.feed_id, "/slots/note/rev/2")).text()).toBe("second!");
+    expect((await feedGet(m.feed_id, "/slots/note")).status).toBe(404);
+    expect(await env.BUCKET.head(`feeds/${m.feed_id}/slots/note`)).toBeNull();
+
+    // The edited row moves to the head of the change order.
+    const rows = await rowsSince(m.feed_id);
+    expect(rows.map((r) => [r.slot_id, r.seq, r.rev, r.size])).toEqual([
+      ["other", 2, 1, 1],
+      ["note", 3, 2, 7],
+    ]);
+  });
+
+  it("409 rev-conflict unless the revision is exactly current + 1", async () => {
+    const m = await mintFeed(SELF);
+    await putSlot(m.feed_id, "note", "first");
+    for (const n of [1, 3]) {
+      const res = await put(m.feed_id, `/slots/note/rev/${n}`, "nope");
+      expect(res.status).toBe(409);
+      expect(await errorOf(res)).toBe("rev-conflict");
+    }
+    expect((await put(m.feed_id, "/slots/note/rev/2", "yes")).status).toBe(204);
+    // A second device still holding rev 1 loses, and can tell why.
+    const stale = await put(m.feed_id, "/slots/note/rev/2", "late");
+    expect(stale.status).toBe(409);
+    expect(await (await feedGet(m.feed_id, "/slots/note/rev/2")).text()).toBe("yes");
+  });
+
+  it("404 for a post that does not exist or was deleted; 404 for rev 0", async () => {
+    const m = await mintFeed(SELF);
+    expect((await put(m.feed_id, "/slots/ghost/rev/2", "x")).status).toBe(404);
+    await putSlot(m.feed_id, "gone");
+    await send("DELETE", m.feed_id, "/slots/gone");
+    expect((await put(m.feed_id, "/slots/gone/rev/2", "x")).status).toBe(404);
+    expect((await put(m.feed_id, "/slots/gone/rev/0", "x")).status).toBe(404);
+  });
+});
+
+describe("pinning", () => {
+  it("PUT and DELETE /pin flip the flag and restamp the row; repeats are silent", async () => {
+    const m = await mintFeed(SELF);
+    await putSlot(m.feed_id, "a");
+    expect((await send("PUT", m.feed_id, "/slots/a/pin")).status).toBe(204);
+    expect(await rowsSince(m.feed_id)).toMatchObject([{ slot_id: "a", seq: 2, pinned: 1 }]);
+    // Already pinned: no new change number.
+    expect((await send("PUT", m.feed_id, "/slots/a/pin")).status).toBe(204);
+    expect((await rowsSince(m.feed_id))[0].seq).toBe(2);
+    expect((await send("DELETE", m.feed_id, "/slots/a/pin")).status).toBe(204);
+    expect(await rowsSince(m.feed_id)).toMatchObject([{ slot_id: "a", seq: 3, pinned: 0 }]);
+  });
+
+  it("404 on a missing or deleted post", async () => {
+    const m = await mintFeed(SELF);
+    expect((await send("PUT", m.feed_id, "/slots/nope/pin")).status).toBe(404);
+    await putSlot(m.feed_id, "gone");
+    await send("DELETE", m.feed_id, "/slots/gone");
+    expect((await send("PUT", m.feed_id, "/slots/gone/pin")).status).toBe(404);
+  });
+});
+
+describe("attachment blobs", () => {
+  it("a blob uploads before its post, reads back, and is 409 on repeat", async () => {
+    const m = await mintFeed(SELF);
+    expect((await put(m.feed_id, "/slots/p1/blobs/b1", "attachment")).status).toBe(204);
+    expect(await (await feedGet(m.feed_id, "/slots/p1/blobs/b1")).text()).toBe("attachment");
+    const again = await put(m.feed_id, "/slots/p1/blobs/b1", "other");
+    expect(again.status).toBe(409);
+    expect(await errorOf(again)).toBe("blob-exists");
+    // Uploading a blob is not a feed change: nothing to list yet.
+    expect(await rowsSince(m.feed_id)).toEqual([]);
+    expect((await feedGet(m.feed_id, "/slots/p1/blobs/none")).status).toBe(404);
+    expect((await put(m.feed_id, "/slots/p1/blobs/bad!id", "x")).status).toBe(400);
+  });
+
+  it("deleting the post deletes its blobs", async () => {
+    const m = await mintFeed(SELF);
+    await put(m.feed_id, "/slots/p1/blobs/b1", "one");
+    await put(m.feed_id, "/slots/p1/blobs/b2", "two");
+    await putSlot(m.feed_id, "p1");
+    expect((await send("DELETE", m.feed_id, "/slots/p1")).status).toBe(204);
+    expect(await env.BUCKET.head(`feeds/${m.feed_id}/blobs/p1/b1`)).toBeNull();
+    expect(await env.BUCKET.head(`feeds/${m.feed_id}/blobs/p1/b2`)).toBeNull();
+    expect((await feedGet(m.feed_id, "/slots/p1/blobs/b1")).status).toBe(404);
+    // And nothing can be attached to a tombstone.
+    expect((await put(m.feed_id, "/slots/p1/blobs/b3", "x")).status).toBe(404);
+  });
+
+  it("the alarm collects a blob whose post never arrived, once it is a day old", async () => {
+    const m = await mintFeed(SELF);
+    await put(m.feed_id, "/slots/orphan/blobs/b1", "lost");
+    await put(m.feed_id, "/slots/kept/blobs/b1", "held");
+    await putSlot(m.feed_id, "kept");
+    const stub = feedStub(m.feed_id);
+    await runInDurableObject(stub, async (instance, state) => {
+      expect(await state.storage.getAlarm()).not.toBeNull();
+      // Young orphans survive a sweep.
+      await instance.alarm();
+      expect(await env.BUCKET.head(`feeds/${m.feed_id}/blobs/orphan/b1`)).not.toBeNull();
+      state.storage.sql.exec("UPDATE blobs SET created_at = created_at - 90000");
+      await instance.alarm();
+    });
+    expect(await env.BUCKET.head(`feeds/${m.feed_id}/blobs/orphan/b1`)).toBeNull();
+    expect(await env.BUCKET.head(`feeds/${m.feed_id}/blobs/kept/b1`)).not.toBeNull();
+    const meta = (await (await feedGet(m.feed_id, "/meta")).json()) as { used: number };
+    expect(meta.used).toBe(4 + 1); // "held" + the post body "p"
+  });
+
+  it("closing the feed removes blobs and edited bodies too", async () => {
+    const m = await mintFeed(SELF);
+    await put(m.feed_id, "/slots/p1/blobs/b1", "one");
+    await putSlot(m.feed_id, "p1");
+    await put(m.feed_id, "/slots/p1/rev/2", "edited");
+    expect((await send("DELETE", m.feed_id, "")).status).toBe(204);
+    expect(await env.BUCKET.head(`feeds/${m.feed_id}/blobs/p1/b1`)).toBeNull();
+    expect(await env.BUCKET.head(`feeds/${m.feed_id}/slots/p1.r2`)).toBeNull();
+  });
+});
+
+describe("quota", () => {
+  // vitest.config.ts sets FEED_QUOTA_BYTES to 65536 for every test feed.
+  it("meta reports used and quota; used follows posts, edits, blobs and deletes", async () => {
+    const m = await mintFeed(SELF);
+    const used = async (): Promise<number> =>
+      ((await (await feedGet(m.feed_id, "/meta")).json()) as { used: number }).used;
+    const meta = (await (await feedGet(m.feed_id, "/meta")).json()) as {
+      used: number;
+      quota: number;
+    };
+    expect(meta).toMatchObject({ used: 0, quota: 65536 });
+    await putSlot(m.feed_id, "a", "x".repeat(100));
+    await put(m.feed_id, "/slots/a/blobs/b", "y".repeat(50));
+    expect(await used()).toBe(150);
+    await put(m.feed_id, "/slots/a/rev/2", "z".repeat(10));
+    expect(await used()).toBe(60);
+    await send("DELETE", m.feed_id, "/slots/a");
+    expect(await used()).toBe(0);
+  });
+
+  it("507 quota-exceeded once the feed is full; deleting makes room", async () => {
+    const m = await mintFeed(SELF);
+    const big = new Uint8Array(40_000);
+    expect((await put(m.feed_id, "/slots/one", big)).status).toBe(204);
+    const over = await put(m.feed_id, "/slots/two", big);
+    expect(over.status).toBe(507);
+    expect(await errorOf(over)).toBe("quota-exceeded");
+    expect((await put(m.feed_id, "/slots/x/blobs/b", big)).status).toBe(507);
+    // Nothing was written for the refused uploads.
+    expect(await env.BUCKET.head(`feeds/${m.feed_id}/slots/two`)).toBeNull();
+    // An edit is charged only for its growth.
+    expect((await put(m.feed_id, "/slots/one/rev/2", new Uint8Array(60_000))).status).toBe(204);
+    expect((await put(m.feed_id, "/slots/one/rev/3", new Uint8Array(70_000))).status).toBe(507);
+    await send("DELETE", m.feed_id, "/slots/one");
+    expect((await put(m.feed_id, "/slots/two", big)).status).toBe(204);
+  });
+});
+
+describe("schema migration", () => {
+  it("a schema-1 feed is upgraded in place on wake, keeping posts and cursors", async () => {
+    const m = await mintFeed(SELF);
+    const stub = feedStub(m.feed_id);
+    // Rebuild the object's tables as the previous release left them: an
+    // append-only AUTOINCREMENT index whose top post (seq 3) was deleted.
+    await runInDurableObject(stub, async (_instance, state) => {
+      const sql = state.storage.sql;
+      sql.exec("DROP TABLE posts");
+      sql.exec("DROP TABLE blobs");
+      sql.exec(
+        `CREATE TABLE posts (
+           seq INTEGER PRIMARY KEY AUTOINCREMENT,
+           slot_id TEXT NOT NULL UNIQUE,
+           created_at INTEGER NOT NULL,
+           size INTEGER NOT NULL
+         )`,
+      );
+      for (const id of ["old-a", "old-b", "old-c"]) {
+        sql.exec("INSERT INTO posts (slot_id, created_at, size) VALUES (?, 1700000000, 5)", id);
+      }
+      sql.exec("DELETE FROM posts WHERE slot_id = 'old-c'");
+      sql.exec("ALTER TABLE feed DROP COLUMN seq");
+      sql.exec("UPDATE feed SET schema = 1");
+      await env.BUCKET.put(`feeds/${m.feed_id}/slots/old-a`, "hello");
+      // Next request constructs a fresh instance, which is what migrates.
+      state.abort("simulate eviction");
+    }).catch(() => undefined);
+
+    const rows = await rowsSince(m.feed_id);
+    expect(rows.map((r) => [r.slot_id, r.seq, r.rev, r.pinned, r.deleted, r.size])).toEqual([
+      ["old-a", 1, 1, 0, 0, 5],
+      ["old-b", 2, 1, 0, 0, 5],
+    ]);
+    expect(await (await feedGet(m.feed_id, "/slots/old-a")).text()).toBe("hello");
+    const meta = (await (await feedGet(m.feed_id, "/meta")).json()) as { used: number };
+    expect(meta.used).toBe(10);
+    // New changes number from above every seq ever issued.
+    await putSlot(m.feed_id, "new");
+    const fresh = (await rowsSince(m.feed_id, 2)).map((r) => [r.slot_id, r.seq]);
+    expect(fresh.length).toBe(1);
+    expect(fresh[0][0]).toBe("new");
+    expect(fresh[0][1]).toBeGreaterThanOrEqual(3);
+    await runInDurableObject(feedStub(m.feed_id), async (_i, state) => {
+      const row = state.storage.sql.exec("SELECT schema FROM feed").one();
+      expect(row.schema).toBe(2);
+    });
   });
 });

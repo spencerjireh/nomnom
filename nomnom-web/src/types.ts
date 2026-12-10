@@ -1,4 +1,5 @@
 import type { Identity } from "./crypto/identity";
+import type { Attachment } from "./crypto/feeds";
 
 export type { Identity };
 
@@ -52,10 +53,11 @@ export type PeerStore = Record<string, PeerPin>; // peerId -> pin
 /** Progress callback: overall fraction in [0, 1]. Rendered on timeline rows. */
 export type OnProgress = (fraction: number) => void;
 
-/** A row in a feed's session timeline — either a file we sent or a file we
- * received. `body` stays attached across held → saved so view/copy/re-save
- * keep working after a download; discarding removes the whole row (and with
- * it the bytes). */
+/** A row in a feed's session timeline: one piece of a post, either its text
+ * (shown as `message.txt`) or one of its attached files. A post with text and
+ * two files is three rows sharing a `slot_id`. `body` stays attached across
+ * held → saved so view/copy/re-save keep working after a download; discarding
+ * removes the row (and with it the bytes). */
 export type TimelineKind = "send" | "receive";
 export type TimelineStatus =
   | "in_flight"   // send: still encrypting/uploading
@@ -78,8 +80,10 @@ export interface TimelineEntry {
   body?: ArrayBuffer;  // receive only; present from "held" through "saved"
   slot_id?: string;    // the post's id on the relay. Set on every relay-backed
                        // row (send and receive); absent only on in-flight or
-                       // failed sends. Lets a held row re-fetch its body lazily
-                       // on save and lets [delete] target the post.
+                       // failed sends. Lets [delete] target the post.
+  att?: Attachment;    // set when the row is an attached file: what the post
+                       // signed about it, so the bytes can be fetched (and
+                       // checked) lazily on save.
 }
 
 /** The synthetic global pin id for an Ed25519 identity (matches CLI `_feed_peer_id`). */

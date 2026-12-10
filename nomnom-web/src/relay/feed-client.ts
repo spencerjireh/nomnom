@@ -33,20 +33,51 @@ export interface MintResult {
 export interface FeedMeta {
   created_at: number;
   last_used_at: number;
+  /** Bytes the channel holds on the relay (posts + attachments). */
+  used: number;
+  /** The relay's per-channel cap, in bytes. */
+  quota: number;
 }
 
-/** One post in the relay's index. `seq` is the feed's monotonic cursor. */
+/**
+ * One post's row in the relay's index. The relay keeps one row per post and
+ * rewrites it in place: `seq` is the feed-wide change counter's value when the
+ * row last changed (created, edited, pinned, unpinned or deleted), so "rows
+ * with seq > cursor" is everything a device has not seen yet. A deleted post
+ * stays as a tombstone row (`deleted: 1`, no body).
+ */
 export interface SlotMeta {
   seq: number;
   slot_id: string;
   created_at: number;
+  size: number;
+  rev: number;
+  pinned: number;
+  deleted: number;
 }
 
-/** A frame pushed over the /ws socket. */
+/** A frame pushed over the /ws socket: a post row that changed, or a device
+ * joining/leaving. */
 export type FeedFrame =
-  | { type: "post"; seq: number; slot_id: string; created_at: number }
-  | { type: "member"; action: "join" | "leave"; member: Member }
-  | { type: "deleted"; slot_id: string };
+  | ({ type: "post" } & SlotMeta)
+  | { type: "member"; action: "join" | "leave"; member: Member };
+
+function slotMeta(f: Record<string, unknown>): SlotMeta | null {
+  const { seq, slot_id, created_at } = f;
+  if (typeof seq !== "number" || typeof slot_id !== "string" || typeof created_at !== "number") {
+    return null;
+  }
+  const num = (v: unknown, dflt: number) => (typeof v === "number" ? v : dflt);
+  return {
+    seq,
+    slot_id,
+    created_at,
+    size: num(f.size, 0),
+    rev: num(f.rev, 1),
+    pinned: num(f.pinned, 0),
+    deleted: num(f.deleted, 0),
+  };
+}
 
 /**
  * Parse a raw socket message into a FeedFrame, or null for anything that is
@@ -63,15 +94,10 @@ export function parseFrame(data: unknown): FeedFrame | null {
   if (typeof obj !== "object" || obj === null) return null;
   const f = obj as Record<string, unknown>;
   switch (f.type) {
-    case "post":
-      if (
-        typeof f.seq === "number" &&
-        typeof f.slot_id === "string" &&
-        typeof f.created_at === "number"
-      ) {
-        return { type: "post", seq: f.seq, slot_id: f.slot_id, created_at: f.created_at };
-      }
-      return null;
+    case "post": {
+      const row = slotMeta(f);
+      return row ? { type: "post", ...row } : null;
+    }
     case "member": {
       const m = f.member as Record<string, unknown> | undefined;
       if (
@@ -91,9 +117,6 @@ export function parseFrame(data: unknown): FeedFrame | null {
       }
       return null;
     }
-    case "deleted":
-      if (typeof f.slot_id === "string") return { type: "deleted", slot_id: f.slot_id };
-      return null;
     default:
       return null;
   }
@@ -197,29 +220,42 @@ export class FeedClient {
     throw new RelayError(res.status, (await safeReason(res)) || "list-members-failed");
   }
 
+  /** Revision 1 lives at the bare slot path; later ones under /rev/<n>. */
+  private slotPath(feedId: string, slotId: string, rev = 1): string {
+    const base = `/feeds/${feedId}/slots/${slotId}`;
+    return rev > 1 ? `${base}/rev/${rev}` : base;
+  }
+
+  /**
+   * Publish a sealed post. `rev` 1 creates it (409 `slot-occupied` if the id
+   * was ever used); a higher `rev` replaces the post's body with an edit, and
+   * must be exactly one more than the relay's current revision (409
+   * `rev-conflict` if another device edited first).
+   */
   async putSlot(
     feedId: string,
     authKey: Uint8Array,
     slotId: string,
     body: Uint8Array,
-    signal?: AbortSignal,
+    opts: { rev?: number; signal?: AbortSignal } = {},
   ): Promise<void> {
-    const res = await this.send(authKey, "PUT", `/feeds/${feedId}/slots/${slotId}`, {
+    const res = await this.send(authKey, "PUT", this.slotPath(feedId, slotId, opts.rev), {
       body: body as BodyInit,
-      signal,
+      signal: opts.signal,
     });
     if (res.status === 204) return;
     throw new RelayError(res.status, (await safeReason(res)) || "put-slot-failed");
   }
 
-  /** Fetch a post body. Returns null on 404 (never posted, deleted, or aged out). */
+  /** Fetch a post body at a revision. Returns null on 404 (never posted,
+   * deleted, or that revision has since been replaced by an edit). */
   async getSlot(
     feedId: string,
     authKey: Uint8Array,
     slotId: string,
-    opts: { signal?: AbortSignal } = {},
+    opts: { rev?: number; signal?: AbortSignal } = {},
   ): Promise<ArrayBuffer | null> {
-    const res = await this.send(authKey, "GET", `/feeds/${feedId}/slots/${slotId}`, {
+    const res = await this.send(authKey, "GET", this.slotPath(feedId, slotId, opts.rev), {
       signal: opts.signal,
     });
     if (res.status === 200) return await res.arrayBuffer();
@@ -227,9 +263,61 @@ export class FeedClient {
     throw new RelayError(res.status, (await safeReason(res)) || "get-slot-failed");
   }
 
+  /** Upload one sealed attachment for a post. Upload attachments first, then
+   * the post that names them: the relay discards attachments whose post never
+   * arrives. */
+  async putBlob(
+    feedId: string,
+    authKey: Uint8Array,
+    slotId: string,
+    blobId: string,
+    body: Uint8Array,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const res = await this.send(authKey, "PUT", `/feeds/${feedId}/slots/${slotId}/blobs/${blobId}`, {
+      body: body as BodyInit,
+      signal,
+    });
+    if (res.status === 204) return;
+    throw new RelayError(res.status, (await safeReason(res)) || "put-blob-failed");
+  }
+
+  /** Fetch one sealed attachment. Returns null on 404 (its post was deleted). */
+  async getBlob(
+    feedId: string,
+    authKey: Uint8Array,
+    slotId: string,
+    blobId: string,
+    signal?: AbortSignal,
+  ): Promise<ArrayBuffer | null> {
+    const res = await this.send(authKey, "GET", `/feeds/${feedId}/slots/${slotId}/blobs/${blobId}`, {
+      signal,
+    });
+    if (res.status === 200) return await res.arrayBuffer();
+    if (res.status === 404) return null;
+    throw new RelayError(res.status, (await safeReason(res)) || "get-blob-failed");
+  }
+
+  /** Pin or unpin a post for every device. Setting the state it already has
+   * is not an error. */
+  async setPinned(
+    feedId: string,
+    authKey: Uint8Array,
+    slotId: string,
+    pinned: boolean,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const res = await this.send(authKey, pinned ? "PUT" : "DELETE", `/feeds/${feedId}/slots/${slotId}/pin`, {
+      signal,
+    });
+    if (res.status === 204) return;
+    throw new RelayError(res.status, (await safeReason(res)) || "pin-failed");
+  }
+
   /**
-   * Hard-delete a post for every device. 204 and 404 both resolve: the goal is
-   * "gone", and a post that is already gone satisfies it.
+   * Delete a post (and its attachments) for every device. The relay keeps a
+   * tombstone row so other devices learn of it. 204 and 404 both resolve: the
+   * goal is "gone", and a post that is already gone satisfies it.
    */
   async deleteSlot(feedId: string, authKey: Uint8Array, slotId: string, signal?: AbortSignal): Promise<void> {
     const res = await this.send(authKey, "DELETE", `/feeds/${feedId}/slots/${slotId}`, { signal });
@@ -237,27 +325,39 @@ export class FeedClient {
     throw new RelayError(res.status, (await safeReason(res)) || "delete-slot-failed");
   }
 
-  /** List posts with seq > `since`, ascending (the relay orders them). The
-   * web client only sweeps history with this; live updates ride `watch`. The
-   * Worker strips the query before signing. */
+  /** Every row that changed after `since`, ascending by seq, tombstones
+   * included. The relay pages its answer; this follows the pages to the end.
+   * The web client only sweeps history with this; live updates ride `watch`.
+   * The Worker strips the query before signing. */
   async listSlots(
     feedId: string,
     authKey: Uint8Array,
     opts: { since?: number; signal?: AbortSignal } = {},
   ): Promise<SlotMeta[]> {
-    const path = `/feeds/${feedId}/slots?since=${Math.floor(opts.since ?? 0)}`;
-    const res = await this.send(authKey, "GET", path, { signal: opts.signal });
-    if (res.status === 200) {
-      const parsed = (await res.json()) as { slots?: SlotMeta[] };
-      return parsed.slots ?? [];
+    const out: SlotMeta[] = [];
+    let since = Math.floor(opts.since ?? 0);
+    for (;;) {
+      const path = `/feeds/${feedId}/slots?since=${since}`;
+      const res = await this.send(authKey, "GET", path, { signal: opts.signal });
+      if (res.status !== 200) {
+        throw new RelayError(res.status, (await safeReason(res)) || "list-slots-failed");
+      }
+      const parsed = (await res.json()) as { slots?: unknown[]; more?: boolean };
+      const page = (parsed.slots ?? [])
+        .map((r) => (typeof r === "object" && r !== null ? slotMeta(r as Record<string, unknown>) : null))
+        .filter((r): r is SlotMeta => r !== null);
+      out.push(...page);
+      const last = page.length ? page[page.length - 1].seq : since;
+      if (!parsed.more || last <= since) return out;
+      since = last;
     }
-    throw new RelayError(res.status, (await safeReason(res)) || "list-slots-failed");
   }
 
   /**
-   * Live feed events over the /ws WebSocket. Yields `post` (replay of seq >
-   * getSince() on connect, then live), `member` (join/leave), and `deleted`
-   * frames. The caller still GETs each post body.
+   * Live feed events over the /ws WebSocket. Yields `post` frames (a replay of
+   * every row with seq > getSince() on connect, then each change as it
+   * happens: new post, edit, pin, delete) and `member` frames (join/leave).
+   * The caller still GETs each post body.
    *
    * A browser WebSocket can't set an Authorization header, so the auth-key MAC
    * rides the `?auth=` query. On any drop the generator sleeps with doubling

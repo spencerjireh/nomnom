@@ -7,6 +7,7 @@ import { runHistory, type HistoryParams } from "../src/orchestration/history";
 import type { FeedContext } from "../src/orchestration/feed-actions";
 import type { FeedClient, SlotMeta } from "../src/relay/feed-client";
 import type { Feed } from "../src/types";
+import type { Post } from "../src/crypto/feeds";
 
 vi.mock("../src/worker/cryptoClient", () => ({
   cryptoClient: { feedOpen: vi.fn() },
@@ -81,27 +82,32 @@ afterEach(() => {
   feedOpen.mockReset();
 });
 
+const row = (seq: number, slot_id: string, over: Partial<SlotMeta> = {}): SlotMeta => ({
+  seq, slot_id, created_at: NOW - 30, size: 10, rev: 1, pinned: 0, deleted: 0, ...over,
+});
+
+const file = (fn: string, fs: number) => ({ bid: "b1", fn, fs, ch: "aa".repeat(32), mime: "" });
+
+/** Posts the fake crypto worker "opens", by slot id. */
+function posts(bySlot: Record<string, Partial<Post>>) {
+  feedOpen.mockImplementation(async (req) => {
+    const sid = req.expectSlotId!;
+    if (!(sid in bySlot)) throw new Error("bad magic");
+    return {
+      sid, rev: req.expectRev ?? 1, smid: "peer-member-id", sik: PEER_PUB,
+      pa: NOW - 5, ea: 0, text: "", att: [], ...bySlot[sid],
+    };
+  });
+}
+
 describe("runHistory", () => {
   it("rebuilds own posts as sent rows and others as held receives, newest-first", async () => {
-    // s1 (older) is our own post; s2 (newer) is from bob.
-    feedOpen
-      .mockResolvedValueOnce({
-        header: { smid: "me-member-id", fn: "mine.txt", fs: 4, sik: SELF_PUB, pa: NOW - 20 },
-        body: new ArrayBuffer(4),
-      } as Awaited<ReturnType<typeof cryptoClient.feedOpen>>)
-      .mockResolvedValueOnce({
-        header: { smid: "peer-member-id", fn: "theirs.txt", fs: 3, sik: PEER_PUB, pa: NOW - 10 },
-        body: new ArrayBuffer(3),
-      } as Awaited<ReturnType<typeof cryptoClient.feedOpen>>);
-
-    const { client, getSlot } = makeStub({
-      slots: [
-        // Ascending by seq, as the relay lists them.
-        { seq: 1, slot_id: "s1", created_at: NOW - 20 },
-        { seq: 2, slot_id: "s2", created_at: NOW - 10 },
-      ],
+    posts({
+      s1: { smid: "me-member-id", sik: SELF_PUB, pa: NOW - 20, att: [file("mine.txt", 4)] },
+      s2: { pa: NOW - 10, att: [file("theirs.txt", 3)] },
     });
-    const { rows, maxCursor } = await runHistory(makeParams(client));
+    const { client, getSlot } = makeStub({ slots: [row(1, "s1"), row(2, "s2")] });
+    const { rows, maxCursor, revs } = await runHistory(makeParams(client));
 
     expect(getSlot).toHaveBeenCalledTimes(2);
     expect(listSlotsCalledWithSinceZero(client)).toBe(true);
@@ -114,32 +120,62 @@ describe("runHistory", () => {
     expect(recv.status).toBe("held");
     expect(recv.peerName).toBe("bob");
     expect(recv.bytes).toBe(3);
-    // Rebuilt receive rows keep only the slot_id (body fetched lazily on save),
-    // so a refresh doesn't hold every retained file in memory at once.
+    // A file row keeps only what the post signed about it; the bytes are
+    // fetched on save, so a refresh downloads no attachments.
     expect(recv.body).toBeUndefined();
+    expect(recv.att).toEqual(file("theirs.txt", 3));
     expect(recv.slot_id).toBe("s2");
     const sent = rows[1];
     expect(sent.status).toBe("served");
-    expect(sent.body).toBeUndefined();
     expect(sent.slot_id).toBe("s1"); // so [delete everywhere] can target it
     expect(maxCursor).toBe(2);
+    expect([...revs]).toEqual([["s1", 1], ["s2", 1]]);
+  });
+
+  it("orders by when a post was written, not by when it last changed", async () => {
+    // "old" was posted first but edited last, so the relay lists it last.
+    posts({
+      newer: { pa: NOW - 10, text: "newer" },
+      old: { pa: NOW - 500, ea: NOW - 1, text: "old, edited" },
+    });
+    const { client, getSlot } = makeStub({ slots: [row(2, "newer"), row(7, "old", { rev: 3 })] });
+    const { rows, maxCursor, revs } = await runHistory(makeParams(client));
+
+    expect(rows.map((r) => new TextDecoder().decode(r.body))).toEqual(["newer", "old, edited"]);
+    expect(rows.every((r) => r.name === "message.txt")).toBe(true);
+    // The edited post is fetched at its current revision.
+    expect(getSlot).toHaveBeenCalledWith(
+      "feedtoken01", expect.anything(), "old", expect.objectContaining({ rev: 3 }),
+    );
+    expect(feedOpen).toHaveBeenCalledWith(expect.objectContaining({ expectSlotId: "old", expectRev: 3 }));
+    expect(maxCursor).toBe(7);
+    expect(revs.get("old")).toBe(3);
+  });
+
+  it("never fetches a deleted post, but its tombstone still moves the cursor", async () => {
+    posts({ s1: { text: "still here" } });
+    const { client, getSlot } = makeStub({
+      slots: [row(1, "s1"), row(9, "gone", { deleted: 1, size: 0 })],
+    });
+    const { rows, maxCursor } = await runHistory(makeParams(client));
+    expect(rows).toHaveLength(1);
+    expect(getSlot).toHaveBeenCalledTimes(1);
+    expect(maxCursor).toBe(9);
   });
 
   it("skips foreign/undecryptable posts but still reports the max cursor", async () => {
-    feedOpen.mockRejectedValue(new Error("bad magic"));
-    const { client } = makeStub({ slots: [{ seq: 4, slot_id: "s1", created_at: NOW - 5 }] });
+    posts({});
+    const { client } = makeStub({ slots: [row(4, "s1")] });
 
-    const { rows, maxCursor } = await runHistory(makeParams(client));
+    const { rows, maxCursor, revs } = await runHistory(makeParams(client));
     expect(rows).toEqual([]);
     expect(maxCursor).toBe(4); // cursor advances so the live watch won't re-fetch it
+    expect(revs.size).toBe(0);
   });
 
   it("drops a post whose sender identity key changed (spoof)", async () => {
-    feedOpen.mockResolvedValue({
-      header: { smid: "peer-member-id", fn: "x.txt", fs: 3, sik: "99".repeat(32), pa: NOW - 5 },
-      body: new ArrayBuffer(3),
-    } as Awaited<ReturnType<typeof cryptoClient.feedOpen>>);
-    const { client } = makeStub({ slots: [{ seq: 1, slot_id: "s1", created_at: NOW - 5 }] });
+    posts({ s1: { sik: "99".repeat(32), text: "x" } });
+    const { client } = makeStub({ slots: [row(1, "s1")] });
 
     const { rows } = await runHistory(makeParams(client));
     expect(rows).toEqual([]);
@@ -156,11 +192,8 @@ describe("runHistory", () => {
   });
 
   it("bails without touching the store when the signal is already aborted", async () => {
-    feedOpen.mockResolvedValue({
-      header: { smid: "peer-member-id", fn: "x.txt", fs: 3, sik: PEER_PUB, pa: NOW - 5 },
-      body: new ArrayBuffer(3),
-    } as Awaited<ReturnType<typeof cryptoClient.feedOpen>>);
-    const { client, getSlot } = makeStub({ slots: [{ seq: 1, slot_id: "s1", created_at: NOW - 5 }] });
+    posts({ s1: { text: "x" } });
+    const { client, getSlot } = makeStub({ slots: [row(1, "s1")] });
     const p = makeParams(client);
     const ac = new AbortController();
     ac.abort();

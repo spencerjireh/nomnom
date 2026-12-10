@@ -1,12 +1,13 @@
 // Message protocol between the main thread and the crypto Web Worker.
 //
-// The 100 MB stream-cipher pass and the password stretch run in the worker so
-// they never block the main thread; the main thread sends the already-derived feed key (hex) + a
-// transferable ArrayBuffer and gets the result back the same way. Each request
+// The stream-cipher pass over a large attachment and the password stretch run
+// in the worker so they never block the main thread; the main thread sends the
+// already-derived feed key (hex) + a transferable ArrayBuffer and gets the
+// result back the same way. Each request
 // carries an `id`; the worker replies with zero or more `progress` then exactly
 // one `result` or `error`.
 
-import type { FeedHeader } from "../crypto/feeds";
+import type { Attachment, Post } from "../crypto/feeds";
 
 export type ProgressPhase = "xor" | "kdf";
 
@@ -16,14 +17,33 @@ export interface FeedSealReq {
   senderMemberId: string;
   senderSigPrivHex: string;
   senderSigPubHex: string;
-  filename: string;
-  data: ArrayBuffer; // transferred in
+  slotId: string;
+  text: string;
+  attachments: Attachment[];
+  rev?: number;
+  postedAt?: number;
+  editedAt?: number;
 }
 
 export interface FeedOpenReq {
   feedKeyHex: string;
   feedId: string;
   blob: ArrayBuffer; // transferred in
+  expectSlotId?: string;
+  expectRev?: number;
+}
+
+/** Seal one attachment's bytes. */
+export interface BlobSealReq {
+  feedKeyHex: string;
+  data: ArrayBuffer; // transferred in
+}
+
+/** Open one attachment and check it against what its post signed. */
+export interface BlobOpenReq {
+  feedKeyHex: string;
+  blob: ArrayBuffer; // transferred in
+  attachment: Pick<Attachment, "fs" | "ch">;
 }
 
 /** Stretch a channel password into its keys (see crypto/channel.ts). */
@@ -41,13 +61,17 @@ export interface DerivedChannel {
 export interface WorkerRequests {
   feedSeal: FeedSealReq;
   feedOpen: FeedOpenReq;
+  blobSeal: BlobSealReq;
+  blobOpen: BlobOpenReq;
   deriveChannel: DeriveChannelReq;
 }
 
 export interface WorkerResults {
   deriveChannel: DerivedChannel;
   feedSeal: { blob: ArrayBuffer };
-  feedOpen: { header: FeedHeader; body: ArrayBuffer };
+  feedOpen: { post: Post };
+  blobSeal: { blob: ArrayBuffer; fs: number; ch: string };
+  blobOpen: { data: ArrayBuffer };
 }
 
 export type WorkerOp = keyof WorkerRequests;

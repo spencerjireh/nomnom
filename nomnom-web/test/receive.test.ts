@@ -1,14 +1,16 @@
 // Unit tests for runReceive — the receive watch. The crypto worker is mocked
 // (Node has no Worker) and the FeedClient is stubbed via the `ctx` test seam
 // with a push-driven fake `watch` generator, so tests hand it frames directly.
+// The mapping from a post to timeline rows (post-map.ts) is exercised for real.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runReceive, type ReceiveParams } from "../src/orchestration/receive";
 import { RelayError } from "../src/relay/errors";
 import type { FeedContext } from "../src/orchestration/feed-actions";
-import type { FeedClient, FeedFrame } from "../src/relay/feed-client";
+import type { FeedClient, FeedFrame, SlotMeta } from "../src/relay/feed-client";
+import type { Post } from "../src/crypto/feeds";
 import { WS_RECONNECT_MIN_MS } from "../src/config";
-import type { Feed, Member } from "../src/types";
+import type { Feed, Member, TimelineEntry } from "../src/types";
 
 vi.mock("../src/worker/cryptoClient", () => ({
   cryptoClient: { feedOpen: vi.fn() },
@@ -97,7 +99,7 @@ function makeStub(opts: { getSlot?: (slotId: string) => Promise<ArrayBuffer | nu
 }
 
 type Params = ReceiveParams & {
-  onFile: ReturnType<typeof vi.fn>;
+  onPost: ReturnType<typeof vi.fn>;
   onAdvance: ReturnType<typeof vi.fn>;
   onRoster: ReturnType<typeof vi.fn>;
   onDeleted: ReturnType<typeof vi.fn>;
@@ -120,7 +122,7 @@ function makeParams(
     feed,
     identity: ctx.identity,
     hooks: { isPinned: () => true, pinPeer: vi.fn(), ...hooks },
-    onFile: vi.fn(),
+    onPost: vi.fn(),
     onAdvance: vi.fn(),
     onRoster: vi.fn(),
     onDeleted: vi.fn(),
@@ -129,11 +131,26 @@ function makeParams(
   };
 }
 
-function bobPost(fn = "x.txt") {
-  feedOpen.mockResolvedValue({
-    header: { smid: "peer-member-id", fn, sik: PEER_PUB },
-    body: new ArrayBuffer(3),
-  } as Awaited<ReturnType<typeof cryptoClient.feedOpen>>);
+const FILE_X = { bid: "b1", fn: "x.txt", fs: 3, ch: "aa".repeat(32), mime: "text/plain" };
+
+/** A verified post as the crypto worker would return it. */
+function post(over: Partial<Post> = {}): Post {
+  return {
+    sid: "s1", rev: 1, smid: "peer-member-id", sik: PEER_PUB,
+    pa: 100, ea: 0, text: "", att: [FILE_X], ...over,
+  };
+}
+
+/** Every opened post is from bob, for whichever slot/revision was asked for. */
+function bobPost(over: Partial<Post> = {}) {
+  feedOpen.mockImplementation(async (req) =>
+    post({ sid: req.expectSlotId ?? "s1", rev: req.expectRev ?? 1, ...over }),
+  );
+}
+
+/** A post frame; the relay sends the whole row. */
+function frame(seq: number, slot_id: string, over: Partial<SlotMeta> = {}): FeedFrame {
+  return { type: "post", seq, slot_id, created_at: 100, size: 10, rev: 1, pinned: 0, deleted: 0, ...over };
 }
 
 afterEach(() => {
@@ -169,12 +186,17 @@ describe("runReceive (WebSocket frames)", () => {
     const done = runReceive(p);
     await vi.advanceTimersByTimeAsync(0);
 
-    source.push({ type: "post", seq: 5, slot_id: "s1", created_at: 100 });
+    source.push(frame(5, "s1"));
     await vi.advanceTimersByTimeAsync(0);
-    expect(p.onFile).toHaveBeenCalledTimes(1);
-    expect(p.onFile).toHaveBeenCalledWith(
-      expect.objectContaining({ name: "x.txt", bytes: 3, peerName: "bob", slot_id: "s1" }),
-    );
+    expect(p.onPost).toHaveBeenCalledTimes(1);
+    expect(p.onPost).toHaveBeenCalledWith([
+      expect.objectContaining({
+        id: "s1/b1", kind: "receive", status: "held", name: "x.txt", bytes: 3,
+        peerName: "bob", slot_id: "s1", att: FILE_X,
+      }),
+    ]);
+    // A new post replaces nothing.
+    expect(p.onDeleted).not.toHaveBeenCalled();
     expect(p.onAdvance).toHaveBeenCalledWith(5);
 
     ac.abort();
@@ -184,19 +206,16 @@ describe("runReceive (WebSocket frames)", () => {
 
   it("skips our own broadcast but advances the cursor", async () => {
     vi.useFakeTimers();
-    feedOpen.mockResolvedValue({
-      header: { smid: "me-member-id", fn: "x.txt", sik: SELF_PUB },
-      body: new ArrayBuffer(3),
-    } as Awaited<ReturnType<typeof cryptoClient.feedOpen>>);
+    bobPost({ smid: "me-member-id", sik: SELF_PUB });
     const { client, source } = makeStub();
     const ac = new AbortController();
     const p = makeParams(client, ac.signal);
     const done = runReceive(p);
     await vi.advanceTimersByTimeAsync(0);
 
-    source.push({ type: "post", seq: 7, slot_id: "s1", created_at: 100 });
+    source.push(frame(7, "s1"));
     await vi.advanceTimersByTimeAsync(0);
-    expect(p.onFile).not.toHaveBeenCalled();
+    expect(p.onPost).not.toHaveBeenCalled();
     expect(p.onAdvance).toHaveBeenCalledWith(7);
 
     ac.abort();
@@ -214,9 +233,9 @@ describe("runReceive (WebSocket frames)", () => {
     const done = runReceive(p);
     await vi.advanceTimersByTimeAsync(0);
 
-    source.push({ type: "post", seq: 3, slot_id: "old", created_at: 1 });
-    source.push({ type: "post", seq: 2, slot_id: "older", created_at: 1 });
-    source.push({ type: "post", seq: 4, slot_id: "new", created_at: 1 });
+    source.push(frame(3, "old"));
+    source.push(frame(2, "older"));
+    source.push(frame(4, "new"));
     await vi.advanceTimersByTimeAsync(0);
     expect(getSlot).toHaveBeenCalledTimes(1);
     expect(getSlot).toHaveBeenCalledWith("feedtoken01", expect.anything(), "new", expect.anything());
@@ -242,20 +261,20 @@ describe("runReceive (WebSocket frames)", () => {
 
     // Two frames arrive; the first fails to fetch. The second must NOT be
     // processed ahead of it (that would advance past the failed post).
-    source.push({ type: "post", seq: 9, slot_id: "s1", created_at: 1 });
-    source.push({ type: "post", seq: 10, slot_id: "s2", created_at: 1 });
+    source.push(frame(9, "s1"));
+    source.push(frame(10, "s2"));
     await vi.advanceTimersByTimeAsync(0);
-    expect(p.onFile).not.toHaveBeenCalled();
+    expect(p.onPost).not.toHaveBeenCalled();
     expect(p.onAdvance).not.toHaveBeenCalled();
 
     // After the reconnect backoff, watch is re-entered with the un-advanced cursor.
     fail = false;
     await vi.advanceTimersByTimeAsync(WS_RECONNECT_MIN_MS);
     expect(source.opens).toEqual([0, 0]);
-    source.push({ type: "post", seq: 9, slot_id: "s1", created_at: 1 });
-    source.push({ type: "post", seq: 10, slot_id: "s2", created_at: 1 });
+    source.push(frame(9, "s1"));
+    source.push(frame(10, "s2"));
     await vi.advanceTimersByTimeAsync(0);
-    expect(p.onFile).toHaveBeenCalledTimes(2);
+    expect(p.onPost).toHaveBeenCalledTimes(2);
     expect(p.onAdvance).toHaveBeenLastCalledWith(10);
 
     ac.abort();
@@ -320,17 +339,153 @@ describe("runReceive (WebSocket frames)", () => {
     await done;
   });
 
-  it("forwards deleted frames", async () => {
+  it("a text post becomes a message row that carries its bytes; text plus files is one row each", async () => {
     vi.useFakeTimers();
+    bobPost({ text: "hello #tag", att: [FILE_X, { ...FILE_X, bid: "b2", fn: "y.png" }] });
     const { client, source } = makeStub();
     const ac = new AbortController();
     const p = makeParams(client, ac.signal);
     const done = runReceive(p);
     await vi.advanceTimersByTimeAsync(0);
 
-    source.push({ type: "deleted", slot_id: "gone" });
+    source.push(frame(1, "s1"));
+    await vi.advanceTimersByTimeAsync(0);
+    const rows = p.onPost.mock.calls[0][0] as TimelineEntry[];
+    expect(rows.map((r) => [r.id, r.name])).toEqual([
+      ["s1", "message.txt"],
+      ["s1/b1", "x.txt"],
+      ["s1/b2", "y.png"],
+    ]);
+    expect(new TextDecoder().decode(rows[0].body)).toBe("hello #tag");
+    expect(rows[1].body).toBeUndefined(); // files are fetched on save
+    expect(rows.every((r) => r.at === 100_000)).toBe(true);
+
+    ac.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(done).resolves.toBe(1); // one post, however many rows
+  });
+
+  it("asks the relay for the frame's revision and insists the post is that slot and revision", async () => {
+    vi.useFakeTimers();
+    bobPost();
+    const { client, source, getSlot } = makeStub();
+    const ac = new AbortController();
+    const p = makeParams(client, ac.signal);
+    const done = runReceive(p);
+    await vi.advanceTimersByTimeAsync(0);
+
+    source.push(frame(8, "s1", { rev: 3 }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getSlot).toHaveBeenCalledWith(
+      "feedtoken01", expect.anything(), "s1", expect.objectContaining({ rev: 3 }),
+    );
+    expect(feedOpen).toHaveBeenCalledWith(
+      expect.objectContaining({ expectSlotId: "s1", expectRev: 3 }),
+    );
+
+    ac.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    await done;
+  });
+
+  it("an edit drops the old rows and delivers the new; a pin change delivers nothing", async () => {
+    vi.useFakeTimers();
+    bobPost({ text: "v1", att: [] });
+    const { client, source, getSlot } = makeStub();
+    const ac = new AbortController();
+    const p = makeParams(client, ac.signal);
+    const done = runReceive(p);
+    await vi.advanceTimersByTimeAsync(0);
+
+    source.push(frame(1, "s1"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(p.onPost).toHaveBeenCalledTimes(1);
+
+    // Pinned: same revision, new seq. Nothing to fetch or show.
+    source.push(frame(2, "s1", { pinned: 1 }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getSlot).toHaveBeenCalledTimes(1);
+    expect(p.onPost).toHaveBeenCalledTimes(1);
+    expect(p.onDeleted).not.toHaveBeenCalled();
+    expect(p.onAdvance).toHaveBeenLastCalledWith(2);
+
+    // Edited: revision 2.
+    bobPost({ text: "v2", att: [], ea: 200 });
+    source.push(frame(3, "s1", { rev: 2 }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(p.onDeleted).toHaveBeenCalledWith("s1");
+    expect(p.onPost).toHaveBeenCalledTimes(2);
+    const rows = p.onPost.mock.calls[1][0] as TimelineEntry[];
+    expect(new TextDecoder().decode(rows[0].body)).toBe("v2");
+    // The old rows go before the new ones arrive.
+    expect(p.onDeleted.mock.invocationCallOrder[0]).toBeLessThan(p.onPost.mock.invocationCallOrder[1]);
+
+    ac.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    await done;
+  });
+
+  it("skips posts the history sweep already showed, and shows an edit of our own post as sent", async () => {
+    vi.useFakeTimers();
+    bobPost({ smid: "me-member-id", sik: SELF_PUB, text: "mine, edited", att: [] });
+    const { client, source, getSlot } = makeStub();
+    const ac = new AbortController();
+    const p = makeParams(client, ac.signal);
+    p.seen = new Map([["s1", 1]]);
+    const done = runReceive(p);
+    await vi.advanceTimersByTimeAsync(0);
+
+    source.push(frame(4, "s1", { pinned: 1 }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getSlot).not.toHaveBeenCalled();
+
+    source.push(frame(5, "s1", { rev: 2 }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(p.onDeleted).toHaveBeenCalledWith("s1");
+    expect(p.onPost).toHaveBeenCalledWith([
+      expect.objectContaining({ kind: "send", status: "served", name: "message.txt" }),
+    ]);
+    expect(p.seen.get("s1")).toBe(2);
+
+    ac.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    await done;
+  });
+
+  it("drops a post signed by a key that is not the sender's", async () => {
+    vi.useFakeTimers();
+    bobPost({ sik: NEW_PUB });
+    const { client, source } = makeStub();
+    const ac = new AbortController();
+    const p = makeParams(client, ac.signal);
+    const done = runReceive(p);
+    await vi.advanceTimersByTimeAsync(0);
+
+    source.push(frame(6, "s1"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(p.onPost).not.toHaveBeenCalled();
+    expect(p.onAdvance).toHaveBeenCalledWith(6);
+
+    ac.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    await done;
+  });
+
+  it("a tombstone frame drops the post's rows without fetching anything", async () => {
+    vi.useFakeTimers();
+    const { client, source, getSlot } = makeStub();
+    const ac = new AbortController();
+    const p = makeParams(client, ac.signal);
+    p.seen = new Map([["gone", 1]]);
+    const done = runReceive(p);
+    await vi.advanceTimersByTimeAsync(0);
+
+    source.push(frame(9, "gone", { deleted: 1, size: 0 }));
     await vi.advanceTimersByTimeAsync(0);
     expect(p.onDeleted).toHaveBeenCalledWith("gone");
+    expect(getSlot).not.toHaveBeenCalled();
+    expect(p.onAdvance).toHaveBeenCalledWith(9);
+    expect(p.seen.has("gone")).toBe(false);
 
     ac.abort();
     await vi.advanceTimersByTimeAsync(0);

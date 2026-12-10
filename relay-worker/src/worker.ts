@@ -9,11 +9,19 @@
 //   GET    /feeds/:id/members?wait=&since=           feed-key sig (long-poll on new joins)
 //   PUT    /feeds/:id/members/:mid                   feed-key sig
 //   DELETE /feeds/:id/members/:mid                   feed-key sig
-//   GET    /feeds/:id/slots?wait=&since=             feed-key sig (long-poll on new posts; since = seq)
-//   PUT    /feeds/:id/slots/:slot_id                 feed-key sig (body streams through the DO into R2)
-//   GET    /feeds/:id/slots/:slot_id                 feed-key sig (read straight from R2)
-//   DELETE /feeds/:id/slots/:slot_id                 feed-key sig
+//   GET    /feeds/:id/slots?wait=&since=&limit=      feed-key sig (rows changed since a seq; long-poll; paged)
+//   PUT    /feeds/:id/slots/:sid                     feed-key sig (new post; body streams through the DO into R2)
+//   PUT    /feeds/:id/slots/:sid/rev/:n              feed-key sig (edit: n must be current rev + 1)
+//   GET    /feeds/:id/slots/:sid[/rev/:n]            feed-key sig (read straight from R2; bare path is rev 1)
+//   DELETE /feeds/:id/slots/:sid                     feed-key sig (leaves a tombstone row)
+//   PUT    /feeds/:id/slots/:sid/pin                 feed-key sig
+//   DELETE /feeds/:id/slots/:sid/pin                 feed-key sig
+//   PUT    /feeds/:id/slots/:sid/blobs/:bid          feed-key sig (attachment; upload before the post)
+//   GET    /feeds/:id/slots/:sid/blobs/:bid          feed-key sig (read straight from R2)
 //   GET    /feeds/:id/ws?since=&auth=                feed-key sig (WebSocket; auth may ride the query)
+//
+// Anything that changes state is named entirely by method + path, because
+// that is all the request MAC covers; query parameters only shape reads.
 //
 // "feed-key sig" is a MAC under the feed's stored auth key (src/feed-auth.ts).
 // A request to an unknown feed and one with a wrong MAC get the same 401, and
@@ -32,7 +40,9 @@ import { parseFeedAuth, verifyFeedMac } from "./feed-auth";
 import { Feed } from "./feed";
 import { AuthLimiter, type LimiterPolicy } from "./limiter";
 import {
+  LIST_LIMIT_DEFAULT,
   MAX_MEMBER_CARD_BYTES,
+  blobKey,
   slotKey,
   type DoResult,
   type MemberCard,
@@ -49,6 +59,7 @@ import {
   byteLength,
   isValidCard,
   validateAuthKey,
+  validateBlobId,
   validateFeedId,
   validateMemberId,
   validateMintFeedId,
@@ -66,6 +77,8 @@ interface Env {
   AUTH_FAIL_LIMIT?: string;
   AUTH_FAIL_WINDOW_SEC?: string;
   AUTH_BLOCK_SEC?: string;
+  // Read by the Feed object; listed here so the binding is typed in one place.
+  FEED_QUOTA_BYTES?: string;
 }
 
 function positiveInt(raw: string | undefined, fallback: number): number {
@@ -261,6 +274,26 @@ async function routeFeed(
   const stub = env.FEED.get(env.FEED.idFromName(feedId));
   const since = parseSince(url.searchParams.get("since"));
   const wait = parseWaitMs(url.searchParams.get("wait"));
+  const limit = parseSince(url.searchParams.get("limit")) || LIST_LIMIT_DEFAULT;
+
+  const badSlot = (m: RegExpMatchArray): Response | null =>
+    validateSlotId(m[1]) ? null : errorResponse("bad-slot-id", 400);
+  // Forward an upload to the object. The ORIGINAL request goes with only the
+  // URL rewritten: its body carries the client's known Content-Length, which
+  // R2 needs. A Request built from a bare ReadableStream would go out chunked.
+  const upload = (path: string): Promise<Response> | Response =>
+    rejectBody(req, MAX_BODY_BYTES) ?? stub.fetch(new Request(`https://feed${path}`, req));
+  // Downloads come straight from R2: an object's existence is the liveness
+  // proof (only a created feed produces objects; delete and purge remove
+  // them), and ciphertext never has to cross the DO.
+  const download = async (key: string): Promise<Response> => {
+    const obj = await env.BUCKET.get(key);
+    if (obj === null) return errorResponse("not-found", 404);
+    return new Response(obj.body, {
+      status: 200,
+      headers: { "Content-Type": "application/octet-stream" },
+    });
+  };
 
   const routes: FeedRoute[] = [
     {
@@ -303,34 +336,43 @@ async function routeFeed(
     {
       re: /^\/slots$/,
       methods: {
-        GET: async () => fromResult(await stub.listSlots(since, wait), 200),
+        GET: async () => fromResult(await stub.listSlots(since, wait, limit), 200),
       },
     },
     {
       re: /^\/slots\/([^/]+)$/,
-      guard: (m) =>
-        validateSlotId(m[1]) ? null : errorResponse("bad-slot-id", 400),
+      guard: badSlot,
       methods: {
-        PUT: async (m) => {
-          const rejected = rejectBody(req, MAX_BODY_BYTES);
-          if (rejected) return rejected;
-          // Forward the ORIGINAL request with only the URL rewritten: its body
-          // carries the client's known Content-Length, which R2 needs. A
-          // Request built from a bare ReadableStream would go out chunked.
-          return stub.fetch(new Request(`https://feed/slots/${m[1]}`, req));
-        },
-        GET: async (m) => {
-          // Straight from R2: blob existence is the liveness proof (only a
-          // created feed produces blobs; purge/failed-insert remove them),
-          // and ciphertext never has to cross the DO.
-          const obj = await env.BUCKET.get(slotKey(feedId, m[1]));
-          if (obj === null) return errorResponse("not-found", 404);
-          return new Response(obj.body, {
-            status: 200,
-            headers: { "Content-Type": "application/octet-stream" },
-          });
-        },
+        PUT: async (m) => upload(`/slots/${m[1]}`),
+        GET: async (m) => download(slotKey(feedId, m[1])),
         DELETE: async (m) => fromResult(await stub.deletePost(m[1]), 204),
+      },
+    },
+    {
+      re: /^\/slots\/([^/]+)\/rev\/([1-9][0-9]{0,8})$/,
+      guard: badSlot,
+      methods: {
+        PUT: async (m) => upload(`/slots/${m[1]}/rev/${m[2]}`),
+        GET: async (m) => download(slotKey(feedId, m[1], Number(m[2]))),
+      },
+    },
+    {
+      re: /^\/slots\/([^/]+)\/pin$/,
+      guard: badSlot,
+      methods: {
+        PUT: async (m) => fromResult(await stub.setPinned(m[1], true), 204),
+        DELETE: async (m) => fromResult(await stub.setPinned(m[1], false), 204),
+      },
+    },
+    {
+      re: /^\/slots\/([^/]+)\/blobs\/([^/]+)$/,
+      guard: (m) =>
+        validateSlotId(m[1]) && validateBlobId(m[2])
+          ? null
+          : errorResponse("bad-slot-id", 400),
+      methods: {
+        PUT: async (m) => upload(`/slots/${m[1]}/blobs/${m[2]}`),
+        GET: async (m) => download(blobKey(feedId, m[1], m[2])),
       },
     },
     {

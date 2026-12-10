@@ -44,9 +44,14 @@ export function friendlyRelayMessage(e: unknown): string {
       if (e.reason === "feed-exists") {
         return "a channel with this password already exists. join it instead.";
       }
+      if (e.reason === "rev-conflict") {
+        return "this post was changed on another device. reload it and try again.";
+      }
       return "a post with that id already exists on the relay. retry.";
     case 413:
       return "payload too large for the relay.";
+    case 507:
+      return "the channel is full: the relay's storage limit for it is reached. delete some posts to make room.";
     default:
       return e.message;
   }

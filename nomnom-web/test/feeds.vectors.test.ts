@@ -1,4 +1,4 @@
-// Cross-language feeds-v2 interop tests. Every vector in feeds-vectors.json is
+// Cross-language feed crypto interop tests. Every vector in feeds-vectors.json is
 // produced by nomnom.py (tools/gen_feeds_fixtures.py via `npm run gen:fixtures`);
 // these assert the TS port reproduces the exact bytes, decrypts a Python-sealed
 // post, and re-seals to identical bytes. If nomnom.py's feed crypto changes,
@@ -22,6 +22,14 @@ import {
   feedRequestMac,
   feedSeal,
   feedOpen,
+  feedPackHeader,
+  feedUnpackHeader,
+  blobSeal,
+  blobOpen,
+  postTags,
+  streamXorInPlace,
+  hmacSha256,
+  FEED_MAGIC,
   feedAuthHeader,
 } from "../src/crypto";
 
@@ -119,55 +127,201 @@ describe("feed key derivation", () => {
 });
 
 describe("feed post (seal/open)", () => {
-  for (const [i, s] of v.seal.entries()) {
-    it(`vector ${i} (${s.filename}): opens the Python blob`, async () => {
-      const { header, body } = await feedOpen({
-        feedKey: hexToBytes(v.feedKeyHex),
+  const feedKey = hexToBytes(v.feedKeyHex);
+
+  for (const s of v.posts) {
+    it(`${s.name}: opens the Python post`, async () => {
+      const post = await feedOpen({
+        feedKey,
         feedId: v.feedId,
         blob: hexToBytes(s.blobHex),
+        expectSlotId: s.post.sid,
+        expectRev: s.post.rev,
       });
-      expect(hex(body)).toBe(s.bodyHex);
-      expect(header.fn).toBe(s.filename);
-      expect(header.smid).toBe(v.senderMemberId);
-      expect(header.sik).toBe(v.senderSigPubHex);
+      expect(post).toEqual(s.post);
+      expect(post.smid).toBe(v.senderMemberId);
+      expect(post.sik).toBe(v.senderSigPubHex);
     });
 
-    it(`vector ${i} (${s.filename}): reseals to identical bytes`, async () => {
+    it(`${s.name}: reseals to identical bytes`, async () => {
       const out = await feedSeal({
-        feedKey: hexToBytes(v.feedKeyHex),
+        feedKey,
         feedId: v.feedId,
+        slotId: s.post.sid,
         senderMemberId: v.senderMemberId,
         senderSigPrivHex: v.senderSigPrivHex,
         senderSigPubHex: v.senderSigPubHex,
-        filename: s.filename,
-        body: hexToBytes(s.bodyHex),
-        postedAt: v.postedAt,
+        text: s.post.text,
+        attachments: s.post.att,
+        rev: s.post.rev,
+        postedAt: s.post.pa,
+        editedAt: s.post.ea,
         nonce: hexToBytes(v.nonceHex),
       });
       expect(hex(out)).toBe(s.blobHex);
     });
   }
 
-  it("rejects a tampered post", async () => {
-    const s = v.seal[0];
-    const blob = hexToBytes(s.blobHex);
+  const first = v.posts[0];
+
+  it("rejects a tampered post, and leaves the caller's bytes alone", async () => {
+    const blob = hexToBytes(first.blobHex);
+    const before = hex(blob);
+    await feedOpen({ feedKey, feedId: v.feedId, blob });
+    expect(hex(blob)).toBe(before);
     blob[blob.length - 1] ^= 0xff;
-    await expect(
-      feedOpen({ feedKey: hexToBytes(v.feedKeyHex), feedId: v.feedId, blob }),
-    ).rejects.toThrow("feed authentication failed");
+    await expect(feedOpen({ feedKey, feedId: v.feedId, blob })).rejects.toThrow(
+      "feed post authentication failed",
+    );
   });
 
-  it("enforces expected member id / sig pub", async () => {
-    const s = v.seal[0];
+  it("rejects a post that is not the slot or revision asked for", async () => {
+    const blob = hexToBytes(first.blobHex);
     await expect(
-      feedOpen({
-        feedKey: hexToBytes(v.feedKeyHex),
-        feedId: v.feedId,
-        blob: hexToBytes(s.blobHex),
-        expectMemberId: "deadbeefdeadbeefdeadbeefdeadbeef",
-      }),
-    ).rejects.toThrow("sender_member_id mismatch");
+      feedOpen({ feedKey, feedId: v.feedId, blob, expectSlotId: "another-slot" }),
+    ).rejects.toThrow("slot mismatch");
+    await expect(
+      feedOpen({ feedKey, feedId: v.feedId, blob, expectRev: 2 }),
+    ).rejects.toThrow("not the revision asked for");
+    await expect(feedOpen({ feedKey, feedId: "some-other-feed", blob })).rejects.toThrow(
+      "different feed",
+    );
   });
+
+  // Re-encrypt a post after editing its header, with a valid outer MAC, the
+  // way someone holding the password (but not the sender's signing key) could.
+  async function forge(blobHex: string, edit: (h: Record<string, unknown>) => void): Promise<Uint8Array> {
+    const blob = hexToBytes(blobHex);
+    const { encKey, macKey } = feedSubkeys(feedKey);
+    const nonce = blob.slice(5, 17);
+    const plain = blob.slice(49);
+    await streamXorInPlace(encKey, nonce, plain);
+    const { header, body } = feedUnpackHeader(plain);
+    edit(header);
+    const packed = feedPackHeader(header);
+    const ct = new Uint8Array(packed.length + body.length);
+    ct.set(packed);
+    ct.set(body, packed.length);
+    await streamXorInPlace(encKey, nonce, ct);
+    const mac = hmacSha256(macKey, new Uint8Array([...FEED_MAGIC, ...nonce, ...ct]));
+    return new Uint8Array([...FEED_MAGIC, ...nonce, ...mac, ...ct]);
+  }
+
+  it("the signature covers the slot, revision, times and every attachment field", async () => {
+    const withFiles = v.posts.find((p) => p.post.att.length > 1)!;
+    const edits: Array<[string, (h: Record<string, unknown>) => void]> = [
+      ["sid", (h) => (h.sid = "moved")],
+      ["rev", (h) => (h.rev = 9)],
+      ["pa", (h) => (h.pa = (h.pa as number) + 1)],
+      ["ea", (h) => (h.ea = 12345)],
+      ["smid", (h) => (h.smid = "f".repeat(32))],
+      ["att dropped", (h) => (h.att as unknown[]).pop()],
+      ["att reordered", (h) => (h.att as unknown[]).reverse()],
+      ["att renamed", (h) => ((h.att as Array<Record<string, unknown>>)[0].fn = "evil.sh")],
+      ["att hash", (h) => ((h.att as Array<Record<string, unknown>>)[0].ch = "0".repeat(64))],
+      ["att size", (h) => ((h.att as Array<Record<string, unknown>>)[0].fs = 1)],
+      ["att mime", (h) => ((h.att as Array<Record<string, unknown>>)[0].mime = "text/html")],
+      ["att id", (h) => ((h.att as Array<Record<string, unknown>>)[0].bid = "other")],
+    ];
+    for (const [what, edit] of edits) {
+      const forged = await forge(withFiles.blobHex, edit);
+      await expect(feedOpen({ feedKey, feedId: v.feedId, blob: forged }), what).rejects.toThrow(
+        "feed sender signature failed",
+      );
+    }
+  });
+
+  it("refuses unsafe attachment names and malformed headers", async () => {
+    const withFiles = v.posts.find((p) => p.post.att.length > 1)!;
+    const att0 = (h: Record<string, unknown>) => (h.att as Array<Record<string, unknown>>)[0];
+    for (const fn of ["../x", "a/b", "a\\b", "..", "", "x\0y", "n".repeat(256)]) {
+      const forged = await forge(withFiles.blobHex, (h) => (att0(h).fn = fn));
+      await expect(feedOpen({ feedKey, feedId: v.feedId, blob: forged }), fn).rejects.toThrow(
+        "unsafe filename",
+      );
+    }
+    const cases: Array<[string, (h: Record<string, unknown>) => void]> = [
+      ["unsupported feed post version", (h) => (h.v = 1)],
+      ["wrong field types", (h) => (h.rev = 0)],
+      ["wrong field types", (h) => (h.pa = 1.5)],
+      ["wrong field types", (h) => delete h.att],
+      ["bad id", (h) => (att0(h).bid = "has space")],
+      ["repeats an attachment id", (h) => (att0(h).bid = "b-2")],
+      ["bad size", (h) => (att0(h).fs = -1)],
+      ["bad content hash", (h) => (att0(h).ch = "ABC")],
+      ["too many attachments", (h) => (h.att = Array.from({ length: 33 }, (_, i) => ({ ...att0(h), bid: `b${i}` })))],
+    ];
+    for (const [message, edit] of cases) {
+      const forged = await forge(withFiles.blobHex, edit);
+      await expect(feedOpen({ feedKey, feedId: v.feedId, blob: forged }), message).rejects.toThrow(message);
+    }
+  });
+
+  it("refuses to seal with a mismatched key pair, a bad slot id or duplicate attachments", async () => {
+    const base = {
+      feedKey,
+      feedId: v.feedId,
+      slotId: "s1",
+      senderMemberId: v.senderMemberId,
+      senderSigPrivHex: v.senderSigPrivHex,
+      senderSigPubHex: v.senderSigPubHex,
+      text: "x",
+    };
+    await expect(feedSeal({ ...base, senderSigPubHex: "11".repeat(32) })).rejects.toThrow("does not match");
+    await expect(feedSeal({ ...base, slotId: "no/slash" })).rejects.toThrow("bad slot id");
+    const a = v.blobs[0].attachment;
+    await expect(feedSeal({ ...base, attachments: [a, a] })).rejects.toThrow("repeats an attachment id");
+  });
+});
+
+describe("attachment blob (seal/open)", () => {
+  const feedKey = hexToBytes(v.feedKeyHex);
+
+  for (const b of v.blobs) {
+    it(`${b.attachment.fn}: opens the Python blob and reseals to identical bytes`, async () => {
+      const data = await blobOpen({ feedKey, blob: hexToBytes(b.blobHex), attachment: b.attachment });
+      expect(hex(data)).toBe(b.dataHex);
+      const sealed = await blobSeal({ feedKey, data: hexToBytes(b.dataHex), nonce: hexToBytes(v.nonceHex) });
+      expect(hex(sealed.blob)).toBe(b.blobHex);
+      expect({ fs: sealed.fs, ch: sealed.ch }).toEqual({ fs: b.attachment.fs, ch: b.attachment.ch });
+    });
+  }
+
+  it("rejects a blob that is not the file the post promised", async () => {
+    const [, short, blocks] = v.blobs;
+    await expect(
+      blobOpen({ feedKey, blob: hexToBytes(short.blobHex), attachment: blocks.attachment }),
+    ).rejects.toThrow("size mismatch");
+    await expect(
+      blobOpen({
+        feedKey,
+        blob: hexToBytes(short.blobHex),
+        attachment: { ...short.attachment, ch: "0".repeat(64) },
+      }),
+    ).rejects.toThrow("content hash mismatch");
+    const tampered = hexToBytes(short.blobHex);
+    tampered[tampered.length - 1] ^= 1;
+    await expect(
+      blobOpen({ feedKey, blob: tampered, attachment: short.attachment }),
+    ).rejects.toThrow("feed attachment authentication failed");
+  });
+
+  it("a post is not a blob and a blob is not a post", async () => {
+    await expect(
+      blobOpen({ feedKey, blob: hexToBytes(v.posts[0].blobHex), attachment: v.blobs[0].attachment }),
+    ).rejects.toThrow("bad magic");
+    await expect(
+      feedOpen({ feedKey, feedId: v.feedId, blob: hexToBytes(v.blobs[1].blobHex) }),
+    ).rejects.toThrow("bad magic");
+  });
+});
+
+describe("tags", () => {
+  for (const t of v.tags) {
+    it(`matches the CLI on ${JSON.stringify(t.text.slice(0, 40))}`, () => {
+      expect(postTags(t.text)).toEqual(t.tags);
+    });
+  }
 });
 
 describe("feed request auth", () => {

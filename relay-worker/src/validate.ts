@@ -30,6 +30,12 @@ export function validateSlotId(id: string): boolean {
   return SLOT_ID_RE.test(id);
 }
 
+const BLOB_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+export function validateBlobId(id: string): boolean {
+  return BLOB_ID_RE.test(id);
+}
+
 export function byteLength(s: string): number {
   return new TextEncoder().encode(s).length;
 }

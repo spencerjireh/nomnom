@@ -2,7 +2,7 @@
 
 A Cloudflare Worker that brokers encrypted file transfers for [nomnom](../README.md).
 
-The Worker is a blind board. Each feed is one **SQLite-backed Durable Object** holding the key its requests are signed with, an append-only index of posts (a monotonic `seq` cursor), the member roster, and the live connections. Posts are kept until deleted. Ciphertext bodies live in **R2** under `feeds/<id>/slots/<slot_id>`; nothing ever lists the bucket. The CLI long-polls the index; the browser client holds a hibernatable **WebSocket** that the object pushes `post` / `member` / `deleted` frames over. All cryptography (identity keys, feed keys, AEAD ciphertext) happens client-side; the Worker only sees ciphertext and opaque ids. A second, tiny Durable Object class (`AuthLimiter`, one per client address) throttles failed channel lookups.
+The Worker is a blind board. Each feed is one **SQLite-backed Durable Object** holding the key its requests are signed with, one row per post, the member roster, and the live connections. Posts are kept until deleted, and can be edited and pinned; every such change stamps the post's row with the next value of a feed-wide change counter (`seq`), so a device that remembers the last `seq` it saw can ask for exactly what changed since. Ciphertext lives in **R2** (post bodies under `feeds/<id>/slots/<slot_id>`, attachments under `feeds/<id>/blobs/<slot_id>/<blob_id>`); nothing ever lists the bucket. The CLI long-polls the rows; the browser client holds a hibernatable **WebSocket** that the object pushes `post` / `member` frames over. All cryptography (identity keys, feed keys, AEAD ciphertext) happens client-side; the Worker only sees ciphertext and opaque ids. A second, tiny Durable Object class (`AuthLimiter`, one per client address) throttles failed channel lookups.
 
 ## Prerequisites
 
@@ -110,34 +110,65 @@ A request for a feed that does not exist and a request with a wrong MAC get the 
 | `GET` | `/health` | none | `200 "ok"` |
 | `GET` | `/auth` | relay HMAC | `204` if the signature verifies. Lets a client check a pasted secret without minting. |
 | `POST` | `/feeds` | relay HMAC | Body: `{feed_id, auth_key, member_card}` (`feed_id` 22 url-safe chars, `auth_key` 64 hex). Returns `{feed_id, created_at}`. 409 `feed-exists` if the id is taken. |
-| `GET` | `/feeds/:id/meta` | feed-key | `{created_at, last_used_at}`. |
+| `GET` | `/feeds/:id/meta` | feed-key | `{created_at, last_used_at, used, quota}`; the last two are bytes stored and the cap (see [Storage limit](#storage-limit)). |
 | `DELETE` | `/feeds/:id` | feed-key | Closes the feed: rows, bodies, sockets. |
 | `PUT` | `/feeds/:id/members/:mid` | feed-key | Publish a member card (`identity_pubkey`, `name`). Re-PUT to rename. 409 `feed-full` past 64 members. |
 | `DELETE` | `/feeds/:id/members/:mid` | feed-key | Leave (deletes the card). |
 | `GET` | `/feeds/:id/members?wait=&since=` | feed-key | `{members, fresh}`; long-polls up to `wait` ms until a card newer than `since` (a `joined_at` timestamp) appears. |
-| `PUT` | `/feeds/:id/slots/:slot_id` | feed-key | Post a body. Streams through the object into R2, then indexes it. 409 on a duplicate id. Broadcast: no delete-on-read. |
-| `GET` | `/feeds/:id/slots/:slot_id` | feed-key | Read a body straight from R2. 404 if never posted or deleted. |
-| `DELETE` | `/feeds/:id/slots/:slot_id` | feed-key | Hard-delete a post for everyone (row + body). 404 if absent. |
-| `GET` | `/feeds/:id/slots?wait=&since=` | feed-key | `{slots: [{seq, slot_id, created_at}]}` with `seq > since`, ascending. Long-polls up to `wait` ms (max 30 s) when empty. |
-| `GET` | `/feeds/:id/ws?since=&auth=` | feed-key | WebSocket. On connect, replays `post` frames with `seq > since`, then pushes live. Send `"ping"`; the edge answers `"pong"` without waking the object. |
+| `PUT` | `/feeds/:id/slots/:slot_id` | feed-key | Create a post. Streams through the object into R2, then adds its row. 409 `slot-occupied` if the id was ever used (a deleted post's id is not reusable). 507 `quota-exceeded` if the feed is full. |
+| `PUT` | `/feeds/:id/slots/:slot_id/rev/:n` | feed-key | Edit: replace the post's body. `n` must be the current revision + 1, else 409 `rev-conflict` (another device edited first). 404 if the post is missing or deleted. The previous revision's body is removed. |
+| `GET` | `/feeds/:id/slots/:slot_id[/rev/:n]` | feed-key | Read a body straight from R2. The bare path is revision 1. 404 if never posted, deleted, or that revision has been replaced. |
+| `DELETE` | `/feeds/:id/slots/:slot_id` | feed-key | Delete a post for everyone: its body and attachments go, its row stays as a tombstone (`deleted: 1`, `size: 0`) so other devices learn of it. 404 if absent or already deleted. |
+| `PUT` / `DELETE` | `/feeds/:id/slots/:slot_id/pin` | feed-key | Pin / unpin. Setting the state a post already has is a 204 that changes nothing. 404 if the post is missing or deleted. |
+| `PUT` | `/feeds/:id/slots/:slot_id/blobs/:blob_id` | feed-key | Upload one attachment for a post. Clients upload attachments first, then the post that names them. 409 `blob-exists`, 404 if the slot is a tombstone, 507 `quota-exceeded`. |
+| `GET` | `/feeds/:id/slots/:slot_id/blobs/:blob_id` | feed-key | Read an attachment straight from R2. 404 if absent (its post was deleted). |
+| `GET` | `/feeds/:id/slots?since=&wait=&limit=` | feed-key | `{slots: [row…], more}`: every row with `seq > since`, ascending, tombstones included. `limit` defaults to 500 (max 1000); `more: true` means ask again from the last `seq` returned. Long-polls up to `wait` ms (max 30 s) when empty. |
+| `GET` | `/feeds/:id/ws?since=&auth=` | feed-key | WebSocket. On connect, replays a `post` frame for every row with `seq > since`, then pushes changes live. Send `"ping"`; the edge answers `"pong"` without waking the object. |
+
+A row, in the list and in `post` frames, is the post's current state:
+
+```
+{"seq":12,"slot_id":"…","created_at":1758400000,"size":412,"rev":1,"pinned":0,"deleted":0}
+```
+
+`seq` is not a post number. It is the feed's change counter at the moment this row last changed: creating, editing, pinning, unpinning and deleting a post each take the next value and move the row to the end of the list. So one post has one row, and a device that stores the highest `seq` it has processed never misses a change and never needs the whole list twice. `created_at` never changes.
+
+Mutation parameters (the revision, the pin, the blob id) are in the path, not the query or the body, because the request signature covers the method, the path and the time, and nothing else.
 
 Frames on the socket are JSON text:
 
 ```
-{"type":"post","seq":12,"slot_id":"…","created_at":1758400000}
+{"type":"post","seq":12,"slot_id":"…","created_at":1758400000,"size":412,"rev":1,"pinned":0,"deleted":0}
 {"type":"member","action":"join"|"leave","member":{"member_id":"…","identity_pubkey":"…","name":"…","joined_at":…}}
-{"type":"deleted","slot_id":"…"}
 ```
+
+A deleted post arrives as a `post` frame with `deleted: 1`.
 
 A feed that is closed (`DELETE /feeds/:id`) closes its sockets with code `1000 "feed-deleted"`; a reconnect then gets 401.
 
-`feed_id` matches `[A-Za-z0-9_-]{8,32}` on the wire (new feeds are always 22 chars); `member_id` matches `[A-Za-z0-9_-]{8,64}`; `slot_id` matches `[A-Za-z0-9_-]{1,128}`. Bodies are capped at 256 MB (`411` without a `Content-Length`).
+`feed_id` matches `[A-Za-z0-9_-]{8,32}` on the wire (new feeds are always 22 chars); `member_id` matches `[A-Za-z0-9_-]{8,64}`; `slot_id` matches `[A-Za-z0-9_-]{1,128}`; `blob_id` matches `[A-Za-z0-9_-]{1,64}`. Bodies are capped at 256 MB (`411` without a `Content-Length`).
 
 The HMAC and auth-key signatures authenticate clients to the Worker; they do not vouch for posted bodies. Body integrity + sender authenticity come from nomnom's AEAD wrapper + Ed25519 signature inside the post — the receiver's decrypt fails on tampering and the signature catches one device posting in another's name.
 
 ## Retention
 
-Nothing expires. A post stays until a device deletes it (`DELETE /feeds/:id/slots/:slot_id`), and a feed stays until it is closed (`DELETE /feeds/:id`). There is no alarm, no idle purge, and no bucket lifecycle rule; do not add one (it would delete bodies out from under live index rows).
+Nothing expires. A post stays until a device deletes it (`DELETE /feeds/:id/slots/:slot_id`), and a feed stays until it is closed (`DELETE /feeds/:id`). There is no bucket lifecycle rule; do not add one (it would delete bodies out from under live rows).
+
+The one thing the object cleans up by itself is an attachment whose post never arrived (an upload that died halfway): a daily alarm removes attachments older than 24 hours that no live post's slot accounts for.
+
+Tombstone rows are kept for good. They are a few dozen bytes each, and a device that has been offline for a year still needs them to know what to remove.
+
+## Storage limit
+
+Each feed may hold `FEED_QUOTA_BYTES` of ciphertext, post bodies and attachments together (default 5 GiB; a `[vars]` entry in `wrangler.toml`). An upload that would pass it is refused with `507 {"error":"quota-exceeded"}` before any byte is stored: the object counts what is stored plus what is in flight, so parallel uploads cannot slip past together. Deleting posts frees their space at once. `GET /feeds/:id/meta` reports `used` and `quota`.
+
+The cap is per feed, and a relay normally has one. It exists so that a runaway script, or someone who has learned the password, cannot fill your R2 bucket.
+
+## Upgrading a deployed relay
+
+The feed object migrates its own tables the first time it wakes after a deploy; there is no step to run. Rows from before the upgrade keep their `seq`, get `rev 1`, and are neither pinned nor deleted.
+
+What does not carry over is the post format. Clients older than this version wrote a different header, and current clients skip posts they cannot open. If the channel holds posts from before the upgrade, they stay on the relay, invisible to current clients but still counted against the storage limit. No client command removes them. For a channel that only ever held test posts this does not matter; otherwise wipe the bucket as in [Upgrading from the URL-token relay](#upgrading-from-the-url-token-relay) and create the channel again.
 
 ## Rotating the relay HMAC
 
@@ -156,8 +187,8 @@ There is no `nomnom relay rotate-secret` command. Rotation is intentionally manu
 Cloudflare free tier (as of 2026):
 
 - **Workers Free:** 100,000 requests/day, **100 MB request body cap**. Long-poll and WebSocket idle time do not count against CPU.
-- **R2 Free:** 10 GB storage (nothing expires any more, so this is now a ceiling you can reach: delete posts you no longer need), 1M class-A operations/month (writes), 10M class-B operations/month (reads). The relay never lists the bucket, so cost scales with posts, not history.
-- **Durable Objects (SQLite):** 5M row reads/day, 100k row writes/day, 5 GB total. A post is one row write; `last_used_at` is written at most once per hour per feed. A failed channel lookup costs one small write in that address's limiter object, which deletes itself once its window and any block have passed. Idle WebSockets hibernate: an open tab that receives nothing costs nothing.
+- **R2 Free:** 10 GB storage (nothing expires, so this is a ceiling you can reach; the default 5 GiB per-feed cap keeps one channel inside it), 1M class-A operations/month (writes), 10M class-B operations/month (reads). The relay never lists the bucket, so cost scales with posts, not history.
+- **Durable Objects (SQLite):** 5M row reads/day, 100k row writes/day, 5 GB total. A new post, an edit, a pin or a delete is two row writes (the row and the feed's change counter); `last_used_at` is written at most once per hour per feed. A failed channel lookup costs one small write in that address's limiter object, which deletes itself once its window and any block have passed. Idle WebSockets hibernate: an open tab that receives nothing costs nothing.
 
 For personal use across a few devices, transferring under 100 MB per file, you will not approach any of these limits.
 

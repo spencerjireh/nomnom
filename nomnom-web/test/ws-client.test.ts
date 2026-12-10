@@ -67,12 +67,16 @@ afterEach(() => {
 });
 
 describe("parseFrame", () => {
-  it("accepts the three frame types", () => {
+  it("accepts post and member frames", () => {
+    const row = { seq: 3, slot_id: "s", created_at: 9, size: 120, rev: 2, pinned: 1, deleted: 0 };
+    expect(parseFrame(JSON.stringify({ type: "post", ...row }))).toEqual({ type: "post", ...row });
+    // A tombstone is a post frame too.
+    expect(
+      parseFrame(JSON.stringify({ type: "post", ...row, size: 0, pinned: 0, deleted: 1 })),
+    ).toMatchObject({ type: "post", slot_id: "s", deleted: 1 });
+    // Missing row fields read as a plain new post.
     expect(parseFrame(JSON.stringify({ type: "post", seq: 3, slot_id: "s", created_at: 9 }))).toEqual({
-      type: "post",
-      seq: 3,
-      slot_id: "s",
-      created_at: 9,
+      type: "post", seq: 3, slot_id: "s", created_at: 9, size: 0, rev: 1, pinned: 0, deleted: 0,
     });
     expect(
       parseFrame(
@@ -87,10 +91,8 @@ describe("parseFrame", () => {
       action: "join",
       member: { member_id: "m", identity_pubkey: "p", name: "n", joined_at: 1 },
     });
-    expect(parseFrame(JSON.stringify({ type: "deleted", slot_id: "s" }))).toEqual({
-      type: "deleted",
-      slot_id: "s",
-    });
+    // The separate `deleted` frame is gone: deletes arrive as tombstone rows.
+    expect(parseFrame(JSON.stringify({ type: "deleted", slot_id: "s" }))).toBeNull();
   });
 
   it("rejects pong, non-JSON, unknown types, and malformed frames", () => {
@@ -119,10 +121,10 @@ describe("FeedClient.watch", () => {
     ws.emitRaw("pong");
     ws.emitRaw("garbage");
     ws.emit({ type: "post", seq: 1, slot_id: "a", created_at: 10 });
-    expect((await first).value).toEqual({ type: "post", seq: 1, slot_id: "a", created_at: 10 });
+    expect((await first).value).toMatchObject({ type: "post", seq: 1, slot_id: "a", rev: 1, deleted: 0 });
 
-    ws.emit({ type: "deleted", slot_id: "a" });
-    expect((await gen.next()).value).toEqual({ type: "deleted", slot_id: "a" });
+    ws.emit({ type: "post", seq: 2, slot_id: "a", created_at: 10, size: 0, rev: 1, pinned: 0, deleted: 1 });
+    expect((await gen.next()).value).toMatchObject({ type: "post", seq: 2, slot_id: "a", deleted: 1 });
 
     ac.abort();
     await gen.return(undefined);
