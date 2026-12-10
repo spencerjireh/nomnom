@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate cross-language feeds-v2 crypto fixtures from nomnom.py.
+"""Generate cross-language feed crypto fixtures from nomnom.py.
 
 Run via `npm run gen:fixtures` (or directly with uv). Emits
 test/fixtures/feeds-vectors.json — the byte-for-byte expectations the vitest
@@ -128,35 +128,87 @@ def main() -> int:
     assert verify_vectors[0]["valid"] is True
     assert all(not vv["valid"] for vv in verify_vectors[1:])
 
-    # --- feed_seal / feed_open ---
-    seal_vectors = []
-    bodies = {
-        "bundle.txt": b"hello from the CLI \x00\x01\x02 end",
-        "empty.bin": b"",
+    # --- attachment blobs ---
+    blob_vectors = []
+    for name, data in [
+        ("empty", b""),
+        ("short", b"hello from the CLI \x00\x01\x02 end"),
         # crosses several 32-byte keystream blocks, non-aligned tail
-        "big.bin": bytes((i * 7 + 3) & 0xFF for i in range(200)),
-        "résumé.txt": "naïve — café".encode("utf-8"),
-    }
-    for fn, body in bodies.items():
-        blob = m.feed_seal(
+        ("blocks", bytes((i * 7 + 3) & 0xFF for i in range(200))),
+    ]:
+        sealed = m.blob_seal(feed_key=feed_key, data=data, _nonce=nonce)
+        att = {
+            "bid": f"blob-{name}",
+            "fn": f"{name}.bin",
+            "fs": len(data),
+            "ch": m.hashlib.sha256(data).hexdigest(),
+            "mime": "application/octet-stream",
+        }
+        assert m.blob_open(feed_key=feed_key, blob=sealed, attachment=att) == data
+        blob_vectors.append({"dataHex": data.hex(), "blobHex": sealed.hex(), "attachment": att})
+
+    # --- posts: feed_seal / feed_open ---
+    # The header is JSON whose bytes both clients must emit identically, so
+    # the cases lean on what JSON encoders disagree about: non-ASCII text and
+    # filenames, quotes/backslashes/control characters, and an empty list.
+    def att(bid: str, fn: str, data: bytes, mime: str) -> dict:
+        return {"bid": bid, "fn": fn, "fs": len(data),
+                "ch": m.hashlib.sha256(data).hexdigest(), "mime": mime}
+
+    post_vectors = []
+    for name, kw in [
+        ("text only", dict(text="# hello\n\nplain *markdown* note #todo")),
+        ("empty text, one file", dict(
+            text="", attachments=[att("b1", "bundle.txt", b"abc", "text/plain")],
+        )),
+        ("unicode text and filenames", dict(
+            text="naïve — café ☕ 日本語 \U0001f511",
+            attachments=[
+                att("b_1", "résumé.txt", b"x" * 5, "text/plain"),
+                att("b-2", "写真 1.png", b"", "image/png"),
+                att("b3", "we\"ird\ttab 'q'.bin", bytes(range(9)), ""),
+            ],
+        )),
+        ("json escapes in text", dict(text='quote " backslash \\ tab\t nul-ish \x01 del \x7f \u2028 end')),
+        ("an edit", dict(
+            text="second thoughts", rev=3, edited_at=posted_at + 3600,
+            attachments=[att("b1", "bundle.txt", b"abc", "text/plain")],
+        )),
+    ]:
+        slot_id = "slot-" + str(len(post_vectors))
+        sealed = m.feed_seal(
             feed_key=feed_key,
             feed_id=feed_id,
+            slot_id=slot_id,
             sender_member_id=member_id,
             sender_sig_priv_hex=sig_priv_hex,
             sender_sig_pub_hex=sig_pub_hex,
-            filename=fn,
-            body=body,
             posted_at=posted_at,
             _nonce=nonce,
+            **kw,
         )
-        header, reopened = m.feed_open(feed_key=feed_key, feed_id=feed_id, blob=blob)
-        assert reopened == body
-        seal_vectors.append({
-            "filename": fn,
-            "bodyHex": body.hex(),
-            "blobHex": blob.hex(),
-            "header": header,
-        })
+        post = m.feed_open(
+            feed_key=feed_key, feed_id=feed_id, blob=sealed,
+            expect_slot_id=slot_id, expect_rev=kw.get("rev", 1),
+        )
+        post_vectors.append({"name": name, "blobHex": sealed.hex(), "post": post})
+
+    # --- tags ---
+    tag_vectors = [
+        {"text": t, "tags": m._post_tags(t)}
+        for t in [
+            "",
+            "no tags here",
+            "#todo buy #Milk and #todo again",
+            "start #a/b-c_d, end#notatag mid #x.",
+            "issue #123 and colour #fff and #9lives",
+            "url https://example.com/page#frag &#amp; ##double #ok",
+            "(#paren) [#bracket] #trailing- #slash/ #-lead",
+            "#" + "a" * 70,
+            "unicode #日本 #café #ok2",
+            "line one #one\nline two\t#two",
+        ]
+    ]
 
     # --- request MAC / auth transcript ---
     ts = 1_717_459_200
@@ -179,7 +231,9 @@ def main() -> int:
         "hkdf": hkdf_vectors,
         "ed25519": ed_vectors,
         "verify": verify_vectors,
-        "seal": seal_vectors,
+        "blobs": blob_vectors,
+        "posts": post_vectors,
+        "tags": tag_vectors,
         "requestMac": {
             "method": method,
             "path": path,

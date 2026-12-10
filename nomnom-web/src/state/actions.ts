@@ -33,6 +33,7 @@ function pinHooks(): PinHooks {
 export async function send(payload: {
   name: string;
   size: number;
+  mime?: string;
   read: () => Promise<ArrayBuffer>;
 }): Promise<void> {
   const s = useStore.getState();
@@ -55,7 +56,7 @@ export async function send(payload: {
     const result = await runSend({
       feed,
       identity: s.identity,
-      payload: { name: payload.name, data },
+      payload: { name: payload.name, data, mime: payload.mime },
       hooks: pinHooks(),
       onProgress: (f) => useStore.getState().patchTimelineEntry(id, { progress: f }),
       onRoster: (roster) => useStore.getState().patchChannel({ members_cache: roster }),
@@ -118,8 +119,10 @@ export async function receive(feed: Feed, signal: AbortSignal): Promise<void> {
   // refresh restores history (sent + received) instead of starting blank. Runs
   // once per mount; the live watch below resumes after the newest rebuilt post.
   let resumeFrom = feed.last_seq;
+  let seen = new Map<string, number>();
   try {
-    const { rows, maxCursor } = await runHistory({ feed, identity, signal });
+    const { rows, maxCursor, revs } = await runHistory({ feed, identity, signal });
+    seen = revs;
     if (signal.aborted) return; // StrictMode unmount / re-pair — don't clobber
     useStore.getState().rebuildTimeline(rows);
     resumeFrom = Math.max(feed.last_seq, maxCursor);
@@ -140,35 +143,14 @@ export async function receive(feed: Feed, signal: AbortSignal): Promise<void> {
       feed: { ...feed, last_seq: resumeFrom },
       identity,
       hooks: pinHooks(),
-      onFile: (f) => {
-        // Re-resolve auto_save each time — it may have flipped mid-watch.
-        const autoSave = useStore.getState().channel?.auto_save ?? false;
-        const id = newId();
-        if (autoSave) {
-          downloadBlob(f.name, f.body);
-          useStore.getState().appendTimeline({
-            id,
-            kind: "receive",
-            name: f.name,
-            bytes: f.bytes,
-            at: Date.now(),
-            peerName: f.peerName,
-            status: "saved",
-            body: f.body,
-            slot_id: f.slot_id,
-          });
-        } else {
-          useStore.getState().appendTimeline({
-            id,
-            kind: "receive",
-            name: f.name,
-            bytes: f.bytes,
-            at: Date.now(),
-            peerName: f.peerName,
-            status: "held",
-            body: f.body,
-            slot_id: f.slot_id,
-          });
+      seen,
+      onPost: (rows) => {
+        // appendTimeline puts a row on top, so add them last-first: the post's
+        // text ends up above its files.
+        for (const row of [...rows].reverse()) useStore.getState().appendTimeline(row);
+        // Re-resolve auto_save each time: it may have flipped mid-watch.
+        if (useStore.getState().channel?.auto_save) {
+          for (const row of rows) if (row.kind === "receive") void saveHeld(row.id);
         }
       },
       onAdvance: (seq) => useStore.getState().patchChannel({ last_seq: seq }),
@@ -190,61 +172,54 @@ export async function receive(feed: Feed, signal: AbortSignal): Promise<void> {
   }
 }
 
-/** Save a received file to disk. Live-received rows keep their body in memory,
- * so save is instant. History-rebuilt rows carry only a slot_id (the rebuild
- * doesn't hold every retained file in memory at once); those fetch + decrypt the
- * slot on demand, download it, and attach the body so view / copy / re-save then
- * work without another round-trip. Surfaces a row error if the slot has expired
- * off the relay. Never throws. */
+/** Save a received row to disk. A post's text travels with the post, so its
+ * row has the bytes already and saving is instant. An attached file's row has
+ * only what the post signed about it; this fetches and decrypts the file on
+ * demand (checking it against that signature), downloads it, and attaches the
+ * bytes so view / copy / re-save then work without another round-trip.
+ * Surfaces a row error if the post has been deleted. Never throws. */
 export async function saveHeld(id: string): Promise<void> {
   const s = useStore.getState();
   const row = s.timeline.find((r) => r.id === id);
   if (!row) return;
 
-  // Body already in memory (live receipt, or a previously-saved rebuilt row).
   if (row.body) {
     downloadBlob(row.name, row.body);
     useStore.getState().patchTimelineEntry(id, { status: "saved", error: undefined });
     return;
   }
 
-  // Rebuilt row — lazily fetch + decrypt by slot_id.
   const feed = s.channel;
-  if (!row.slot_id || !s.identity || !feed) return;
+  if (!row.slot_id || !row.att || !s.identity || !feed) return;
   try {
     const ctx = feedContext(feed, s.identity);
-    const raw = await ctx.client.getSlot(feed.feed_id, ctx.authKey, row.slot_id);
-    if (raw === null) throw new Error("this file is no longer on the relay (expired)");
-    const opened = await cryptoClient.feedOpen({
+    const raw = await ctx.client.getBlob(feed.feed_id, ctx.authKey, row.slot_id, row.att.bid);
+    if (raw === null) throw new Error("this file is no longer on the relay (its post was deleted)");
+    const body = await cryptoClient.blobOpen({
       feedKeyHex: ctx.feedKeyHex,
-      feedId: feed.feed_id,
       blob: raw,
+      attachment: { fs: row.att.fs, ch: row.att.ch },
     });
-    // The user may have discarded the row during the fetch/decrypt — don't
-    // download or patch a row that's gone (or was replaced).
-    const current = useStore.getState().timeline.find((r) => r.id === id);
-    if (!current || current.slot_id !== row.slot_id) return;
-    downloadBlob(current.name, opened.body);
-    useStore.getState().patchTimelineEntry(id, {
-      status: "saved",
-      body: opened.body,
-      error: undefined,
-    });
+    // The user may have discarded the row during the fetch/decrypt: don't
+    // download or patch a row that's gone.
+    if (!useStore.getState().timeline.some((r) => r.id === id)) return;
+    downloadBlob(row.name, body);
+    useStore.getState().patchTimelineEntry(id, { status: "saved", body, error: undefined });
   } catch (e) {
     useStore.getState().patchTimelineEntry(id, { error: friendlyRelayMessage(e) });
   }
 }
 
-/** Discard a received file: remove its row (and bytes) from the timeline.
- * Local only — the post stays on the relay for other devices. */
+/** Discard a received row: remove it (and its bytes) from the timeline.
+ * Local only: the post stays on the relay, and comes back on reload. */
 export function discardHeld(id: string): void {
   useStore.getState().removeTimelineEntry(id);
 }
 
-/** Delete a post from the relay for every device. Rows without a slot_id (an
- * in-flight or failed send) are only removed locally. On success — or if the
- * post is already gone — the row disappears; on failure the row stays with an
- * error. Never throws. */
+/** Delete a post from the relay for every device: its text and every file
+ * attached to it, so all of the post's rows go. Rows without a slot_id (an
+ * in-flight or failed send) are only removed locally. On failure the row
+ * stays with an error. Never throws. */
 export async function deletePost(id: string): Promise<void> {
   const s = useStore.getState();
   const row = s.timeline.find((r) => r.id === id);
@@ -257,7 +232,7 @@ export async function deletePost(id: string): Promise<void> {
   try {
     const ctx = feedContext(feed, s.identity);
     await ctx.client.deleteSlot(feed.feed_id, ctx.authKey, row.slot_id);
-    useStore.getState().removeTimelineEntry(id);
+    useStore.getState().removeTimelineEntryBySlot(row.slot_id);
   } catch (e) {
     useStore.getState().patchTimelineEntry(id, { error: friendlyRelayMessage(e) });
   }

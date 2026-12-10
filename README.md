@@ -217,7 +217,13 @@ If a device you don't recognise shows up in the roster, someone else has the pas
 
 **Password to keys.** The channel password is NFKC-normalised and stretched with scrypt (N=2^16, r=8, p=1), salted with `nomnom-channel-v1|` plus the relay's `host[:port]`, into a 32-byte root. HKDF-SHA256 splits the root into three independent values: a 16-byte **feed id** (the channel's public address on the relay), a 32-byte **auth key** (given to the relay when the channel is created; signs every request), and a 32-byte **feed key** (never leaves your devices; encrypts posts). The relay holds the feed id and the auth key and can derive neither the feed key nor the password from them.
 
-**Feed transport.** Posts are encrypted with a ChaCha20-style keystream (HMAC-SHA256 as PRF) and authenticated with HMAC-SHA256 over (magic ‖ nonce ‖ ciphertext), under subkeys of the feed key. The plaintext is `len(header) ‖ JSON header ‖ raw body`; the header carries the sender's member id, identity pubkey, filename, file size, content hash, posted timestamp, and an Ed25519 signature over the transcript (including the AEAD nonce, so a captured signature can't be replayed against a different ciphertext).
+**Feed transport.** Everything stored on the relay is encrypted with a ChaCha20-style keystream (HMAC-SHA256 as PRF) and authenticated with HMAC-SHA256 over (magic ‖ nonce ‖ ciphertext), under subkeys of the feed key.
+
+A **post** is `len(header) ‖ JSON header ‖ text`, where the text is UTF-8 markdown and may be empty. The header carries the post's slot id and revision, the sender's member id and identity pubkey, posted and edited timestamps, the text's size and hash, and a list of **attachments**: for each file, the id of its blob on the relay, its name, size, SHA-256 and media type. Each attached file is uploaded as its own encrypted blob, so a post's text can be read without downloading its files. `nomnom send <file>` is a post with no text and one attachment.
+
+The header ends with an Ed25519 signature over a transcript of all of the above plus the AEAD nonce. So a signed post cannot be moved to another slot, passed off as a different revision, have an attachment swapped, renamed, dropped or reordered, or be replayed against different ciphertext. A blob is not signed by itself: the receiver checks its size and hash against the signed list, and rejects a file that is not the one the post promised. Readers also check that the post they were handed is the slot and revision they asked for.
+
+An **edit** is the same post sealed again with the revision one higher; the relay accepts it only if that is exactly one more than what it holds, so two devices editing at once cannot silently overwrite each other (the second is told to reload). Only the newest revision is kept.
 
 **Sender authentication.** Each device has an Ed25519 keypair (`sig_priv` / `sig_pub`) generated on first run. Posts are signed by `sig_priv`; receivers verify against the `sig_pub` that device published to the roster.
 
@@ -227,7 +233,7 @@ If a device you don't recognise shows up in the roster, someone else has the pas
 
 **What guessing costs.** The feed id is public (it is in every request path and in the relay's logs), and it is a deterministic function of the password. So the password is only as strong as it is hard to guess: scrypt makes each guess cost about 64 MiB and a noticeable fraction of a second, and the relay answers a wrong guess exactly like a channel that does not exist (`401`) and blocks an address for 15 minutes after 10 failures in 10 minutes. Someone who can read the relay's storage or logs can skip the relay and guess offline at scrypt speed. None of this rescues a short or common password.
 
-Posts are kept until deleted. Any device holding the password can delete a post for every device (the relay cannot tell devices apart beyond the signature inside each post). (The wire protocol calls a channel a "feed" — `/feeds/:id/*`.)
+Posts are kept until deleted, up to the relay's storage limit for the channel (5 GB unless the relay's owner changed it; a full channel refuses new posts until some are deleted). Any device holding the password can edit, pin or delete any post for every device: the relay cannot tell devices apart, and the signature inside a post says which device wrote that revision, not who may change it. The relay sees when posts are created, edited, pinned and deleted, and how big they are; it does not see text, file names or contents. (The wire protocol calls a channel a "feed" — `/feeds/:id/*`.)
 
 </details>
 

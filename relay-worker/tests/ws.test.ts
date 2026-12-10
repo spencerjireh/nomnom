@@ -115,7 +115,49 @@ describe("GET /feeds/:id/ws (WebSocket push)", () => {
     }
   });
 
-  it("emits a deleted frame when a post is hard-deleted", async () => {
+  it("pushes edits and pins as post frames carrying the row's new state", async () => {
+    const m = await mintFeed(SELF);
+    await putSlot(m.feed_id, "note");
+    const conn = await openFeedWs(await feedWsUrl(m.feed_id, 1));
+    try {
+      const body = new TextEncoder().encode("edited");
+      await SELF.fetch(
+        await signedFeedRequest("PUT", `/feeds/${m.feed_id}/slots/note/rev/2`, m.feed_id, {
+          body,
+          contentLength: body.byteLength,
+        }),
+      );
+      await SELF.fetch(
+        await signedFeedRequest("PUT", `/feeds/${m.feed_id}/slots/note/pin`, m.feed_id),
+      );
+      const frames = await conn.next(2);
+      expect(frames).toMatchObject([
+        { type: "post", slot_id: "note", seq: 2, rev: 2, size: 6, pinned: 0, deleted: 0 },
+        { type: "post", slot_id: "note", seq: 3, rev: 2, pinned: 1 },
+      ]);
+    } finally {
+      conn.close();
+    }
+  });
+
+  it("a reconnect replays only the latest state of a changed post", async () => {
+    const m = await mintFeed(SELF);
+    await putSlot(m.feed_id, "a");
+    await putSlot(m.feed_id, "b");
+    await SELF.fetch(await signedFeedRequest("PUT", `/feeds/${m.feed_id}/slots/a/pin`, m.feed_id));
+    const conn = await openFeedWs(await feedWsUrl(m.feed_id, 0));
+    try {
+      const frames = await conn.next(2);
+      expect(frames.map((f) => [f.slot_id, f.seq])).toEqual([
+        ["b", 2],
+        ["a", 3],
+      ]);
+    } finally {
+      conn.close();
+    }
+  });
+
+  it("a deleted post arrives as a post frame with deleted: 1", async () => {
     const m = await mintFeed(SELF);
     await putSlot(m.feed_id, "doomed");
     const conn = await openFeedWs(await feedWsUrl(m.feed_id, 1));
@@ -124,7 +166,7 @@ describe("GET /feeds/:id/ws (WebSocket push)", () => {
         await signedFeedRequest("DELETE", `/feeds/${m.feed_id}/slots/doomed`, m.feed_id),
       );
       const [del] = await conn.next(1);
-      expect(del).toEqual({ type: "deleted", slot_id: "doomed" });
+      expect(del).toMatchObject({ type: "post", slot_id: "doomed", seq: 2, deleted: 1, size: 0 });
     } finally {
       conn.close();
     }

@@ -1,7 +1,6 @@
 // Main-thread proxy over the crypto Web Worker. Promise-per-request, keyed by id,
 // with progress callbacks for seal/open. `cancel()` terminates the worker
-// (killing any in-flight XOR) and lazily respawns it — fine because only one
-// transfer runs at a time.
+// (killing any in-flight XOR) and lazily respawns it.
 
 import type {
   RequestEnvelope,
@@ -12,9 +11,13 @@ import type {
   ProgressPhase,
   FeedSealReq,
   FeedOpenReq,
+  BlobSealReq,
+  BlobOpenReq,
   DeriveChannelReq,
   DerivedChannel,
 } from "./protocol";
+
+import type { Post } from "../crypto/feeds";
 
 type ProgressFn = (phase: ProgressPhase, fraction: number) => void;
 
@@ -93,16 +96,22 @@ class CryptoClient {
     this.failAll(new Error("cancelled"));
   }
 
-  async feedSeal(req: FeedSealReq, onProgress?: ProgressFn): Promise<ArrayBuffer> {
-    const r = await this.call("feedSeal", req, { transfer: [req.data], onProgress });
-    return r.blob;
+  async feedSeal(req: FeedSealReq): Promise<ArrayBuffer> {
+    return (await this.call("feedSeal", req)).blob;
   }
 
-  feedOpen(
-    req: FeedOpenReq,
-    onProgress?: ProgressFn,
-  ): Promise<WorkerResults["feedOpen"]> {
-    return this.call("feedOpen", req, { transfer: [req.blob], onProgress });
+  async feedOpen(req: FeedOpenReq): Promise<Post> {
+    return (await this.call("feedOpen", req, { transfer: [req.blob] })).post;
+  }
+
+  /** Seal an attachment. `req.data` is transferred (detached here). */
+  blobSeal(req: BlobSealReq, onProgress?: ProgressFn): Promise<WorkerResults["blobSeal"]> {
+    return this.call("blobSeal", req, { transfer: [req.data], onProgress });
+  }
+
+  /** Open an attachment. `req.blob` is transferred (detached here). */
+  async blobOpen(req: BlobOpenReq, onProgress?: ProgressFn): Promise<ArrayBuffer> {
+    return (await this.call("blobOpen", req, { transfer: [req.blob], onProgress })).data;
   }
 
   deriveChannel(req: DeriveChannelReq, onProgress?: ProgressFn): Promise<DerivedChannel> {

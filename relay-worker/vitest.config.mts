@@ -11,6 +11,8 @@ export default defineConfig({
       miniflare: {
         bindings: {
           NOMNOM_HMAC_SECRET: "test-secret-do-not-use-in-prod",
+          // Small enough for a test to fill; every feed gets its own.
+          FEED_QUOTA_BYTES: "65536",
         },
       },
     }),

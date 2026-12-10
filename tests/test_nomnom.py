@@ -24,6 +24,76 @@ import pytest
 import nomnom
 
 
+# Sealed attachment blobs for tests that fake the relay's post functions:
+# (slot_id, blob_id) -> sealed bytes. `_file_post` fills it; the autouse
+# fixture below serves reads from it and captures uploads into it.
+_BLOB_STORE: dict = {}
+
+
+@pytest.fixture(autouse=True)
+def _blob_store(monkeypatch):
+    _BLOB_STORE.clear()
+    real_get = nomnom._relay_get_blob
+
+    def fake_get(relay, feed_id, auth_key, slot_id, blob_id):
+        if (slot_id, blob_id) in _BLOB_STORE:
+            return _BLOB_STORE[(slot_id, blob_id)]
+        return real_get(relay, feed_id, auth_key, slot_id, blob_id)
+
+    monkeypatch.setattr(nomnom, "_relay_get_blob", fake_get)
+    yield
+    _BLOB_STORE.clear()
+
+
+def _capture_blobs(monkeypatch) -> None:
+    """Route attachment uploads into _BLOB_STORE instead of the network."""
+    monkeypatch.setattr(
+        nomnom, "_relay_put_blob",
+        lambda relay, fid, key, slot_id, blob_id, body:
+            _BLOB_STORE.__setitem__((slot_id, blob_id), body),
+    )
+
+
+def _file_post(
+    *, feed_key, feed_id, slot_id, sender_member_id, sender_sig_priv_hex,
+    sender_sig_pub_hex, filename, body, text="", rev=1,
+) -> bytes:
+    """A sealed post carrying one file, as `nomnom send` makes it. The file's
+    sealed blob goes into _BLOB_STORE."""
+    att = {
+        "bid": "b-" + filename.replace(".", "-")[:40],
+        "fn": filename,
+        "fs": len(body),
+        "ch": nomnom.hashlib.sha256(body).hexdigest(),
+        "mime": "application/octet-stream",
+    }
+    _BLOB_STORE[(slot_id, att["bid"])] = nomnom.blob_seal(feed_key=feed_key, data=body)
+    return nomnom.feed_seal(
+        feed_key=feed_key, feed_id=feed_id, slot_id=slot_id,
+        sender_member_id=sender_member_id,
+        sender_sig_priv_hex=sender_sig_priv_hex,
+        sender_sig_pub_hex=sender_sig_pub_hex,
+        text=text, attachments=[att], rev=rev,
+    )
+
+
+def _sent_file(post: dict, feed) -> tuple:
+    """Open a post captured from `_relay_put_feed_slot` and its one
+    attachment. Returns (opened post, filename, file bytes)."""
+    opened = nomnom.feed_open(
+        feed_key=_TEST_FEED_KEY, feed_id=feed.feed_id, blob=post["body"],
+        expect_slot_id=post["slot_id"],
+    )
+    assert len(opened["att"]) == 1
+    att = opened["att"][0]
+    data = nomnom.blob_open(
+        feed_key=_TEST_FEED_KEY,
+        blob=_BLOB_STORE[(post["slot_id"], att["bid"])],
+        attachment=att,
+    )
+    return opened, att["fn"], data
+
+
 # ---------- helpers ----------
 
 
@@ -3883,11 +3953,12 @@ class TestCmdSendFeed:
         def fake_list_members(host, fid, fkey, *, since_ts=0, wait_ms=0):
             return {"members": feed.members_cache}
 
-        def fake_put_slot(host, fid, fkey, slot_id, body):
+        def fake_put_slot(host, fid, fkey, slot_id, body, rev=1):
             posts.append({"slot_id": slot_id, "body": body, "feed_id": fid})
 
         monkeypatch.setattr(nomnom, "_relay_list_members", fake_list_members)
         monkeypatch.setattr(nomnom, "_relay_put_feed_slot", fake_put_slot)
+        _capture_blobs(monkeypatch)
         return tmp_path, feed, posts
 
     def test_send_posts_to_default_feed(self, env, capsys):
@@ -3898,14 +3969,15 @@ class TestCmdSendFeed:
         assert rc == 0
         assert len(posts) == 1
         assert posts[0]["feed_id"] == feed.feed_id
-        # Verify the post decrypts to our payload.
-        feed_key = _TEST_FEED_KEY
-        header, body = nomnom.feed_open(
-            feed_key=feed_key, feed_id=feed.feed_id, blob=posts[0]["body"],
-        )
+        # The post is an empty note carrying the file as its one attachment.
+        opened, fn, body = _sent_file(posts[0], feed)
         assert body == b"hi from cmd_send"
-        assert header["fn"] == "hello.txt"
-        assert header["smid"] == feed.member_id
+        assert fn == "hello.txt"
+        assert opened["text"] == ""
+        assert opened["att"][0]["mime"] == "text/plain"
+        assert opened["smid"] == feed.member_id
+        # The sender will not download its own post back.
+        assert posts[0]["slot_id"] in nomnom._the_channel().seen_slots
 
     def test_send_warns_on_lonely_channel(self, env, capsys):
         tmp_path, feed, _ = env
@@ -3953,10 +4025,11 @@ class TestSendDestination:
         )
         monkeypatch.setattr(
             nomnom, "_relay_put_feed_slot",
-            lambda host, fid, fkey, slot_id, body: posts.append(
+            lambda host, fid, fkey, slot_id, body, rev=1: posts.append(
                 {"slot_id": slot_id, "body": body, "feed_id": fid},
             ),
         )
+        _capture_blobs(monkeypatch)
         return tmp_path, feed, posts
 
     def test_label(self):
@@ -3994,12 +4067,9 @@ class TestSendDestination:
         rc, lines = nomnom._emit_to_feed(b"payload", "x.txt")
         assert rc == 0
         assert len(posts) == 1
-        feed_key = _TEST_FEED_KEY
-        header, body = nomnom.feed_open(
-            feed_key=feed_key, feed_id=feed.feed_id, blob=posts[0]["body"],
-        )
+        _opened, fn, body = _sent_file(posts[0], feed)
         assert body == b"payload"
-        assert header["fn"] == "x.txt"
+        assert fn == "x.txt"
 
     def test_emit_bundle_send_destination(self, env, monkeypatch):
         tmp_path, feed, posts = env
@@ -4012,10 +4082,7 @@ class TestSendDestination:
         assert rc == 0
         assert len(posts) == 1
         assert any("sent " in line for line in lines)
-        feed_key = _TEST_FEED_KEY
-        _header, body = nomnom.feed_open(
-            feed_key=feed_key, feed_id=feed.feed_id, blob=posts[0]["body"],
-        )
+        _opened, _fn, body = _sent_file(posts[0], feed)
         assert b'<file path="a.py">' in body
 
     def test_emit_git_bundle_send_destination(self, env, capsys):
@@ -4052,7 +4119,8 @@ class TestReceiveOnePostSkipsOwn:
             member_id=member_id,
         )
         feed_key = _TEST_FEED_KEY
-        blob = nomnom.feed_seal(
+        blob = _file_post(
+            slot_id="s1",
             feed_key=feed_key, feed_id=feed.feed_id,
             sender_member_id=member_id,
             sender_sig_priv_hex=ident["sig_priv"],
@@ -4096,7 +4164,8 @@ class TestCmdReceiveFeed:
         nomnom._save_feeds_config(cfg)
 
         feed_key = _TEST_FEED_KEY
-        bob_post = nomnom.feed_seal(
+        bob_post = _file_post(
+            slot_id="slot-1",
             feed_key=feed_key,
             feed_id=token,
             sender_member_id=bob_member,
@@ -4120,7 +4189,7 @@ class TestCmdReceiveFeed:
                 for s in fresh
             ]
 
-        def fake_get_slot(host, fid, fkey, slot_id):
+        def fake_get_slot(host, fid, fkey, slot_id, rev=1):
             for s in slots:
                 if s["slot_id"] == slot_id:
                     return s["body"]
@@ -4146,7 +4215,8 @@ class TestCmdReceiveFeed:
         # Add a post authored by alice (this device); should be skipped.
         alice_ident = nomnom._load_identity()
         feed_key = _TEST_FEED_KEY
-        alice_post = nomnom.feed_seal(
+        alice_post = _file_post(
+            slot_id="slot-0",
             feed_key=feed_key,
             feed_id=feed.feed_id,
             sender_member_id=feed.member_id,
@@ -4244,7 +4314,7 @@ class TestCmdReceiveFeed:
         real_body = slots[0]["body"]
         calls = {"n": 0}
 
-        def flaky_get_slot(host, fid, fkey, slot_id):
+        def flaky_get_slot(host, fid, fkey, slot_id, rev=1):
             calls["n"] += 1
             if calls["n"] == 1:
                 raise nomnom.NomnomTransportError("relay returned HTTP 503")
@@ -4274,7 +4344,8 @@ class TestCmdReceiveFeed:
         # Second post from bob needs bob's private key; seal with a fresh pair
         # under the same member id is not possible, so reuse alice's echo as a
         # skip-safe second entry: it must NOT be processed before slot-1 lands.
-        alice_post = nomnom.feed_seal(
+        alice_post = _file_post(
+            slot_id="slot-2",
             feed_key=feed_key,
             feed_id=feed.feed_id,
             sender_member_id=feed.member_id,
@@ -4288,7 +4359,7 @@ class TestCmdReceiveFeed:
         real_bodies = {s["slot_id"]: s["body"] for s in slots}
         fetched: list = []
 
-        def flaky_get_slot(host, fid, fkey, slot_id):
+        def flaky_get_slot(host, fid, fkey, slot_id, rev=1):
             fetched.append(slot_id)
             if len(fetched) == 1:
                 raise nomnom.NomnomTransportError("relay returned HTTP 503")
@@ -4329,7 +4400,8 @@ class TestCmdReceiveContinuous:
         nomnom._add_or_replace_feed(cfg, feed)
         nomnom._save_feeds_config(cfg)
         feed_key = _TEST_FEED_KEY
-        bob_post = nomnom.feed_seal(
+        bob_post = _file_post(
+            slot_id="slot-1",
             feed_key=feed_key,
             feed_id=token,
             sender_member_id=bob_member,
@@ -4342,7 +4414,7 @@ class TestCmdReceiveContinuous:
             nomnom, "_refresh_roster", lambda *a, **k: None,
         )
         monkeypatch.setattr(
-            nomnom, "_relay_get_feed_slot", lambda h, f, k, slot_id: bob_post,
+            nomnom, "_relay_get_feed_slot", lambda h, f, k, slot_id, rev=1: bob_post,
         )
         return tmp_path, feed, bob_post
 
@@ -4366,7 +4438,76 @@ class TestCmdReceiveContinuous:
         assert seen_since == [0, 5]
         ch = nomnom._the_channel()
         assert ch is not None and ch.last_seq == 5
+        assert ch.seen_slots == ["slot-1"]
         assert "from-bob.txt" in capsys.readouterr().err
+
+    def test_a_relisted_post_is_not_delivered_twice(self, env, monkeypatch):
+        # The relay lists a post again (new seq) when it is pinned or edited.
+        # That is a change to something already delivered, not a delivery.
+        tmp_path, feed, _ = env
+        monkeypatch.chdir(tmp_path)
+        batches = [
+            [{"seq": 5, "slot_id": "slot-1", "created_at": 1, "rev": 1}],
+            [{"seq": 6, "slot_id": "slot-1", "created_at": 1, "rev": 1, "pinned": 1}],
+        ]
+
+        def fake_list(host, fid, fkey, *, since_seq=0, wait_ms=0):
+            if batches:
+                return batches.pop(0)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(nomnom, "_relay_list_feed_slots", fake_list)
+        assert nomnom.cmd_receive() == 0
+        assert sorted(p.name for p in tmp_path.glob("from-bob*")) == ["from-bob.txt"]
+        assert nomnom._the_channel().last_seq == 6
+
+    def test_a_tombstone_advances_the_cursor_and_fetches_nothing(self, env, monkeypatch):
+        tmp_path, feed, _ = env
+        monkeypatch.chdir(tmp_path)
+        fetched: list[str] = []
+        monkeypatch.setattr(
+            nomnom, "_relay_get_feed_slot",
+            lambda h, f, k, slot_id, rev=1: fetched.append(slot_id),
+        )
+        batches = [[{"seq": 9, "slot_id": "gone", "created_at": 1, "deleted": 1}]]
+
+        def fake_list(host, fid, fkey, *, since_seq=0, wait_ms=0):
+            if batches:
+                return batches.pop(0)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(nomnom, "_relay_list_feed_slots", fake_list)
+        assert nomnom.cmd_receive() == 130
+        assert fetched == []
+        assert nomnom._the_channel().last_seq == 9
+
+    def test_a_note_is_reported_and_printed(self, env, monkeypatch, capsys):
+        tmp_path, feed, _ = env
+        monkeypatch.chdir(tmp_path)
+        seed, pub = nomnom.ed25519_keypair()
+        feed.members_cache.append(
+            {"member_id": "c" * 32, "identity_pubkey": pub.hex(), "name": "carol"},
+        )
+        cfg = nomnom._load_feeds_config()
+        cfg["feeds"][0].members_cache = feed.members_cache
+        nomnom._save_feeds_config(cfg)
+        note = nomnom.feed_seal(
+            feed_key=_TEST_FEED_KEY, feed_id=feed.feed_id, slot_id="note-1",
+            sender_member_id="c" * 32, sender_sig_priv_hex=seed.hex(),
+            sender_sig_pub_hex=pub.hex(), text="# plan\n\nship it #todo",
+        )
+        monkeypatch.setattr(
+            nomnom, "_relay_get_feed_slot", lambda h, f, k, slot_id, rev=1: note,
+        )
+        monkeypatch.setattr(
+            nomnom, "_relay_list_feed_slots",
+            lambda *a, **k: [{"seq": 7, "slot_id": "note-1", "created_at": 1}],
+        )
+        assert nomnom.cmd_receive(once=True) == 0
+        out = capsys.readouterr()
+        assert "note from carol: # plan" in out.err
+        assert out.out == "# plan\n\nship it #todo\n"
+        assert list(tmp_path.glob("*.txt")) == []
 
     def test_entries_at_or_below_cursor_are_not_refetched(self, env, monkeypatch):
         tmp_path, feed, _ = env
@@ -4376,7 +4517,7 @@ class TestCmdReceiveContinuous:
         nomnom._save_feeds_config(cfg)
         fetched: list[str] = []
 
-        def counting_get(host, fid, fkey, slot_id):
+        def counting_get(host, fid, fkey, slot_id, rev=1):
             fetched.append(slot_id)
             return b""
 
@@ -4498,6 +4639,9 @@ class TestRelayHmac:
         assert h["Authorization"].endswith(":" + expected)
 
 
+_MOCK_RELAYS: dict = {}
+
+
 class _MockRelay:
     """An in-process Worker stand-in for the /feeds/* surface. Verifies both
     auth schemes the way the real Worker does (relay HMAC on POST /feeds and
@@ -4517,7 +4661,11 @@ class _MockRelay:
         import time as _time
 
         self.secret = secret
-        # feed_id -> {"created_at", "members": {mid: card}, "posts": [(seq, slot_id, created_at)], "blobs": {slot_id: bytes}, "next_seq"}
+        # Set to a byte count to make attachment uploads above it fail 507.
+        self.quota = None
+        # feed_id -> {"created_at", "members": {mid: card}, "seq",
+        #   "rows": {slot_id: {seq, slot_id, created_at, size, rev, pinned, deleted}},
+        #   "bodies": {(slot_id, rev): bytes}, "blobs": {(slot_id, blob_id): bytes}}
         self.feeds: dict = {}
         self.lock = _t.Lock()
         self.post_event = _t.Event()
@@ -4627,18 +4775,23 @@ class _MockRelay:
                     deadline = _time.time() + q.get("wait", 0) / 1000.0
                     while True:
                         with relay.lock:
-                            fresh = [
-                                {"seq": seq, "slot_id": sid, "created_at": ts}
-                                for seq, sid, ts in feed["posts"] if seq > since
-                            ]
+                            fresh = sorted(
+                                (dict(r) for r in feed["rows"].values() if r["seq"] > since),
+                                key=lambda r: r["seq"],
+                            )
                         if fresh or _time.time() >= deadline:
                             self._json(200, {"slots": fresh}); return
                         relay.post_event.wait(0.1)
                         relay.post_event.clear()
-                m = re.match(r"^/slots/([A-Za-z0-9_-]{1,128})$", sub)
-                if m:
+                m = (re.match(r"^/slots/([A-Za-z0-9_-]{1,128})()$", sub)
+                     or re.match(r"^/slots/([A-Za-z0-9_-]{1,128})/rev/(\d+)$", sub))
+                mb = re.match(r"^/slots/([A-Za-z0-9_-]{1,128})/blobs/([A-Za-z0-9_-]{1,64})$", sub)
+                if m or mb:
                     with relay.lock:
-                        val = feed["blobs"].get(m.group(1))
+                        if mb:
+                            val = feed["blobs"].get((mb.group(1), mb.group(2)))
+                        else:
+                            val = feed["bodies"].get((m.group(1), int(m.group(2) or 1)))
                     if val is None:
                         self._json(404, {"error": "not-found"}); return
                     self.send_response(200)
@@ -4674,9 +4827,10 @@ class _MockRelay:
                         "auth_key": auth_key,
                         "created_at": now,
                         "members": {mid: dict(card, joined_at=now)},
-                        "posts": [],
+                        "seq": 0,
+                        "rows": {},
+                        "bodies": {},
                         "blobs": {},
-                        "next_seq": 1,
                     }
                 self._json(201, {"feed_id": feed_id, "created_at": now})
 
@@ -4702,14 +4856,57 @@ class _MockRelay:
                         self._json(413, {"error": "payload-too-large"}); return
                     sid = m.group(1)
                     with relay.lock:
-                        if sid in feed["blobs"]:
+                        if sid in feed["rows"]:
                             self._json(409, {"error": "slot-occupied"}); return
-                        feed["blobs"][sid] = body
-                        seq = feed["next_seq"]; feed["next_seq"] += 1
-                        feed["posts"].append((seq, sid, int(_time.time())))
+                        feed["bodies"][(sid, 1)] = body
+                        feed["seq"] += 1
+                        feed["rows"][sid] = {
+                            "seq": feed["seq"], "slot_id": sid,
+                            "created_at": int(_time.time()), "size": len(body),
+                            "rev": 1, "pinned": 0, "deleted": 0,
+                        }
                     relay.post_event.set()
                     self._empty(204); return
+                m = re.match(r"^/slots/([A-Za-z0-9_-]{1,128})/rev/(\d+)$", sub)
+                if m:
+                    sid, rev = m.group(1), int(m.group(2))
+                    with relay.lock:
+                        row = feed["rows"].get(sid)
+                        if row is None or row["deleted"]:
+                            self._json(404, {"error": "not-found"}); return
+                        if rev != row["rev"] + 1:
+                            self._json(409, {"error": "rev-conflict"}); return
+                        feed["bodies"].pop((sid, row["rev"]), None)
+                        feed["bodies"][(sid, rev)] = body
+                        feed["seq"] += 1
+                        row.update(seq=feed["seq"], rev=rev, size=len(body))
+                    relay.post_event.set()
+                    self._empty(204); return
+                m = re.match(r"^/slots/([A-Za-z0-9_-]{1,128})/pin$", sub)
+                if m:
+                    self._pin(feed, m.group(1), 1); return
+                m = re.match(r"^/slots/([A-Za-z0-9_-]{1,128})/blobs/([A-Za-z0-9_-]{1,64})$", sub)
+                if m:
+                    key = (m.group(1), m.group(2))
+                    with relay.lock:
+                        if key in feed["blobs"]:
+                            self._json(409, {"error": "blob-exists"}); return
+                        if relay.quota is not None and len(body) > relay.quota:
+                            self._json(507, {"error": "quota-exceeded"}); return
+                        feed["blobs"][key] = body
+                    self._empty(204); return
                 self.send_error(404, "not-found")
+
+            def _pin(self, feed, sid: str, want: int) -> None:
+                with relay.lock:
+                    row = feed["rows"].get(sid)
+                    if row is None or row["deleted"]:
+                        self._json(404, {"error": "not-found"}); return
+                    if row["pinned"] != want:
+                        feed["seq"] += 1
+                        row.update(seq=feed["seq"], pinned=want)
+                relay.post_event.set()
+                self._empty(204)
 
             def do_DELETE(self):
                 got = self._feed()
@@ -4725,14 +4922,22 @@ class _MockRelay:
                     with relay.lock:
                         feed["members"].pop(m.group(1), None)
                     self._empty(204); return
+                m = re.match(r"^/slots/([A-Za-z0-9_-]{1,128})/pin$", sub)
+                if m:
+                    self._pin(feed, m.group(1), 0); return
                 m = re.match(r"^/slots/([A-Za-z0-9_-]{1,128})$", sub)
                 if m:
                     sid = m.group(1)
                     with relay.lock:
-                        if sid not in feed["blobs"]:
+                        row = feed["rows"].get(sid)
+                        if row is None or row["deleted"]:
                             self._json(404, {"error": "not-found"}); return
-                        del feed["blobs"][sid]
-                        feed["posts"] = [p for p in feed["posts"] if p[1] != sid]
+                        feed["bodies"].pop((sid, row["rev"]), None)
+                        for key in [k for k in feed["blobs"] if k[0] == sid]:
+                            del feed["blobs"][key]
+                        feed["seq"] += 1
+                        row.update(seq=feed["seq"], size=0, pinned=0, deleted=1)
+                    relay.post_event.set()
                     self._empty(204); return
                 self.send_error(404, "not-found")
 
@@ -4749,6 +4954,7 @@ class _MockRelay:
         self.port = server.server_address[1]
         self.thread = _t.Thread(target=server.serve_forever, daemon=True)
         self.thread.start()
+        _MOCK_RELAYS[self.url()] = self
 
     def url(self) -> str:
         return f"http://127.0.0.1:{self.port}"
@@ -4894,6 +5100,201 @@ class TestRelayHttp:
         assert nomnom._feed_request(cfg, key, "DELETE", f"/feeds/{fid}/slots/gone")[0] == 204
         assert nomnom._feed_request(cfg, key, "DELETE", f"/feeds/{fid}/slots/gone")[0] == 404
         assert nomnom._feed_request(cfg, key, "GET", f"/feeds/{fid}/slots/gone")[0] == 404
+
+
+class TestFeedOverHttp:
+    """The whole post lifecycle through the real HTTP client: one device
+    posts, a second reads; then edit, pin and delete, each seen through the
+    change cursor."""
+
+    @pytest.fixture
+    def pair(self, mock_relay, tmp_path, monkeypatch):
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+        cfg = mock_relay.cfg()
+        ident = nomnom._load_identity()
+        fid = nomnom.secrets.token_urlsafe(16)
+        key = nomnom.secrets.token_bytes(32)
+        alice_id, bob_id = "a" * 32, "b" * 32
+        nomnom._relay_mint_feed(
+            cfg, feed_id=fid, auth_key=key,
+            member_card={"member_id": alice_id, "identity_pubkey": ident["sig_pub"], "name": "alice"},
+        )
+        nomnom._relay_put_member(
+            cfg, fid, key, bob_id,
+            {"member_id": bob_id, "identity_pubkey": "11" * 32, "name": "bob"},
+        )
+
+        def device(member_id: str) -> nomnom.Feed:
+            return nomnom.Feed(
+                name="channel", feed_id=fid, relay_url=cfg["url"],
+                auth_key=key.hex(), feed_key=_TEST_FEED_KEY.hex(),
+                joined_at=1, member_id=member_id, allow_private=True,
+            )
+
+        alice, bob = device(alice_id), device(bob_id)
+        store = nomnom._empty_feeds_config()
+        nomnom._add_or_replace_feed(store, alice)
+        nomnom._save_feeds_config(store)
+        nomnom._refresh_roster(bob, cfg, key)
+        return cfg, key, alice, bob, ident
+
+    def _ctx(self, cfg, key, feed) -> dict:
+        return dict(feed=feed, relay=cfg, auth_key=key, feed_key=_TEST_FEED_KEY)
+
+    def test_post_with_text_and_two_files_reaches_the_other_device(self, pair, tmp_path, monkeypatch):
+        cfg, key, alice, bob, _ = pair
+        slot, others = nomnom._feed_post(
+            alice, "see attached #work",
+            [("a.txt", b"alpha"), ("photo.png", b"\x89PNG....")],
+        )
+        assert others == 1
+        rows = nomnom._relay_list_feed_slots(cfg, alice.feed_id, key)
+        assert [(r["slot_id"], r["rev"], r["deleted"]) for r in rows] == [(slot, 1, 0)]
+
+        out = tmp_path / "inbox"
+        out.mkdir()
+        monkeypatch.chdir(out)
+        res = nomnom._receive_one_post(**self._ctx(cfg, key, bob), slot_id=slot)
+        assert res["sender"] == "alice"
+        assert res["text"] == "see attached #work"
+        assert [(fn, n) for fn, n, _ in res["files"]] == [("a.txt", 5), ("photo.png", 8)]
+        assert (out / "a.txt").read_bytes() == b"alpha"
+        assert (out / "photo.png").read_bytes() == b"\x89PNG...."
+        # The sender never downloads its own post.
+        assert nomnom._receive_one_post(**self._ctx(cfg, key, alice), slot_id=slot) is None
+        # The relay holds ciphertext only.
+        assert all(b"alpha" not in v for v in mock_relay_bytes(cfg))
+
+    def test_edit_pin_and_delete_travel_through_the_cursor(self, pair):
+        cfg, key, alice, bob, ident = pair
+        slot, _ = nomnom._feed_post(alice, "first draft", [("a.txt", b"alpha")])
+        post = nomnom._fetch_post(**self._ctx(cfg, key, bob), slot_id=slot)
+        cursor = nomnom._relay_list_feed_slots(cfg, alice.feed_id, key)[-1]["seq"]
+
+        edited = nomnom.feed_seal(
+            feed_key=_TEST_FEED_KEY, feed_id=alice.feed_id, slot_id=slot,
+            sender_member_id=alice.member_id,
+            sender_sig_priv_hex=ident["sig_priv"], sender_sig_pub_hex=ident["sig_pub"],
+            text="final", attachments=post["att"], rev=2,
+            posted_at=post["pa"], edited_at=post["pa"] + 60,
+        )
+        nomnom._relay_put_feed_slot(cfg, alice.feed_id, key, slot, edited, rev=2)
+        (row,) = nomnom._relay_list_feed_slots(cfg, alice.feed_id, key, since_seq=cursor)
+        assert (row["slot_id"], row["rev"]) == (slot, 2)
+        again = nomnom._fetch_post(**self._ctx(cfg, key, bob), slot_id=slot, rev=2)
+        assert (again["text"], again["pa"], again["ea"]) == ("final", post["pa"], post["pa"] + 60)
+        # The attachment is untouched by a text edit.
+        assert nomnom._fetch_attachment(
+            **self._ctx(cfg, key, bob), slot_id=slot, attachment=again["att"][0],
+        ) == b"alpha"
+        # The old revision is gone, and asking for it is not an error.
+        assert nomnom._fetch_post(**self._ctx(cfg, key, bob), slot_id=slot, rev=1) is None
+
+        # A second device still on revision 1 loses the race, and is told so.
+        with pytest.raises(nomnom.NomnomError, match="changed on another device"):
+            nomnom._relay_put_feed_slot(cfg, alice.feed_id, key, slot, edited, rev=2)
+
+        nomnom._relay_set_pinned(cfg, alice.feed_id, key, slot, True)
+        nomnom._relay_set_pinned(cfg, alice.feed_id, key, slot, True)  # no-op
+        rows = nomnom._relay_list_feed_slots(cfg, alice.feed_id, key, since_seq=row["seq"])
+        assert [(r["pinned"], r["seq"]) for r in rows] == [(1, row["seq"] + 1)]
+
+        nomnom._relay_delete_slot(cfg, alice.feed_id, key, slot)
+        nomnom._relay_delete_slot(cfg, alice.feed_id, key, slot)  # already gone: fine
+        (tomb,) = nomnom._relay_list_feed_slots(cfg, alice.feed_id, key, since_seq=rows[0]["seq"])
+        assert (tomb["deleted"], tomb["size"], tomb["pinned"]) == (1, 0, 0)
+        assert nomnom._fetch_post(**self._ctx(cfg, key, bob), slot_id=slot, rev=2) is None
+        assert nomnom._relay_get_blob(cfg, alice.feed_id, key, slot, post["att"][0]["bid"]) is None
+        with pytest.raises(nomnom.NomnomError, match="not found"):
+            nomnom._relay_set_pinned(cfg, alice.feed_id, key, slot, True)
+
+    def test_a_full_channel_says_so(self, pair, mock_relay):
+        cfg, key, alice, _bob, _ = pair
+        mock_relay.quota = 10
+        with pytest.raises(nomnom.NomnomError, match="channel is full"):
+            nomnom._feed_post(alice, "", [("big.bin", b"x" * 100)])
+        # Nothing was published.
+        assert nomnom._relay_list_feed_slots(cfg, alice.feed_id, key) == []
+
+    def test_post_needs_something_and_caps_attachments(self, pair):
+        _cfg, _key, alice, _bob, _ = pair
+        with pytest.raises(nomnom.NomnomError, match="nothing to post"):
+            nomnom._feed_post(alice, "", [])
+        with pytest.raises(nomnom.NomnomError, match="too many attachments"):
+            nomnom._feed_post(alice, "", [(f"{i}.txt", b"x") for i in range(33)])
+
+    def test_a_swapped_attachment_is_rejected(self, pair, mock_relay):
+        cfg, key, alice, bob, _ = pair
+        slot, _ = nomnom._feed_post(alice, "", [("a.txt", b"alpha")])
+        post = nomnom._fetch_post(**self._ctx(cfg, key, bob), slot_id=slot)
+        # A relay (or anyone with the password) swaps in another valid blob.
+        feed = mock_relay.feeds[alice.feed_id]
+        bkey = (slot, post["att"][0]["bid"])
+        feed["blobs"][bkey] = nomnom.blob_seal(feed_key=_TEST_FEED_KEY, data=b"omega")
+        with pytest.raises(nomnom.NomnomError, match="attachment rejected"):
+            nomnom._fetch_attachment(
+                **self._ctx(cfg, key, bob), slot_id=slot, attachment=post["att"][0],
+            )
+
+
+def mock_relay_bytes(cfg: dict) -> list:
+    """Every stored body and blob on the mock relay behind `cfg`."""
+    relay = _MOCK_RELAYS[cfg["url"]]
+    out = []
+    for feed in relay.feeds.values():
+        out += list(feed["bodies"].values()) + list(feed["blobs"].values())
+    return out
+
+
+class TestSharedFixtures:
+    """The web client's tests pin its crypto to nomnom-web/test/fixtures/
+    feeds-vectors.json. These pin the same file to this implementation, so a
+    format change that forgets `npm run gen:fixtures` fails here, not later
+    as two clients that cannot read each other."""
+
+    @pytest.fixture(scope="class")
+    def vectors(self):
+        path = Path(__file__).resolve().parents[1] / "nomnom-web/test/fixtures/feeds-vectors.json"
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def test_posts_open_and_reseal_to_the_same_bytes(self, vectors):
+        key = bytes.fromhex(vectors["feedKeyHex"])
+        assert vectors["posts"]
+        for v in vectors["posts"]:
+            post = v["post"]
+            blob = bytes.fromhex(v["blobHex"])
+            assert nomnom.feed_open(
+                feed_key=key, feed_id=vectors["feedId"], blob=blob,
+                expect_slot_id=post["sid"], expect_rev=post["rev"],
+            ) == post, v["name"]
+            assert nomnom.feed_seal(
+                feed_key=key, feed_id=vectors["feedId"], slot_id=post["sid"],
+                sender_member_id=post["smid"],
+                sender_sig_priv_hex=vectors["senderSigPrivHex"],
+                sender_sig_pub_hex=post["sik"],
+                text=post["text"], attachments=post["att"], rev=post["rev"],
+                posted_at=post["pa"], edited_at=post["ea"],
+                _nonce=bytes.fromhex(vectors["nonceHex"]),
+            ) == blob, v["name"]
+
+    def test_blobs_open(self, vectors):
+        key = bytes.fromhex(vectors["feedKeyHex"])
+        assert vectors["blobs"]
+        for v in vectors["blobs"]:
+            assert nomnom.blob_open(
+                feed_key=key, blob=bytes.fromhex(v["blobHex"]), attachment=v["attachment"],
+            ).hex() == v["dataHex"]
+
+    def test_tags(self, vectors):
+        assert vectors["tags"]
+        for v in vectors["tags"]:
+            assert nomnom._post_tags(v["text"]) == v["tags"], v["text"]
+
+    def test_channel_keys(self, vectors):
+        v = vectors["channel"][0]
+        fid, auth, key = nomnom._derive_channel(v["password"], v["relayUrl"])
+        assert (fid, auth.hex(), key.hex()) == (v["feedId"], v["authKeyHex"], v["feedKeyHex"])
+
 
 class TestDefenseInDepth:
     """Regression coverage for Commit D — content-length cap, SSRF allowlist,
@@ -5262,157 +5663,241 @@ class TestChannelKdf:
 
 
 class TestFeedSeal:
-    def _seed_and_pub(self) -> tuple[str, str]:
+    FID = "k4n2pX9qLm3T"
+
+    def _keys(self) -> dict:
         seed, pub = nomnom.ed25519_keypair()
-        return seed.hex(), pub.hex()
+        return {"sender_sig_priv_hex": seed.hex(), "sender_sig_pub_hex": pub.hex()}
+
+    def _seal(self, keys=None, **over) -> bytes:
+        kw = dict(
+            feed_key=_TEST_FEED_KEY, feed_id=self.FID, slot_id="slot-1",
+            sender_member_id="m" * 32, text="hello *world*",
+            **(keys or self._keys()),
+        )
+        kw.update(over)
+        return nomnom.feed_seal(**kw)
+
+    def _att(self, **over) -> dict:
+        att = {"bid": "b1", "fn": "a.txt", "fs": 3, "ch": "ab" * 32, "mime": "text/plain"}
+        att.update(over)
+        return att
 
     def test_seal_open_roundtrip(self):
-        feed_key = _TEST_FEED_KEY
-        sig_priv, sig_pub = self._seed_and_pub()
-        body = b"file contents here"
-        blob = nomnom.feed_seal(
-            feed_key=feed_key,
-            feed_id="k4n2pX9qLm3T",
-            sender_member_id="mem-abc",
-            sender_sig_priv_hex=sig_priv,
-            sender_sig_pub_hex=sig_pub,
-            filename="hello.txt",
-            body=body,
+        keys = self._keys()
+        blob = self._seal(keys, attachments=[self._att()], posted_at=1_700_000_000)
+        post = nomnom.feed_open(feed_key=_TEST_FEED_KEY, feed_id=self.FID, blob=blob)
+        assert post == {
+            "sid": "slot-1", "rev": 1, "smid": "m" * 32,
+            "sik": keys["sender_sig_pub_hex"], "pa": 1_700_000_000, "ea": 0,
+            "text": "hello *world*", "att": [self._att()],
+        }
+
+    def test_text_may_be_empty_and_unicode_survives(self):
+        assert nomnom.feed_open(
+            feed_key=_TEST_FEED_KEY, feed_id=self.FID, blob=self._seal(text=""),
+        )["text"] == ""
+        text = "naïve — café ☕ #日本"
+        assert nomnom.feed_open(
+            feed_key=_TEST_FEED_KEY, feed_id=self.FID, blob=self._seal(text=text),
+        )["text"] == text
+
+    def test_an_edit_keeps_posted_at_and_carries_its_revision(self):
+        blob = self._seal(rev=3, posted_at=100, edited_at=250)
+        post = nomnom.feed_open(
+            feed_key=_TEST_FEED_KEY, feed_id=self.FID, blob=blob, expect_rev=3,
         )
-        header, recovered = nomnom.feed_open(
-            feed_key=feed_key,
-            feed_id="k4n2pX9qLm3T",
-            blob=blob,
-        )
-        assert recovered == body
-        assert header["fn"] == "hello.txt"
-        assert header["smid"] == "mem-abc"
-        assert header["sik"] == sig_pub
-        assert header["fs"] == len(body)
+        assert (post["rev"], post["pa"], post["ea"]) == (3, 100, 250)
 
     def test_seal_rejects_mismatched_sig_pub(self):
         # feed_seal holds both key halves; a pub that doesn't match the priv
-        # must fail locally rather than produce a post every receiver rejects.
-        feed_key = _TEST_FEED_KEY
-        sig_priv, _ = self._seed_and_pub()
-        _, wrong_pub = self._seed_and_pub()
-        with pytest.raises(ValueError, match="sig_pub does not match sig_priv"):
-            nomnom.feed_seal(
-                feed_key=feed_key,
-                feed_id="k4n2pX9qLm3T",
-                sender_member_id="mem-abc",
-                sender_sig_priv_hex=sig_priv,
-                sender_sig_pub_hex=wrong_pub,
-                filename="hello.txt",
-                body=b"data",
-            )
+        # would produce a post every receiver rejects, so it fails locally.
+        keys = self._keys()
+        keys["sender_sig_pub_hex"] = self._keys()["sender_sig_pub_hex"]
+        with pytest.raises(ValueError, match="sig_pub does not match"):
+            self._seal(keys)
 
     def test_open_rejects_wrong_feed_key(self):
-        feed_key = _TEST_FEED_KEY
-        wrong_key = _OTHER_FEED_KEY
-        sig_priv, sig_pub = self._seed_and_pub()
-        blob = nomnom.feed_seal(
-            feed_key=feed_key,
-            feed_id="k4n2pX9qLm3T",
-            sender_member_id="mem-abc",
-            sender_sig_priv_hex=sig_priv,
-            sender_sig_pub_hex=sig_pub,
-            filename="hello.txt",
-            body=b"data",
-        )
         with pytest.raises(ValueError, match="authentication failed"):
-            nomnom.feed_open(feed_key=wrong_key, feed_id="k4n2pX9qLm3T", blob=blob)
+            nomnom.feed_open(feed_key=b"\x09" * 32, feed_id=self.FID, blob=self._seal())
 
     def test_open_rejects_wrong_feed_id(self):
-        feed_key = _TEST_FEED_KEY
-        sig_priv, sig_pub = self._seed_and_pub()
-        blob = nomnom.feed_seal(
-            feed_key=feed_key,
-            feed_id="k4n2pX9qLm3T",
-            sender_member_id="mem-abc",
-            sender_sig_priv_hex=sig_priv,
-            sender_sig_pub_hex=sig_pub,
-            filename="hello.txt",
-            body=b"data",
-        )
-        # Decryption succeeds (same feed_key), but the transcript signature
-        # binds to feed_id "k4n2pX9qLm3T" — opening under a different feed_id
-        # fails signature verification.
-        with pytest.raises(ValueError, match="sender signature failed"):
-            nomnom.feed_open(feed_key=feed_key, feed_id="other-feed", blob=blob)
+        with pytest.raises(ValueError, match="different feed"):
+            nomnom.feed_open(feed_key=_TEST_FEED_KEY, feed_id="other-feed", blob=self._seal())
 
     def test_open_rejects_body_tamper(self):
-        feed_key = _TEST_FEED_KEY
-        sig_priv, sig_pub = self._seed_and_pub()
-        blob = nomnom.feed_seal(
-            feed_key=feed_key,
-            feed_id="k4n2pX9qLm3T",
-            sender_member_id="mem-abc",
-            sender_sig_priv_hex=sig_priv,
-            sender_sig_pub_hex=sig_pub,
-            filename="hello.txt",
-            body=b"data",
-        )
-        tampered = bytearray(blob)
-        tampered[-1] ^= 0xFF
+        blob = bytearray(self._seal())
+        blob[-1] ^= 0x01
         with pytest.raises(ValueError, match="authentication failed"):
+            nomnom.feed_open(feed_key=_TEST_FEED_KEY, feed_id=self.FID, blob=bytes(blob))
+
+    def test_open_rejects_a_post_served_under_another_slot_or_revision(self):
+        # The relay picks which bytes answer a request. A validly signed post
+        # must still be the one that was asked for.
+        blob = self._seal(rev=2)
+        with pytest.raises(ValueError, match="slot mismatch"):
             nomnom.feed_open(
-                feed_key=feed_key, feed_id="k4n2pX9qLm3T", blob=bytes(tampered),
+                feed_key=_TEST_FEED_KEY, feed_id=self.FID, blob=blob,
+                expect_slot_id="slot-2",
+            )
+        with pytest.raises(ValueError, match="revision"):
+            nomnom.feed_open(
+                feed_key=_TEST_FEED_KEY, feed_id=self.FID, blob=blob, expect_rev=3,
             )
 
-    def test_open_rejects_truncated(self):
-        feed_key = _TEST_FEED_KEY
-        with pytest.raises(ValueError, match="too short"):
-            nomnom.feed_open(
-                feed_key=feed_key, feed_id="k4n2pX9qLm3T", blob=b"\x00" * 5,
-            )
-
-    def test_open_with_expected_member_id_match(self):
-        feed_key = _TEST_FEED_KEY
-        sig_priv, sig_pub = self._seed_and_pub()
-        blob = nomnom.feed_seal(
-            feed_key=feed_key,
-            feed_id="k4n2pX9qLm3T",
-            sender_member_id="mem-abc",
-            sender_sig_priv_hex=sig_priv,
-            sender_sig_pub_hex=sig_pub,
-            filename="hello.txt",
-            body=b"data",
+    def _reseal(self, blob: bytes, mutate) -> bytes:
+        """Re-encrypt `blob` with its header changed by `mutate` and a valid
+        MAC, as someone holding the feed key but not the sender's signing key
+        could."""
+        nonce, plain = nomnom._feed_aead_open(
+            nomnom._FEED_MAGIC, _TEST_FEED_KEY, blob, "feed post",
         )
-        nomnom.feed_open(
-            feed_key=feed_key, feed_id="k4n2pX9qLm3T", blob=blob,
-            expect_member_id="mem-abc",
+        header, body = nomnom._feed_unpack_header(plain)
+        out = mutate(header, body)
+        if isinstance(out, bytes):
+            body = out
+        return nomnom._feed_aead_seal(
+            nomnom._FEED_MAGIC, _TEST_FEED_KEY,
+            nomnom._feed_pack_header(header) + body, nonce,
         )
-        with pytest.raises(ValueError, match="sender_member_id mismatch"):
+
+    @pytest.mark.parametrize("field,value", [
+        ("sid", "slot-9"), ("rev", 2), ("pa", 5), ("ea", 5), ("smid", "x" * 32),
+    ])
+    def test_signature_covers_every_header_field(self, field, value):
+        forged = self._reseal(self._seal(), lambda h, b: h.__setitem__(field, value))
+        with pytest.raises(ValueError, match="signature failed"):
+            nomnom.feed_open(feed_key=_TEST_FEED_KEY, feed_id=self.FID, blob=forged)
+
+    @pytest.mark.parametrize("field,value", [
+        ("fn", "evil.sh"), ("fs", 4), ("ch", "cd" * 32), ("mime", "text/html"),
+        ("bid", "b2"),
+    ])
+    def test_signature_covers_every_attachment_field(self, field, value):
+        blob = self._seal(attachments=[self._att()])
+        forged = self._reseal(
+            blob, lambda h, b: h["att"][0].__setitem__(field, value),
+        )
+        with pytest.raises(ValueError, match="signature failed"):
+            nomnom.feed_open(feed_key=_TEST_FEED_KEY, feed_id=self.FID, blob=forged)
+
+    def test_signature_covers_the_attachment_list_itself(self):
+        blob = self._seal(attachments=[self._att(), self._att(bid="b2", fn="b.txt")])
+        for mutate in (
+            lambda h, b: h["att"].pop(),
+            lambda h, b: h["att"].reverse(),
+            lambda h, b: h["att"].append(self._att(bid="b3")),
+        ):
+            with pytest.raises(ValueError, match="signature failed"):
+                nomnom.feed_open(
+                    feed_key=_TEST_FEED_KEY, feed_id=self.FID,
+                    blob=self._reseal(blob, mutate),
+                )
+
+    def test_signature_covers_the_text(self):
+        def swap(h, b):
+            new = b"goodbye"
+            h["fs"] = len(new)
+            h["ch"] = nomnom.hashlib.sha256(new).hexdigest()
+            return new
+
+        with pytest.raises(ValueError, match="signature failed"):
             nomnom.feed_open(
-                feed_key=feed_key, feed_id="k4n2pX9qLm3T", blob=blob,
-                expect_member_id="mem-other",
+                feed_key=_TEST_FEED_KEY, feed_id=self.FID,
+                blob=self._reseal(self._seal(), swap),
+            )
+
+    @pytest.mark.parametrize("bad", [
+        {"fn": "../escape.txt"}, {"fn": "a/b.txt"}, {"fn": "a\\b.txt"},
+        {"fn": ".."}, {"fn": ""}, {"fn": "x" * 256}, {"fn": "nul\x00.txt"},
+        {"bid": "has space"}, {"bid": "a/b"}, {"bid": ""},
+        {"fs": -1}, {"fs": "3"}, {"fs": True},
+        {"ch": "zz" * 32}, {"ch": "ab"}, {"mime": 7},
+    ])
+    def test_unsafe_attachment_entries_are_refused_on_both_ends(self, bad):
+        with pytest.raises(ValueError):
+            self._seal(attachments=[self._att(**bad)])
+        forged = self._reseal(
+            self._seal(attachments=[self._att()]),
+            lambda h, b: h["att"][0].update(bad),
+        )
+        with pytest.raises(ValueError):
+            nomnom.feed_open(feed_key=_TEST_FEED_KEY, feed_id=self.FID, blob=forged)
+
+    def test_attachment_limits(self):
+        many = [self._att(bid=f"b{i}") for i in range(nomnom._POST_MAX_ATTACHMENTS + 1)]
+        with pytest.raises(ValueError, match="too many"):
+            self._seal(attachments=many)
+        with pytest.raises(ValueError, match="duplicate"):
+            self._seal(attachments=[self._att(), self._att()])
+        ok = self._seal(attachments=many[:-1])
+        assert len(nomnom.feed_open(
+            feed_key=_TEST_FEED_KEY, feed_id=self.FID, blob=ok,
+        )["att"]) == nomnom._POST_MAX_ATTACHMENTS
+
+    def test_an_older_format_post_is_refused_cleanly(self):
+        forged = self._reseal(self._seal(), lambda h, b: h.__setitem__("v", 1))
+        with pytest.raises(ValueError, match="unsupported feed post version"):
+            nomnom.feed_open(feed_key=_TEST_FEED_KEY, feed_id=self.FID, blob=forged)
+
+    def test_non_utf8_text_is_refused(self):
+        def swap(h, b):
+            new = b"\xff\xfe"
+            h["fs"] = len(new)
+            h["ch"] = nomnom.hashlib.sha256(new).hexdigest()
+            return new
+
+        with pytest.raises(ValueError):
+            nomnom.feed_open(
+                feed_key=_TEST_FEED_KEY, feed_id=self.FID,
+                blob=self._reseal(self._seal(), swap),
             )
 
 
-class TestIdentitySigKeys:
-    def test_load_identity_adds_sig_keys(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-        ident = nomnom._load_identity()
-        assert "sig_priv" in ident
-        assert "sig_pub" in ident
-        assert len(bytes.fromhex(ident["sig_priv"])) == 32
-        assert len(bytes.fromhex(ident["sig_pub"])) == 32
-        # Pub key is the deterministic Ed25519 derivation of the priv seed.
-        derived = nomnom.ed25519_pub_from_seed(bytes.fromhex(ident["sig_priv"]))
-        assert derived.hex() == ident["sig_pub"]
+class TestBlobSeal:
+    def _att(self, data: bytes) -> dict:
+        return {
+            "bid": "b1", "fn": "f.bin", "fs": len(data),
+            "ch": nomnom.hashlib.sha256(data).hexdigest(), "mime": "",
+        }
 
-    def test_load_identity_preserves_sig_keys_across_calls(
-        self, tmp_path, monkeypatch,
-    ):
-        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-        first = nomnom._load_identity()
-        second = nomnom._load_identity()
-        assert first["sig_priv"] == second["sig_priv"]
-        assert first["sig_pub"] == second["sig_pub"]
+    def test_roundtrip_including_empty(self):
+        for data in (b"", b"x", bytes(range(256)) * 9):
+            blob = nomnom.blob_seal(feed_key=_TEST_FEED_KEY, data=data)
+            assert blob[:5] == b"NMNB\x01"
+            assert nomnom.blob_open(
+                feed_key=_TEST_FEED_KEY, blob=blob, attachment=self._att(data),
+            ) == data
 
+    def test_wrong_key_and_tamper_fail(self):
+        data = b"secret file"
+        blob = nomnom.blob_seal(feed_key=_TEST_FEED_KEY, data=data)
+        with pytest.raises(ValueError, match="authentication failed"):
+            nomnom.blob_open(feed_key=b"\x01" * 32, blob=blob, attachment=self._att(data))
+        bad = bytearray(blob)
+        bad[-1] ^= 1
+        with pytest.raises(ValueError, match="authentication failed"):
+            nomnom.blob_open(feed_key=_TEST_FEED_KEY, blob=bytes(bad), attachment=self._att(data))
 
-# ---------- feeds.json store ----------
+    def test_a_valid_blob_that_is_not_the_promised_file_is_refused(self):
+        # The relay could answer with a different attachment of the same
+        # channel. The post's signed size + hash is what pins the content.
+        other = nomnom.blob_seal(feed_key=_TEST_FEED_KEY, data=b"another file")
+        with pytest.raises(ValueError, match="size mismatch"):
+            nomnom.blob_open(
+                feed_key=_TEST_FEED_KEY, blob=other, attachment=self._att(b"mine"),
+            )
+        same_len = nomnom.blob_seal(feed_key=_TEST_FEED_KEY, data=b"mind")
+        with pytest.raises(ValueError, match="hash mismatch"):
+            nomnom.blob_open(
+                feed_key=_TEST_FEED_KEY, blob=same_len, attachment=self._att(b"mine"),
+            )
+
+    def test_a_post_is_not_a_blob_and_vice_versa(self):
+        blob = nomnom.blob_seal(feed_key=_TEST_FEED_KEY, data=b"x")
+        with pytest.raises(ValueError, match="bad magic"):
+            nomnom.feed_open(feed_key=_TEST_FEED_KEY, feed_id="f", blob=blob)
+
 
 
 _TEST_FEED_KEY = bytes(range(32))

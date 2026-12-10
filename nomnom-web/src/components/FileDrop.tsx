@@ -7,6 +7,7 @@ import { fmtSize } from "../util/format";
 export interface StagedPayload {
   name: string;
   size: number;
+  mime?: string;
   read: () => Promise<ArrayBuffer>;
 }
 
@@ -33,6 +34,7 @@ export function FileDrop({
     const payloads: StagedPayload[] = nextFiles.map((f) => ({
       name: f.name,
       size: f.size,
+      mime: f.type,
       read: () => f.arrayBuffer(),
     }));
     if (nextText) {
@@ -40,6 +42,7 @@ export function FileDrop({
       payloads.push({
         name: "message.txt",
         size: bytes.length,
+        mime: "text/plain",
         read: async () => bytes.slice().buffer,
       });
     }

@@ -121,6 +121,10 @@ export interface WsFrame {
   seq?: number;
   slot_id?: string;
   created_at?: number;
+  size?: number;
+  rev?: number;
+  pinned?: number;
+  deleted?: number;
   action?: string;
   member?: { member_id: string; name: string };
 }

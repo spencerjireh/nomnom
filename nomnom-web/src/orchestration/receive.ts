@@ -1,9 +1,11 @@
-// RECEIVE = watch a feed for new posts. The relay pushes typed frames over a
-// WebSocket (post / member / deleted). For each post, GET it, feed_open
-// (verifies signature + content hash), skip our own posts, then hand the file
-// to onFile. Member frames keep the roster fresh (new devices are pinned);
-// deleted frames drop rows. Runs until the signal aborts. Mirrors nomnom.py
-// cmd_receive, which long-polls the same index instead.
+// RECEIVE = watch the channel for changes. The relay pushes typed frames over
+// a WebSocket: `post` (a post's row changed: created, edited, pinned or
+// deleted) and `member` (a device joined or left). For each new or edited
+// post, GET it at its revision, feed_open (verifies the signature and that it
+// is the slot/revision asked for), then hand its timeline rows to onPost.
+// Member frames keep the roster fresh (new devices are pinned). Runs until the
+// signal aborts. Mirrors nomnom.py cmd_receive, which long-polls the same
+// index instead.
 
 import { cryptoClient } from "../worker/cryptoClient";
 import {
@@ -14,41 +16,42 @@ import {
   type FeedContext,
   type PinHooks,
 } from "./feed-actions";
+import { postToEntries, resolveSender } from "./post-map";
 import { WS_RECONNECT_MIN_MS } from "../config";
 import { sleep } from "../util/sleep";
 import { isAuthFailure } from "../relay/errors";
-import type { FeedHeader } from "../crypto/feeds";
+import type { Post } from "../crypto/feeds";
 import type { FeedFrame } from "../relay/feed-client";
-import type { Feed, Identity, Member } from "../types";
-
-export interface ReceivedFile {
-  name: string;
-  body: ArrayBuffer;
-  bytes: number;
-  peerName: string;
-  slot_id: string;
-}
+import type { Feed, Identity, Member, TimelineEntry } from "../types";
 
 export interface ReceiveParams {
   feed: Feed;
   identity: Identity;
   hooks: PinHooks;
-  onFile: (f: ReceivedFile) => void;
+  /** A post arrived or was edited: its rows (text first, then files). Rows
+   * of an earlier revision were already dropped through onDeleted. */
+  onPost: (rows: TimelineEntry[]) => void;
   /** Persist forward progress (last_seq). */
   onAdvance: (lastSeq: number) => void;
   onRoster?: (roster: Member[]) => void;
-  /** A post was hard-deleted on the relay (by any device). */
+  /** Drop every row of this post: it was deleted on the relay (by any
+   * device), or it was edited and its new rows follow. */
   onDeleted?: (slotId: string) => void;
+  /** Posts already on the timeline, slot id -> revision (from the history
+   * sweep). A frame for a post at the revision already shown is a pin change
+   * or a replay, and is skipped. Updated in place. */
+  seen?: Map<string, number>;
   signal: AbortSignal;
   /** Test seam: pre-built context (key + client). Defaults to feedContext(feed, identity). */
   ctx?: FeedContext;
 }
 
-/** Watch until aborted; returns the number of files received. Rejects (with
+/** Watch until aborted; returns the number of posts received. Rejects (with
  * the relay's 401) if the relay does not know this channel: the caller should
  * tell the user rather than keep asking. */
 export async function runReceive(p: ReceiveParams): Promise<number> {
   const ctx = p.ctx ?? feedContext(p.feed, p.identity);
+  const seen = p.seen ?? new Map<string, number>();
   let lastSeq = p.feed.last_seq;
   let roster: Member[] = p.feed.members_cache ?? [];
   let count = 0;
@@ -75,72 +78,85 @@ export async function runReceive(p: ReceiveParams): Promise<number> {
     if (isAuthFailure(e)) throw e;
   }
 
-  // Process one post frame: fetch, open, verify, emit. Returns false only on a
-  // transport failure fetching the body — the caller then drops the socket so
-  // the reconnect replays from the un-advanced cursor (never skipping the post
-  // by processing a later one first). Everything else advances.
+  // Process one post frame. Returns false only on a transport failure fetching
+  // the body: the caller then drops the socket so the reconnect replays from
+  // the un-advanced cursor (never skipping the post by processing a later one
+  // first). Everything else advances.
   const processPost = async (frame: Extract<FeedFrame, { type: "post" }>): Promise<boolean> => {
-    const { seq, slot_id: slotId } = frame;
+    const { seq, slot_id: slotId, rev } = frame;
     if (!slotId || seq <= lastSeq) return true;
+
+    if (frame.deleted) {
+      seen.delete(slotId);
+      p.onDeleted?.(slotId);
+      advance(seq);
+      return true;
+    }
+    if (seen.get(slotId) === rev) {
+      advance(seq); // pinned/unpinned, or a replay: nothing new to show
+      return true;
+    }
 
     let raw: ArrayBuffer | null;
     try {
-      raw = await ctx.client.getSlot(ctx.feed.feed_id, ctx.authKey, slotId, { signal: p.signal });
+      raw = await ctx.client.getSlot(ctx.feed.feed_id, ctx.authKey, slotId, { rev, signal: p.signal });
     } catch {
       return false;
     }
     if (raw === null) {
-      advance(seq); // genuine 404: deleted or aged out between index and fetch
+      // Edited again or deleted between the frame and the fetch; the frame for
+      // that later change is on its way.
+      advance(seq);
       return true;
     }
 
-    let header: FeedHeader;
-    let body: ArrayBuffer;
+    let post: Post;
     try {
-      const opened = await cryptoClient.feedOpen({
+      post = await cryptoClient.feedOpen({
         feedKeyHex: ctx.feedKeyHex,
         feedId: ctx.feed.feed_id,
         blob: raw,
+        expectSlotId: slotId,
+        expectRev: rev,
       });
-      header = opened.header;
-      body = opened.body;
     } catch {
       advance(seq); // drop bad/foreign post
       return true;
     }
 
-    if (header.smid === ctx.feed.member_id) {
-      advance(seq); // our own broadcast comes back — don't re-download it
+    const mine = post.smid === ctx.feed.member_id;
+    if (mine && rev === 1) {
+      // Our own new post coming back: its row is already on the timeline.
+      seen.set(slotId, rev);
+      advance(seq);
       return true;
     }
 
-    // Resolve the sender from the roster. A post frame can beat its join frame
-    // only across a reconnect, so if the sender is unknown, do a plain roster
-    // fetch to name them.
-    let found = roster.find((m) => m.member_id === header.smid);
-    if (!found) {
-      try {
-        roster = await ctx.client.listMembers(ctx.feed.feed_id, ctx.authKey, {
-          signal: p.signal,
-        });
-        p.onRoster?.(roster);
-        found = roster.find((m) => m.member_id === header.smid);
-      } catch {
-        if (p.signal.aborted) return true;
+    let peerName = "";
+    if (!mine) {
+      // A post frame can beat its join frame only across a reconnect, so if
+      // the sender is unknown, do a plain roster fetch to name them.
+      if (!roster.some((m) => m.member_id === post.smid)) {
+        try {
+          roster = await ctx.client.listMembers(ctx.feed.feed_id, ctx.authKey, { signal: p.signal });
+          p.onRoster?.(roster);
+        } catch {
+          if (p.signal.aborted) return true;
+        }
       }
-    }
-    let senderName = "(unknown)";
-    if (found) {
-      senderName = found.name || senderName;
-      // Drop if a cached identity key changed (spoof).
-      if (found.identity_pubkey && found.identity_pubkey !== header.sik) {
-        advance(seq);
+      const sender = resolveSender(post, roster);
+      if (!sender) {
+        advance(seq); // a cached identity key changed (spoof): drop
         return true;
       }
+      peerName = sender.name;
     }
 
+    // An edit replaces the rows of the revision before it.
+    if (rev > 1 || seen.has(slotId)) p.onDeleted?.(slotId);
+    seen.set(slotId, rev);
     count++;
-    p.onFile({ name: header.fn, body, bytes: body.byteLength, peerName: senderName, slot_id: slotId });
+    p.onPost(postToEntries(post, { mine, peerName, fallbackAt: frame.created_at }));
     advance(seq);
     return true;
   };
@@ -167,10 +183,8 @@ export async function runReceive(p: ReceiveParams): Promise<number> {
       })) {
         if (frame.type === "post") {
           if (!(await processPost(frame))) break; // drop the socket; replay from lastSeq
-        } else if (frame.type === "member") {
+        } else {
           await handleMember(frame);
-        } else if (frame.type === "deleted") {
-          p.onDeleted?.(frame.slot_id);
         }
       }
       if (p.signal.aborted) break;
