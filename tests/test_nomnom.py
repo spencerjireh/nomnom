@@ -27,15 +27,6 @@ import nomnom
 # ---------- helpers ----------
 
 
-def _tofu_yes(_req: dict) -> bool:
-    """Auto-accept TOFU callback for tests that exercise the happy path
-    without an interactive prompt. Receivers must pass this when running
-    in a worker thread, since the main-thread guard refuses input() off
-    the main thread.
-    """
-    return True
-
-
 def make_repo(root: Path, layout: dict) -> None:
     """Create a synthetic file tree.
 
@@ -3780,8 +3771,8 @@ class TestChannelScreen:
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
         captured = {}
 
-        def fake_join(secret):
-            captured["secret"] = secret
+        def fake_join(password):
+            captured["password"] = password
             cfg = nomnom._empty_feeds_config()
             feed = _make_feed(name=nomnom._CHANNEL_NAME)
             cfg["feeds"] = [feed]
@@ -3791,22 +3782,23 @@ class TestChannelScreen:
 
         monkeypatch.setattr(nomnom, "_join_channel", fake_join)
         screen = nomnom.ChannelScreen()  # starts in join mode (no channel)
-        for c in "relay.example.com/f/abc12345":
+        for c in " my pass word ":
             screen.handle_key(ord(c))
         screen.handle_key(10)  # Enter
-        assert captured["secret"] == "relay.example.com/f/abc12345"
+        # Verbatim: a password is never trimmed.
+        assert captured["password"] == " my pass word "
         assert screen.mode == "view"
         assert screen.feed is not None
 
     def test_join_mode_reports_error(self, tmp_path, monkeypatch):
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
 
-        def boom(secret):
+        def boom(password):
             raise nomnom.NomnomError("relay 404")
 
         monkeypatch.setattr(nomnom, "_join_channel", boom)
         screen = nomnom.ChannelScreen()
-        for c in "x/f/abc12345":
+        for c in "wrong password":
             screen.handle_key(ord(c))
         screen.handle_key(10)
         assert "relay 404" in screen.error
@@ -3818,60 +3810,51 @@ class TestChannelScreen:
         assert screen.handle_key(27) == nomnom.ScreenAction.BACK
 
 
-class TestFeedTofu:
-    def test_check_auto_pins_with_trust_new(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-        card = {"member_id": "m1", "identity_pubkey": "aa" * 32, "name": "alice"}
-        assert nomnom._tofu_check_feed_member(card, trust_new=True) is True
-        assert nomnom._find_pinned_sig("aa" * 32) is not None
+class TestDevicePins:
+    """A channel is one person's devices: new ones are pinned with no prompt."""
 
-    def test_check_silent_on_already_pinned(self, tmp_path, monkeypatch):
+    @pytest.fixture(autouse=True)
+    def no_prompt(self, tmp_path, monkeypatch):
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-        nomnom._save_feed_pin("aa" * 32, "alice")
-        # input() must not be called.
         monkeypatch.setattr(
-            "builtins.input",
-            lambda *a, **k: pytest.fail("TOFU prompt fired on already-pinned"),
+            "builtins.input", lambda *a, **k: pytest.fail("a trust prompt fired"),
         )
-        card = {"member_id": "m1", "identity_pubkey": "aa" * 32, "name": "alice"}
-        assert nomnom._tofu_check_feed_member(card) is True
 
-    def test_check_prompts_and_accepts(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-        monkeypatch.setattr("builtins.input", lambda *a, **k: "y")
+    def test_new_device_is_pinned_silently(self):
         card = {"member_id": "m1", "identity_pubkey": "aa" * 32, "name": "alice"}
-        assert nomnom._tofu_check_feed_member(card) is True
+        assert nomnom._pin_feed_member(card) is True
         assert nomnom._find_pinned_sig("aa" * 32) is not None
 
-    def test_check_prompts_and_declines(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-        monkeypatch.setattr("builtins.input", lambda *a, **k: "n")
+    def test_pinning_twice_keeps_one_record(self):
         card = {"member_id": "m1", "identity_pubkey": "aa" * 32, "name": "alice"}
-        assert nomnom._tofu_check_feed_member(card) is False
+        nomnom._pin_feed_member(card)
+        nomnom._pin_feed_member(dict(card, member_id="m2"))
+        assert len(nomnom._load_known_peers()) == 1
+
+    def test_card_without_identity_is_not_pinned(self):
+        assert nomnom._pin_feed_member({"member_id": "m1", "name": "x"}) is False
+        assert nomnom._load_known_peers() == {}
+
+    def test_refresh_roster_pins_others_not_self(self, monkeypatch):
+        feed = _make_feed()
+        roster = [
+            {"member_id": feed.member_id, "identity_pubkey": "aa" * 32, "name": "me"},
+            {"member_id": "b" * 32, "identity_pubkey": "bb" * 32, "name": "phone"},
+        ]
+        monkeypatch.setattr(
+            nomnom, "_relay_list_members", lambda *a, **k: {"members": roster},
+        )
+        relay, auth_key, _ = nomnom._feed_ctx(feed)
+        assert nomnom._refresh_roster(feed, relay, auth_key) == roster
+        assert feed.members_cache == roster
+        assert nomnom._find_pinned_sig("bb" * 32) is not None
         assert nomnom._find_pinned_sig("aa" * 32) is None
 
-    def test_check_eof_treated_as_decline(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-
-        def raise_eof(*_a, **_k):
-            raise EOFError
-
-        monkeypatch.setattr("builtins.input", raise_eof)
-        card = {"member_id": "m1", "identity_pubkey": "aa" * 32, "name": "alice"}
-        assert nomnom._tofu_check_feed_member(card) is False
-
-    def test_pin_global_across_feeds(self, tmp_path, monkeypatch):
-        # Pinning under one feed makes the identity recognized in any later feed.
-        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-        card_feed_a = {"member_id": "alice-in-a", "identity_pubkey": "aa" * 32, "name": "alice"}
-        card_feed_b = {"member_id": "alice-in-b", "identity_pubkey": "aa" * 32, "name": "alice"}
-        nomnom._tofu_check_feed_member(card_feed_a, trust_new=True)
-        # Different feed, same identity → silent (input must not fire).
-        monkeypatch.setattr(
-            "builtins.input",
-            lambda *a, **k: pytest.fail("TOFU re-prompted across feeds"),
-        )
-        assert nomnom._tofu_check_feed_member(card_feed_b) is True
+    def test_peers_list_shows_fingerprint_of_pinned_device(self, capsys):
+        nomnom._save_feed_pin("bb" * 32, "phone")
+        assert nomnom._cmd_peers_list(argparse.Namespace()) == 0
+        out = capsys.readouterr()
+        assert nomnom._ik_fingerprint("bb" * 32) in out.out + out.err
 
 
 class TestCmdSendFeed:
@@ -3884,8 +3867,7 @@ class TestCmdSendFeed:
         feed = nomnom.Feed(
             name="home",
             feed_id=token,
-            feed_token=token,
-            url=f"https://relay.example.com/f/{token}",
+            **_FEED_KW,
             joined_at=1_700_000_000,
             member_id=member_id,
             members_cache=[
@@ -3917,7 +3899,7 @@ class TestCmdSendFeed:
         assert len(posts) == 1
         assert posts[0]["feed_id"] == feed.feed_id
         # Verify the post decrypts to our payload.
-        feed_key = nomnom._feed_key_from_token(feed.feed_token)
+        feed_key = _TEST_FEED_KEY
         header, body = nomnom.feed_open(
             feed_key=feed_key, feed_id=feed.feed_id, blob=posts[0]["body"],
         )
@@ -3953,8 +3935,7 @@ class TestSendDestination:
         feed = nomnom.Feed(
             name="home",
             feed_id=token,
-            feed_token=token,
-            url=f"https://relay.example.com/f/{token}",
+            **_FEED_KW,
             joined_at=1_700_000_000,
             member_id=member_id,
             members_cache=[
@@ -4013,7 +3994,7 @@ class TestSendDestination:
         rc, lines = nomnom._emit_to_feed(b"payload", "x.txt")
         assert rc == 0
         assert len(posts) == 1
-        feed_key = nomnom._feed_key_from_token(feed.feed_token)
+        feed_key = _TEST_FEED_KEY
         header, body = nomnom.feed_open(
             feed_key=feed_key, feed_id=feed.feed_id, blob=posts[0]["body"],
         )
@@ -4031,7 +4012,7 @@ class TestSendDestination:
         assert rc == 0
         assert len(posts) == 1
         assert any("sent " in line for line in lines)
-        feed_key = nomnom._feed_key_from_token(feed.feed_token)
+        feed_key = _TEST_FEED_KEY
         _header, body = nomnom.feed_open(
             feed_key=feed_key, feed_id=feed.feed_id, blob=posts[0]["body"],
         )
@@ -4059,35 +4040,6 @@ class TestSendDestination:
         assert any("no channel yet" in line for line in lines)
 
 
-class TestTofuHandler:
-    """The TUI installs a modal handler so TOFU works without input()."""
-
-    def test_handler_used_when_set(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-        monkeypatch.setattr(
-            "builtins.input",
-            lambda *a, **k: pytest.fail("input() must not fire when handler set"),
-        )
-        monkeypatch.setattr(nomnom, "_TUI_TOFU_HANDLER", lambda _card: True)
-        card = {"member_id": "m1", "identity_pubkey": "bb" * 32, "name": "bob"}
-        assert nomnom._tofu_check_feed_member(card) is True
-        assert nomnom._find_pinned_sig("bb" * 32) is not None
-
-    def test_handler_decline_does_not_pin(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-        monkeypatch.setattr(nomnom, "_TUI_TOFU_HANDLER", lambda _card: False)
-        card = {"member_id": "m1", "identity_pubkey": "cc" * 32, "name": "carol"}
-        assert nomnom._tofu_check_feed_member(card) is False
-        assert nomnom._find_pinned_sig("cc" * 32) is None
-
-    def test_input_still_used_when_no_handler(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-        monkeypatch.setattr(nomnom, "_TUI_TOFU_HANDLER", None)
-        monkeypatch.setattr("builtins.input", lambda *a, **k: "y")
-        card = {"member_id": "m1", "identity_pubkey": "dd" * 32, "name": "dave"}
-        assert nomnom._tofu_check_feed_member(card) is True
-
-
 class TestReceiveOnePostSkipsOwn:
     def test_own_broadcast_returns_none(self, tmp_path, monkeypatch):
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
@@ -4095,12 +4047,11 @@ class TestReceiveOnePostSkipsOwn:
         token = nomnom.secrets.token_urlsafe(9)
         member_id = "a" * 32
         feed = nomnom.Feed(
-            name="home", feed_id=token, feed_token=token,
-            url=f"https://relay.example.com/f/{token}",
+            name="home", feed_id=token, **_FEED_KW,
             joined_at=1_700_000_000,
             member_id=member_id,
         )
-        feed_key = nomnom._feed_key_from_token(token)
+        feed_key = _TEST_FEED_KEY
         blob = nomnom.feed_seal(
             feed_key=feed_key, feed_id=feed.feed_id,
             sender_member_id=member_id,
@@ -4111,7 +4062,8 @@ class TestReceiveOnePostSkipsOwn:
         monkeypatch.setattr(nomnom, "_relay_get_feed_slot", lambda *a, **k: blob)
         monkeypatch.chdir(tmp_path)
         res = nomnom._receive_one_post(
-            feed=feed, host="relay.example.com", feed_key=feed_key, slot_id="s1",
+            feed=feed, relay={"url": "https://relay.example.com"},
+            auth_key=b"a" * 32, feed_key=feed_key, slot_id="s1",
         )
         assert res is None
         # Nothing written back to disk.
@@ -4131,8 +4083,7 @@ class TestCmdReceiveFeed:
         feed = nomnom.Feed(
             name="home",
             feed_id=token,
-            feed_token=token,
-            url=f"https://relay.example.com/f/{token}",
+            **_FEED_KW,
             joined_at=1_700_000_000,
             member_id=alice_member,
             members_cache=[
@@ -4144,7 +4095,7 @@ class TestCmdReceiveFeed:
         nomnom._add_or_replace_feed(cfg, feed)
         nomnom._save_feeds_config(cfg)
 
-        feed_key = nomnom._feed_key_from_token(token)
+        feed_key = _TEST_FEED_KEY
         bob_post = nomnom.feed_seal(
             feed_key=feed_key,
             feed_id=token,
@@ -4194,7 +4145,7 @@ class TestCmdReceiveFeed:
         monkeypatch.chdir(tmp_path)
         # Add a post authored by alice (this device); should be skipped.
         alice_ident = nomnom._load_identity()
-        feed_key = nomnom._feed_key_from_token(feed.feed_token)
+        feed_key = _TEST_FEED_KEY
         alice_post = nomnom.feed_seal(
             feed_key=feed_key,
             feed_id=feed.feed_id,
@@ -4217,8 +4168,7 @@ class TestCmdReceiveFeed:
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
         token = nomnom.secrets.token_urlsafe(9)
         feed = nomnom.Feed(
-            name="home", feed_id=token, feed_token=token,
-            url=f"https://relay.example.com/f/{token}",
+            name="home", feed_id=token, **_FEED_KW,
             joined_at=1_700_000_000,
             member_id="a" * 32, members_cache=[],
         )
@@ -4258,14 +4208,13 @@ class TestCmdReceiveFeed:
 
         monkeypatch.setattr(nomnom, "_relay_get_feed_slot", boom)
         feed = nomnom.Feed(
-            name="home", feed_id="tok", feed_token="tok",
-            url="https://relay.example.com/f/tok",
+            name="home", feed_id="tok", **_FEED_KW,
             joined_at=1_700_000_000,
             member_id="a" * 32, members_cache=[],
         )
         with pytest.raises(nomnom.NomnomTransportError):
             nomnom._receive_and_report(
-                feed=feed, host="h", feed_key=b"k" * 32, slot_id="s",
+                feed=feed, relay={"url": "https://h"}, auth_key=b"a" * 32, feed_key=b"k" * 32, slot_id="s",
             )
 
     def test_receive_and_report_swallows_permanent(self, monkeypatch, capsys):
@@ -4276,13 +4225,12 @@ class TestCmdReceiveFeed:
             nomnom, "_relay_get_feed_slot", lambda *a, **k: b"not-a-feed-blob",
         )
         feed = nomnom.Feed(
-            name="home", feed_id="tok", feed_token="tok",
-            url="https://relay.example.com/f/tok",
+            name="home", feed_id="tok", **_FEED_KW,
             joined_at=1_700_000_000,
             member_id="a" * 32, members_cache=[],
         )
         landed = nomnom._receive_and_report(
-            feed=feed, host="h", feed_key=b"k" * 32, slot_id="s",
+            feed=feed, relay={"url": "https://h"}, auth_key=b"a" * 32, feed_key=b"k" * 32, slot_id="s",
         )
         assert landed is False
         assert "warning" in capsys.readouterr().err
@@ -4320,7 +4268,7 @@ class TestCmdReceiveFeed:
         tmp_path, feed, slots = env
         monkeypatch.chdir(tmp_path)
         alice_ident = nomnom._load_identity()
-        feed_key = nomnom._feed_key_from_token(feed.feed_token)
+        feed_key = _TEST_FEED_KEY
         bob_member = "b" * 32
         bob_pub = feed.members_cache[1]["identity_pubkey"]
         # Second post from bob needs bob's private key; seal with a fresh pair
@@ -4369,8 +4317,7 @@ class TestCmdReceiveContinuous:
         alice_member = "a" * 32
         token = nomnom.secrets.token_urlsafe(9)
         feed = nomnom.Feed(
-            name="home", feed_id=token, feed_token=token,
-            url=f"https://relay.example.com/f/{token}",
+            name="home", feed_id=token, **_FEED_KW,
             joined_at=1_700_000_000,
             member_id=alice_member,
             members_cache=[
@@ -4381,7 +4328,7 @@ class TestCmdReceiveContinuous:
         cfg = nomnom._empty_feeds_config()
         nomnom._add_or_replace_feed(cfg, feed)
         nomnom._save_feeds_config(cfg)
-        feed_key = nomnom._feed_key_from_token(token)
+        feed_key = _TEST_FEED_KEY
         bob_post = nomnom.feed_seal(
             feed_key=feed_key,
             feed_id=token,
@@ -4392,7 +4339,7 @@ class TestCmdReceiveContinuous:
             body=b"hello alice",
         )
         monkeypatch.setattr(
-            nomnom, "_refresh_roster_with_tofu", lambda *a, **k: None,
+            nomnom, "_refresh_roster", lambda *a, **k: None,
         )
         monkeypatch.setattr(
             nomnom, "_relay_get_feed_slot", lambda h, f, k, slot_id: bob_post,
@@ -4554,7 +4501,8 @@ class TestRelayHmac:
 class _MockRelay:
     """An in-process Worker stand-in for the /feeds/* surface. Verifies both
     auth schemes the way the real Worker does (relay HMAC on POST /feeds and
-    GET /auth; the per-feed key everywhere else), keeps feeds + posts in
+    GET /auth; the auth key registered at mint everywhere else, with one 401
+    for both an unknown feed and a wrong key), keeps feeds + posts in
     dicts, and serves the long-poll on /feeds/:id/slots. Used by integration
     tests to exercise the Python HTTP client without touching Cloudflare."""
 
@@ -4594,7 +4542,13 @@ class _MockRelay:
             msg = f"{handler.command}\n{path_only}\n{ts}".encode("utf-8")
             expected = _hm.new(key, msg, _h.sha256).hexdigest()
             if not _hm.compare_digest(expected, mac.lower()):
-                handler.send_error(401, "bad-mac"); return False
+                body = b'{"error":"unauthorized"}'
+                handler.send_response(401)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Length", str(len(body)))
+                handler.end_headers()
+                handler.wfile.write(body)
+                return False
             return True
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -4633,13 +4587,13 @@ class _MockRelay:
                 if not m:
                     self.send_error(404, "not-found"); return None
                 feed_id = m.group(1)
-                key = nomnom._feed_key_from_token(feed_id)
-                if not _check_mac(self, key, "NMNM-FEEDKEY-SHA256 "):
-                    return None
                 with relay.lock:
                     feed = relay.feeds.get(feed_id)
-                if feed is None:
-                    self._json(404, {"error": "feed-not-found"}); return None
+                key = feed["auth_key"] if feed is not None else b"\x00" * 32
+                # An unknown feed is checked against a dummy key, which never
+                # matches, so it gets the same 401 as a wrong key.
+                if not _check_mac(self, key, "NMNM-FEEDKEY-SHA256 "):
+                    return None
                 return feed_id, feed, m.group(2) or ""
 
             def do_GET(self):
@@ -4706,12 +4660,18 @@ class _MockRelay:
                     body = _json.loads(self.rfile.read(clen) or b"{}")
                     card = body["member_card"]
                     mid = card["member_id"]
+                    feed_id = body["feed_id"]
+                    auth_key = bytes.fromhex(body["auth_key"])
                 except (ValueError, KeyError, TypeError):
                     self._json(400, {"error": "bad-member-card"}); return
-                feed_id = nomnom.secrets.token_urlsafe(9)
+                if not re.match(r"^[A-Za-z0-9_-]{22}$", feed_id) or len(auth_key) != 32:
+                    self._json(400, {"error": "bad-feed-id"}); return
                 now = int(_time.time())
                 with relay.lock:
+                    if feed_id in relay.feeds:
+                        self._json(409, {"error": "feed-exists"}); return
                     relay.feeds[feed_id] = {
+                        "auth_key": auth_key,
                         "created_at": now,
                         "members": {mid: dict(card, joined_at=now)},
                         "posts": [],
@@ -4818,29 +4778,36 @@ def _selftest_card() -> dict:
     }
 
 
+def _mint(cfg: dict) -> tuple[str, bytes]:
+    """Mint a throwaway feed on the mock relay; returns (feed_id, auth_key)."""
+    fid = nomnom.secrets.token_urlsafe(16)
+    key = nomnom.secrets.token_bytes(32)
+    nomnom._relay_mint_feed(
+        cfg, feed_id=fid, auth_key=key, member_card=_selftest_card(),
+    )
+    return fid, key
+
+
 class TestRelayHttp:
     def test_health_works_without_auth(self, mock_relay):
         assert nomnom._relay_health(mock_relay.cfg()) is True
 
     def test_mint_then_post_round_trip(self, mock_relay):
         cfg = mock_relay.cfg()
-        minted = nomnom._relay_mint_feed(cfg, member_card=_selftest_card())
-        fid = minted["feed_id"]
-        key = nomnom._feed_key_from_token(fid)
-        st, _ = nomnom._feed_request_on(cfg, key, "PUT", f"/feeds/{fid}/slots/abc-xyz", body=b"hello world")
+        fid, key = _mint(cfg)
+        st, _ = nomnom._feed_request(cfg, key, "PUT", f"/feeds/{fid}/slots/abc-xyz", body=b"hello world")
         assert st == 204
-        st, got = nomnom._feed_request_on(cfg, key, "GET", f"/feeds/{fid}/slots/abc-xyz")
+        st, got = nomnom._feed_request(cfg, key, "GET", f"/feeds/{fid}/slots/abc-xyz")
         assert (st, got) == (200, b"hello world")
         # Broadcast model: a second GET still finds it.
-        st, got = nomnom._feed_request_on(cfg, key, "GET", f"/feeds/{fid}/slots/abc-xyz")
+        st, got = nomnom._feed_request(cfg, key, "GET", f"/feeds/{fid}/slots/abc-xyz")
         assert (st, got) == (200, b"hello world")
 
     def test_put_conflict_is_409(self, mock_relay):
         cfg = mock_relay.cfg()
-        fid = nomnom._relay_mint_feed(cfg, member_card=_selftest_card())["feed_id"]
-        key = nomnom._feed_key_from_token(fid)
-        assert nomnom._feed_request_on(cfg, key, "PUT", f"/feeds/{fid}/slots/dupe", body=b"first")[0] == 204
-        st, body = nomnom._feed_request_on(cfg, key, "PUT", f"/feeds/{fid}/slots/dupe", body=b"second")
+        fid, key = _mint(cfg)
+        assert nomnom._feed_request(cfg, key, "PUT", f"/feeds/{fid}/slots/dupe", body=b"first")[0] == 204
+        st, body = nomnom._feed_request(cfg, key, "PUT", f"/feeds/{fid}/slots/dupe", body=b"second")
         assert st == 409
         with pytest.raises(nomnom.NomnomError):
             nomnom._raise_feed_error(st, body)
@@ -4848,13 +4815,32 @@ class TestRelayHttp:
     def test_bad_secret_is_401(self, mock_relay):
         cfg = dict(mock_relay.cfg()); cfg["secret"] = "wrong"
         with pytest.raises(nomnom.NomnomError) as exc:
-            nomnom._relay_mint_feed(cfg, member_card=_selftest_card())
+            _mint(cfg)
         assert "auth" in str(exc.value).lower() or "secret" in str(exc.value).lower()
+
+    def test_mint_taken_id_says_join(self, mock_relay):
+        cfg = mock_relay.cfg()
+        fid, key = _mint(cfg)
+        with pytest.raises(nomnom.NomnomError, match="nomnom join"):
+            nomnom._relay_mint_feed(
+                cfg, feed_id=fid, auth_key=key, member_card=_selftest_card(),
+            )
+
+    def test_unknown_feed_and_wrong_key_are_the_same_auth_error(self, mock_relay):
+        cfg = mock_relay.cfg()
+        fid, _key = _mint(cfg)
+        with pytest.raises(nomnom.NomnomAuthError) as wrong_key:
+            nomnom._relay_get_feed_meta(cfg, fid, b"\x07" * 32)
+        with pytest.raises(nomnom.NomnomAuthError) as unknown:
+            nomnom._relay_get_feed_meta(
+                cfg, nomnom.secrets.token_urlsafe(16), b"\x07" * 32,
+            )
+        assert str(wrong_key.value) == str(unknown.value)
 
     def test_oversized_body_rejected_client_side(self, mock_relay):
         with pytest.raises(nomnom.NomnomError) as exc:
             nomnom._relay_put_feed_slot(
-                "127.0.0.1", "feedfeedfeed", b"k" * 32, "abc",
+                {"url": "http://127.0.0.1"}, "feedfeedfeed", b"k" * 32, "abc",
                 b"\x00" * (nomnom._RELAY_MAX_BODY + 1),
             )
         assert "too large" in str(exc.value).lower()
@@ -4877,18 +4863,17 @@ class TestRelayHttp:
     def test_slots_long_poll_returns_on_arrival(self, mock_relay):
         """Receiver starts polling first; sender PUTs; receiver should wake up."""
         cfg = mock_relay.cfg()
-        fid = nomnom._relay_mint_feed(cfg, member_card=_selftest_card())["feed_id"]
-        key = nomnom._feed_key_from_token(fid)
+        fid, key = _mint(cfg)
         result_q: list = []
 
         def receiver():
-            st, body = nomnom._feed_request_on(cfg, key, "GET", f"/feeds/{fid}/slots?since=0&wait=3000")
+            st, body = nomnom._feed_request(cfg, key, "GET", f"/feeds/{fid}/slots?since=0&wait=3000")
             result_q.append((st, json.loads(body)["slots"]))
 
         t = threading.Thread(target=receiver, daemon=True)
         t.start()
         time.sleep(0.2)  # let the poller establish
-        nomnom._feed_request_on(cfg, key, "PUT", f"/feeds/{fid}/slots/lp", body=b"delivered")
+        nomnom._feed_request(cfg, key, "PUT", f"/feeds/{fid}/slots/lp", body=b"delivered")
         t.join(timeout=2.0)
         assert len(result_q) == 1
         st, slots = result_q[0]
@@ -4898,19 +4883,17 @@ class TestRelayHttp:
 
     def test_slots_long_poll_timeout_returns_empty(self, mock_relay):
         cfg = mock_relay.cfg()
-        fid = nomnom._relay_mint_feed(cfg, member_card=_selftest_card())["feed_id"]
-        key = nomnom._feed_key_from_token(fid)
-        st, body = nomnom._feed_request_on(cfg, key, "GET", f"/feeds/{fid}/slots?since=0&wait=300")
+        fid, key = _mint(cfg)
+        st, body = nomnom._feed_request(cfg, key, "GET", f"/feeds/{fid}/slots?since=0&wait=300")
         assert st == 200 and json.loads(body)["slots"] == []
 
     def test_delete_post_then_404(self, mock_relay):
         cfg = mock_relay.cfg()
-        fid = nomnom._relay_mint_feed(cfg, member_card=_selftest_card())["feed_id"]
-        key = nomnom._feed_key_from_token(fid)
-        nomnom._feed_request_on(cfg, key, "PUT", f"/feeds/{fid}/slots/gone", body=b"x")
-        assert nomnom._feed_request_on(cfg, key, "DELETE", f"/feeds/{fid}/slots/gone")[0] == 204
-        assert nomnom._feed_request_on(cfg, key, "DELETE", f"/feeds/{fid}/slots/gone")[0] == 404
-        assert nomnom._feed_request_on(cfg, key, "GET", f"/feeds/{fid}/slots/gone")[0] == 404
+        fid, key = _mint(cfg)
+        nomnom._feed_request(cfg, key, "PUT", f"/feeds/{fid}/slots/gone", body=b"x")
+        assert nomnom._feed_request(cfg, key, "DELETE", f"/feeds/{fid}/slots/gone")[0] == 204
+        assert nomnom._feed_request(cfg, key, "DELETE", f"/feeds/{fid}/slots/gone")[0] == 404
+        assert nomnom._feed_request(cfg, key, "GET", f"/feeds/{fid}/slots/gone")[0] == 404
 
 class TestDefenseInDepth:
     """Regression coverage for Commit D — content-length cap, SSRF allowlist,
@@ -5179,35 +5162,103 @@ class TestEd25519AdversarialVectors:
         assert not nomnom.ed25519_verify(b"canon", non_canonical, pub)
 
 
-class TestFeedKeyDerivation:
-    def test_deterministic(self):
-        token = "k4n2pX9qLm3T"
-        a = nomnom._feed_key_from_token(token)
-        b = nomnom._feed_key_from_token(token)
-        assert a == b
-        assert len(a) == 32
+class TestChannelKdf:
+    """Password -> (feed_id, auth_key, feed_key). The vectors here are also
+    pinned for the web client by nomnom-web/tools/gen_feeds_fixtures.py."""
 
-    def test_different_tokens_yield_different_keys(self):
-        a = nomnom._feed_key_from_token("k4n2pX9qLm3T")
-        b = nomnom._feed_key_from_token("k4n2pX9qLm3U")
+    def test_known_vector(self):
+        fid, auth, key = nomnom._derive_channel(
+            "correct horse battery", "https://relay.spencerjireh.com",
+        )
+        assert fid == "HKHv7m8WL3aTxrqfmcE4dg"
+        assert auth.hex() == (
+            "fece99141b1fcdd63119014548f33a21822b8e346d280e0084d650a80217f516"
+        )
+        assert key.hex() == (
+            "afc721ebb64bb03d545fcbe8c22fa4cce5df9b66a71080975aeaf4a7a3d2a895"
+        )
+
+    def test_known_vector_non_ascii_and_dev_relay(self):
+        # Fullwidth letters fold under NFKC; host is lowercased, port kept.
+        fid, auth, key = nomnom._derive_channel(
+            "pässwörd-ｆｕｌｌ", "http://LocalHost:8787/",
+        )
+        assert fid == "56QnY6fAJcbQJa2XSgW31A"
+        assert auth.hex() == (
+            "150d9490e980d7ae5fc85bd320b3266b4cc7a0f0005a753e51077275b46101f9"
+        )
+        assert key.hex() == (
+            "3243f6f4d1c60091fe350a41c651f9f0b030c9ad9306b25cc993d0e3f9b2836a"
+        )
+
+    def test_nfkc_equivalent_passwords_agree(self, fast_kdf):
+        a = nomnom._derive_channel("pässwörd-ｆｕｌｌ", "https://r.example")
+        b = nomnom._derive_channel("pa\u0308sswo\u0308rd-full", "https://r.example")
+        assert a == b
+
+    def test_three_outputs_are_distinct_and_sized(self, fast_kdf):
+        fid, auth, key = nomnom._derive_channel("hunter2hunter2", "https://r.example")
+        assert len(fid) == 22 and len(auth) == 32 and len(key) == 32
+        assert auth != key
+
+    def test_password_and_relay_both_matter(self, fast_kdf):
+        base = nomnom._derive_channel("hunter2hunter2", "https://r.example")
+        assert nomnom._derive_channel("hunter2hunter3", "https://r.example") != base
+        assert nomnom._derive_channel("hunter2hunter2", "https://s.example") != base
+        assert nomnom._derive_channel("hunter2hunter2", "https://r.example:8443") != base
+
+    def test_relay_spelling_does_not_matter(self, fast_kdf):
+        base = nomnom._derive_channel("hunter2hunter2", "https://r.example")
+        for url in ("https://R.Example/", "https://r.example:443", "https://r.example/x"):
+            assert nomnom._derive_channel("hunter2hunter2", url) == base
+
+    def test_whitespace_is_significant(self, fast_kdf):
+        a = nomnom._derive_channel("hunter2hunter2", "https://r.example")
+        b = nomnom._derive_channel("hunter2hunter2 ", "https://r.example")
         assert a != b
 
-    def test_rejects_empty_token(self):
-        with pytest.raises(ValueError):
-            nomnom._feed_key_from_token("")
+    def test_short_password_rejected(self):
+        with pytest.raises(nomnom.NomnomError, match="at least 8"):
+            nomnom._derive_channel("seven77", "https://r.example")
 
-    def test_rejects_non_base64_token(self):
-        with pytest.raises(ValueError):
-            nomnom._feed_key_from_token("not!base64!at!all")
+    def test_canonical_relay_host(self):
+        c = nomnom._canonical_relay_host
+        assert c("https://Relay.Example.com:443/x") == "relay.example.com"
+        assert c("http://localhost:8787") == "localhost:8787"
+        assert c("http://relay.example.com:80") == "relay.example.com"
+        assert c("https://relay.example.com:80") == "relay.example.com:80"
+        assert c("http://[::1]:8787") == "[::1]:8787"
+
+    def test_missing_scrypt_is_a_clear_error(self, monkeypatch):
+        monkeypatch.delattr(nomnom.hashlib, "scrypt")
+        with pytest.raises(nomnom.NomnomError, match="hashlib.scrypt"):
+            nomnom._derive_channel("hunter2hunter2", "https://r.example")
 
     def test_request_mac_matches_worker_scheme(self):
-        # Same shape the Worker's verifyFeedKey expects.
         key = b"\x01" * 32
         mac1 = nomnom._feed_request_mac(key, "GET", "/feeds/abc/meta", 100)
         mac2 = nomnom._feed_request_mac(key, "GET", "/feeds/abc/meta", 100)
         assert mac1 == mac2
         mac3 = nomnom._feed_request_mac(key, "GET", "/feeds/abc/meta", 101)
         assert mac3 != mac1
+
+    def test_auth_and_rate_limit_errors_are_typed(self):
+        with pytest.raises(nomnom.NomnomAuthError):
+            nomnom._raise_feed_error(401, b'{"error":"unauthorized"}')
+        with pytest.raises(nomnom.NomnomRateLimited):
+            nomnom._raise_feed_error(429, b'{"error":"rate-limited"}')
+        # Clock skew is the device's problem, not a wrong password.
+        with pytest.raises(nomnom.NomnomError) as exc:
+            nomnom._raise_feed_error(401, b'{"error":"clock-skew"}')
+        assert not isinstance(exc.value, nomnom.NomnomAuthError)
+
+    def test_slot_fetch_does_not_retry_auth_failure(self, monkeypatch):
+        monkeypatch.setattr(
+            nomnom, "_feed_request",
+            lambda *a, **k: (401, b'{"error":"unauthorized"}'),
+        )
+        with pytest.raises(nomnom.NomnomAuthError):
+            nomnom._relay_get_feed_slot({"url": "https://h"}, "fid", b"k" * 32, "s")
 
 
 class TestFeedSeal:
@@ -5216,7 +5267,7 @@ class TestFeedSeal:
         return seed.hex(), pub.hex()
 
     def test_seal_open_roundtrip(self):
-        feed_key = nomnom._feed_key_from_token("k4n2pX9qLm3T")
+        feed_key = _TEST_FEED_KEY
         sig_priv, sig_pub = self._seed_and_pub()
         body = b"file contents here"
         blob = nomnom.feed_seal(
@@ -5242,7 +5293,7 @@ class TestFeedSeal:
     def test_seal_rejects_mismatched_sig_pub(self):
         # feed_seal holds both key halves; a pub that doesn't match the priv
         # must fail locally rather than produce a post every receiver rejects.
-        feed_key = nomnom._feed_key_from_token("k4n2pX9qLm3T")
+        feed_key = _TEST_FEED_KEY
         sig_priv, _ = self._seed_and_pub()
         _, wrong_pub = self._seed_and_pub()
         with pytest.raises(ValueError, match="sig_pub does not match sig_priv"):
@@ -5257,8 +5308,8 @@ class TestFeedSeal:
             )
 
     def test_open_rejects_wrong_feed_key(self):
-        feed_key = nomnom._feed_key_from_token("k4n2pX9qLm3T")
-        wrong_key = nomnom._feed_key_from_token("k4n2pX9qLm3U")
+        feed_key = _TEST_FEED_KEY
+        wrong_key = _OTHER_FEED_KEY
         sig_priv, sig_pub = self._seed_and_pub()
         blob = nomnom.feed_seal(
             feed_key=feed_key,
@@ -5273,7 +5324,7 @@ class TestFeedSeal:
             nomnom.feed_open(feed_key=wrong_key, feed_id="k4n2pX9qLm3T", blob=blob)
 
     def test_open_rejects_wrong_feed_id(self):
-        feed_key = nomnom._feed_key_from_token("k4n2pX9qLm3T")
+        feed_key = _TEST_FEED_KEY
         sig_priv, sig_pub = self._seed_and_pub()
         blob = nomnom.feed_seal(
             feed_key=feed_key,
@@ -5291,7 +5342,7 @@ class TestFeedSeal:
             nomnom.feed_open(feed_key=feed_key, feed_id="other-feed", blob=blob)
 
     def test_open_rejects_body_tamper(self):
-        feed_key = nomnom._feed_key_from_token("k4n2pX9qLm3T")
+        feed_key = _TEST_FEED_KEY
         sig_priv, sig_pub = self._seed_and_pub()
         blob = nomnom.feed_seal(
             feed_key=feed_key,
@@ -5310,14 +5361,14 @@ class TestFeedSeal:
             )
 
     def test_open_rejects_truncated(self):
-        feed_key = nomnom._feed_key_from_token("k4n2pX9qLm3T")
+        feed_key = _TEST_FEED_KEY
         with pytest.raises(ValueError, match="too short"):
             nomnom.feed_open(
                 feed_key=feed_key, feed_id="k4n2pX9qLm3T", blob=b"\x00" * 5,
             )
 
     def test_open_with_expected_member_id_match(self):
-        feed_key = nomnom._feed_key_from_token("k4n2pX9qLm3T")
+        feed_key = _TEST_FEED_KEY
         sig_priv, sig_pub = self._seed_and_pub()
         blob = nomnom.feed_seal(
             feed_key=feed_key,
@@ -5364,14 +5415,28 @@ class TestIdentitySigKeys:
 # ---------- feeds.json store ----------
 
 
+_TEST_FEED_KEY = bytes(range(32))
+_OTHER_FEED_KEY = bytes(range(1, 33))
+_FEED_KW = {
+    "relay_url": "https://relay.example.com",
+    "auth_key": "11" * 32,
+    "feed_key": _TEST_FEED_KEY.hex(),
+}
+
+
+@pytest.fixture
+def fast_kdf(monkeypatch):
+    """Cheap scrypt for tests that derive keys but don't pin their values."""
+    monkeypatch.setattr(nomnom, "_CHANNEL_SCRYPT_N", 2 ** 4)
+
+
 def _make_feed(name: str = "home", feed_id: str = "k4n2pX9qLm3T") -> nomnom.Feed:
     return nomnom.Feed(
         name=name,
         feed_id=feed_id,
-        feed_token=feed_id,
-        url=f"https://relay.example.com/f/{feed_id}",
         joined_at=1_700_000_000,
         member_id="a" * 32,
+        **_FEED_KW,
     )
 
 
@@ -5384,19 +5449,33 @@ class TestFeedDataclass:
 
     def test_from_dict_rejects_missing_field(self):
         d = _make_feed().to_dict()
-        del d["url"]
+        del d["relay_url"]
         with pytest.raises(ValueError, match="missing/invalid"):
             nomnom.Feed.from_dict(d)
+
+    def test_from_dict_rejects_bad_key(self):
+        for field in ("auth_key", "feed_key"):
+            d = _make_feed().to_dict()
+            d[field] = "abcd"
+            with pytest.raises(ValueError, match="missing/invalid"):
+                nomnom.Feed.from_dict(d)
+
+    def test_feed_ctx_keeps_the_two_keys_apart(self):
+        relay, auth_key, feed_key = nomnom._feed_ctx(_make_feed())
+        assert relay == {"url": "https://relay.example.com"}
+        assert auth_key == bytes.fromhex("11" * 32)
+        assert feed_key == _TEST_FEED_KEY
+
+    def test_feed_ctx_carries_private_opt_in(self):
+        feed = _make_feed()
+        feed.relay_url = "http://localhost:8787"
+        feed.allow_private = True
+        relay, _, _ = nomnom._feed_ctx(nomnom.Feed.from_dict(feed.to_dict()))
+        assert relay == {"url": "http://localhost:8787", "allow_private": True}
 
     def test_from_dict_rejects_non_dict(self):
         with pytest.raises(ValueError, match="not a JSON object"):
             nomnom.Feed.from_dict("not-a-dict")
-
-    def test_feed_token_defaults_to_feed_id(self):
-        d = _make_feed().to_dict()
-        del d["feed_token"]
-        g = nomnom.Feed.from_dict(d)
-        assert g.feed_token == g.feed_id
 
     def test_from_dict_ignores_legacy_keys_and_defaults_last_seq(self):
         d = _make_feed().to_dict()
@@ -5482,6 +5561,22 @@ class TestFeedsConfig:
         assert cfg["feeds"] == []
         assert nomnom._the_channel() is None
 
+    def test_load_treats_url_token_v2_file_as_no_channel(self, tmp_path, monkeypatch):
+        # A v2 feeds.json holds a URL-token channel the password relay cannot
+        # reach. Same treatment: "no channel", so the user is told to join.
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+        path = nomnom._feeds_config_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "version": 2, "default": "channel",
+            "feeds": [{
+                "name": "channel", "feed_id": "abc12345", "feed_token": "abc12345",
+                "url": "https://relay.example.com/f/abc12345",
+                "joined_at": 1, "member_id": "a" * 32,
+            }],
+        }))
+        assert nomnom._the_channel() is None
+
     def test_load_skips_corrupt_entries(self, tmp_path, monkeypatch):
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
         path = nomnom._feeds_config_path()
@@ -5520,17 +5615,19 @@ class TestFeedsConfig:
 
 class TestCmdInit:
     @pytest.fixture
-    def fake_relay_and_identity(self, tmp_path, monkeypatch):
+    def fake_relay_and_identity(self, tmp_path, monkeypatch, fast_kdf):
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+        monkeypatch.setenv("NOMNOM_PASSWORD", "hunter2hunter2")
         nomnom._save_relay_config(
             "https://relay.example.com", "test-secret", allow_private=True,
         )
         captured: dict = {}
 
-        def fake_mint(relay, *, member_card):
-            captured["relay"] = relay
-            captured["card"] = member_card
-            return {"feed_id": "abcDEF12_-xy", "created_at": 1_700_000_000}
+        def fake_mint(relay, *, feed_id, auth_key, member_card):
+            captured.update(
+                relay=relay, feed_id=feed_id, auth_key=auth_key, card=member_card,
+            )
+            return {"feed_id": feed_id, "created_at": 1_700_000_000}
 
         monkeypatch.setattr(nomnom, "_relay_mint_feed", fake_mint)
         yield captured
@@ -5540,17 +5637,69 @@ class TestCmdInit:
     ):
         rc = nomnom.cmd_init(argparse.Namespace(allow_private=True))
         assert rc == 0
+        want_id, want_auth, want_key = nomnom._derive_channel(
+            "hunter2hunter2", "https://relay.example.com",
+        )
+        assert fake_relay_and_identity["feed_id"] == want_id
+        assert fake_relay_and_identity["auth_key"] == want_auth
         cfg = nomnom._load_feeds_config()
         assert len(cfg["feeds"]) == 1
         feed = cfg["feeds"][0]
         assert feed.name == nomnom._CHANNEL_NAME
-        assert feed.feed_id == "abcDEF12_-xy"
-        assert feed.url == "https://relay.example.com/f/abcDEF12_-xy"
+        assert feed.feed_id == want_id
+        assert feed.relay_url == "https://relay.example.com"
+        assert feed.auth_key == want_auth.hex()
+        assert feed.feed_key == want_key.hex()
+        assert feed.allow_private is True
         assert cfg["default"] == nomnom._CHANNEL_NAME
         assert feed.last_seq == 0
         assert fake_relay_and_identity["card"]["member_id"] == feed.member_id
-        # Prints the channel secret to stdout for pasting elsewhere.
-        assert "https://relay.example.com/f/abcDEF12_-xy" in capsys.readouterr().out
+        out = capsys.readouterr()
+        # Nothing secret is printed, and the hint names the non-default relay.
+        assert out.out == ""
+        assert "nomnom join --relay https://relay.example.com" in out.err
+
+    def test_password_is_never_written_to_disk(
+        self, fake_relay_and_identity, tmp_path,
+    ):
+        assert nomnom.cmd_init(argparse.Namespace(allow_private=True)) == 0
+        for f in tmp_path.rglob("*"):
+            if f.is_file():
+                assert b"hunter2hunter2" not in f.read_bytes(), f
+
+    def test_init_reads_password_from_stdin_flag(
+        self, fake_relay_and_identity, monkeypatch,
+    ):
+        import io
+        monkeypatch.delenv("NOMNOM_PASSWORD")
+        monkeypatch.setattr("sys.stdin", io.StringIO("from stdin pw\nignored\n"))
+        rc = nomnom.cmd_init(
+            argparse.Namespace(allow_private=True, password_stdin=True),
+        )
+        assert rc == 0
+        want_id, _, _ = nomnom._derive_channel(
+            "from stdin pw", "https://relay.example.com",
+        )
+        assert nomnom._the_channel().feed_id == want_id
+
+    def test_init_prompts_twice_and_rejects_mismatch(
+        self, fake_relay_and_identity, monkeypatch,
+    ):
+        monkeypatch.delenv("NOMNOM_PASSWORD")
+        monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+        answers = iter(["first password", "second password"])
+        monkeypatch.setattr(nomnom.getpass, "getpass", lambda _p: next(answers))
+        with pytest.raises(nomnom.NomnomError, match="did not match"):
+            nomnom.cmd_init(argparse.Namespace(allow_private=True))
+        assert nomnom._the_channel() is None
+
+    def test_init_rejects_short_password(
+        self, fake_relay_and_identity, monkeypatch,
+    ):
+        monkeypatch.setenv("NOMNOM_PASSWORD", "short")
+        with pytest.raises(nomnom.NomnomError, match="at least 8"):
+            nomnom.cmd_init(argparse.Namespace(allow_private=True))
+        assert "feed_id" not in fake_relay_and_identity
 
     def test_init_refuses_when_channel_exists(
         self, fake_relay_and_identity, capsys,
@@ -5571,54 +5720,103 @@ class TestCmdInit:
 
 class TestCmdJoin:
     @pytest.fixture
-    def fake_feed_endpoints(self, tmp_path, monkeypatch):
+    def fake_feed_endpoints(self, tmp_path, monkeypatch, fast_kdf):
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-        roster: list[dict] = []
+        monkeypatch.setenv("NOMNOM_PASSWORD", "hunter2hunter2")
+        calls: dict = {"roster": [], "meta": []}
 
-        def fake_meta(host, feed_id, feed_key):
+        def fake_meta(relay, feed_id, auth_key):
+            calls["meta"].append((relay, feed_id, auth_key))
             return {"created_at": 1_700_000_000, "last_used_at": 1_700_000_000}
 
-        def fake_put_member(host, feed_id, feed_key, member_id, card):
-            roster.append({**card, "joined_at": int(time.time())})
+        def fake_put_member(relay, feed_id, auth_key, member_id, card):
+            calls["roster"].append({**card, "joined_at": int(time.time())})
 
-        def fake_list_members(host, feed_id, feed_key, *, since_ts=0, wait_ms=0):
-            return {"members": list(roster)}
+        def fake_list_members(relay, feed_id, auth_key, *, since_ts=0, wait_ms=0):
+            return {"members": list(calls["roster"])}
 
         monkeypatch.setattr(nomnom, "_relay_get_feed_meta", fake_meta)
         monkeypatch.setattr(nomnom, "_relay_put_member", fake_put_member)
         monkeypatch.setattr(nomnom, "_relay_list_members", fake_list_members)
-        return roster
+        return calls
 
-    def test_join_saves_single_channel(self, fake_feed_endpoints, capsys):
-        secret = "https://relay.example.com/f/abcDEF12_-xy"
-        rc = nomnom.cmd_join(argparse.Namespace(secret=secret))
+    def test_join_needs_only_the_password(self, fake_feed_endpoints, capsys):
+        # No relay.json at all: the built-in default relay is used.
+        rc = nomnom.cmd_join(argparse.Namespace())
         assert rc == 0
+        want_id, want_auth, want_key = nomnom._derive_channel(
+            "hunter2hunter2", nomnom._DEFAULT_RELAY_URL,
+        )
         cfg = nomnom._load_feeds_config()
         assert len(cfg["feeds"]) == 1
         feed = cfg["feeds"][0]
         assert feed.name == nomnom._CHANNEL_NAME
-        assert feed.url == secret
-        assert feed.feed_id == "abcDEF12_-xy"
+        assert feed.relay_url == nomnom._DEFAULT_RELAY_URL
+        assert (feed.feed_id, feed.auth_key, feed.feed_key) == (
+            want_id, want_auth.hex(), want_key.hex(),
+        )
         assert feed.member_id  # was published
         assert cfg["default"] == nomnom._CHANNEL_NAME
+        relay, feed_id, auth_key = fake_feed_endpoints["meta"][0]
+        assert relay == {"url": nomnom._DEFAULT_RELAY_URL}
+        assert (feed_id, auth_key) == (want_id, want_auth)
 
-    def test_join_replaces_existing_channel(self, fake_feed_endpoints, capsys):
-        nomnom.cmd_join(argparse.Namespace(
-            secret="https://relay.example.com/f/abcDEF12_-xy",
+    def test_join_relay_flag_and_private_opt_in(self, fake_feed_endpoints):
+        rc = nomnom.cmd_join(argparse.Namespace(
+            relay="http://localhost:8787/", allow_private=True,
         ))
-        # Re-pairing to a different channel replaces the old one.
-        nomnom.cmd_join(argparse.Namespace(
-            secret="https://relay.example.com/f/ZZZ987654321",
-        ))
+        assert rc == 0
+        feed = nomnom._the_channel()
+        assert feed.relay_url == "http://localhost:8787"
+        assert feed.allow_private is True
+        want_id, _, _ = nomnom._derive_channel(
+            "hunter2hunter2", "http://localhost:8787",
+        )
+        assert feed.feed_id == want_id
+
+    def test_join_uses_configured_relay(self, fake_feed_endpoints):
+        nomnom._save_relay_config(
+            "https://relay.example.com", "test-secret", allow_private=True,
+        )
+        assert nomnom.cmd_join(argparse.Namespace()) == 0
+        assert nomnom._the_channel().relay_url == "https://relay.example.com"
+
+    def test_join_replaces_existing_channel(self, fake_feed_endpoints, monkeypatch):
+        nomnom.cmd_join(argparse.Namespace())
+        first = nomnom._the_channel().feed_id
+        # Re-pairing with a different password replaces the old channel.
+        monkeypatch.setenv("NOMNOM_PASSWORD", "another password")
+        nomnom.cmd_join(argparse.Namespace())
         cfg = nomnom._load_feeds_config()
         assert len(cfg["feeds"]) == 1
-        assert cfg["feeds"][0].feed_id == "ZZZ987654321"
+        assert cfg["feeds"][0].feed_id != first
 
-    def test_join_rejects_malformed_secret(self, fake_feed_endpoints, capsys):
+    def test_wrong_password_stores_nothing(
+        self, fake_feed_endpoints, monkeypatch, capsys,
+    ):
+        def no_such_channel(relay, feed_id, auth_key):
+            raise nomnom.NomnomAuthError("the relay has no channel for that password.")
+
+        monkeypatch.setattr(nomnom, "_relay_get_feed_meta", no_such_channel)
         # Through the dispatcher: cmd_join lets NomnomError propagate there.
-        rc = nomnom._dispatch_subcommand(["join", "not-a-url"])
+        rc = nomnom._dispatch_subcommand(["join"])
         assert rc == 1
-        assert "error:" in capsys.readouterr().err
+        assert "no channel for that password" in capsys.readouterr().err
+        assert nomnom._the_channel() is None
+        assert fake_feed_endpoints["roster"] == []  # no member card published
+
+    def test_join_without_password_source_errors(
+        self, fake_feed_endpoints, monkeypatch, capsys,
+    ):
+        monkeypatch.delenv("NOMNOM_PASSWORD")
+        monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+        rc = nomnom._dispatch_subcommand(["join"])
+        assert rc == 1
+        assert "--password-stdin" in capsys.readouterr().err
+
+    def test_password_is_not_accepted_as_an_argument(self, capsys):
+        with pytest.raises(SystemExit):
+            nomnom._dispatch_subcommand(["join", "hunter2hunter2"])
 
 
 class TestCmdChannel:
@@ -5631,7 +5829,7 @@ class TestCmdChannel:
         nomnom._save_feeds_config(cfg)
         return tmp_path
 
-    def test_channel_prints_secret_and_devices(self, channel, monkeypatch, capsys):
+    def test_channel_prints_relay_and_devices(self, channel, monkeypatch, capsys):
         monkeypatch.setattr(
             nomnom, "_relay_list_members",
             lambda *a, **k: {"members": [
@@ -5641,48 +5839,14 @@ class TestCmdChannel:
         rc = nomnom.cmd_channel(argparse.Namespace())
         assert rc == 0
         out = capsys.readouterr()
-        assert "https://relay.example.com/f/" in out.out  # secret on stdout
+        assert out.out.strip() == "relay: https://relay.example.com"
         assert "laptop" in out.err  # roster on stderr
+        # No key material is ever shown.
+        for secret in (_FEED_KW["auth_key"], _FEED_KW["feed_key"]):
+            assert secret not in out.out + out.err
 
     def test_channel_errors_without_channel(self, tmp_path, monkeypatch, capsys):
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
         rc = nomnom.cmd_channel(argparse.Namespace())
         assert rc == 1
         assert "no channel yet" in capsys.readouterr().err
-
-
-class TestFeedUrl:
-    def test_format_with_bare_host(self):
-        url = nomnom._format_feed_url("relay.example.com", "abc12345")
-        assert url == "https://relay.example.com/f/abc12345"
-
-    def test_format_with_scheme(self):
-        url = nomnom._format_feed_url("https://relay.example.com/", "abc12345")
-        assert url == "https://relay.example.com/f/abc12345"
-
-    def test_parse_https(self):
-        host, token = nomnom._parse_feed_url("https://relay.example.com/f/abc12345")
-        assert host == "relay.example.com"
-        assert token == "abc12345"
-
-    def test_parse_without_scheme(self):
-        host, token = nomnom._parse_feed_url("relay.example.com/f/abc12345")
-        assert host == "relay.example.com"
-        assert token == "abc12345"
-
-    def test_parse_rejects_missing_f_path(self):
-        with pytest.raises(nomnom.NomnomError, match="/f/"):
-            nomnom._parse_feed_url("https://relay.example.com/")
-
-    def test_parse_rejects_empty(self):
-        with pytest.raises(nomnom.NomnomError, match="empty"):
-            nomnom._parse_feed_url("")
-
-    def test_parse_rejects_bad_token(self):
-        with pytest.raises(nomnom.NomnomError, match="url-safe base64"):
-            nomnom._parse_feed_url("https://relay.example.com/f/has spaces")
-
-    def test_parse_rejects_extra_path(self):
-        with pytest.raises(nomnom.NomnomError, match="malformed"):
-            nomnom._parse_feed_url("https://relay.example.com/f/abc/extra")
-

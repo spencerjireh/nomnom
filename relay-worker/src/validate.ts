@@ -1,15 +1,25 @@
 // Id grammars and member-card shape checks. Pure, no I/O; used by the Worker
 // for URL captures and request bodies.
 
-import { urlsafeBase64Encode } from "./crypto-util";
 import { MAX_MEMBER_NAME_LEN, type MemberCard } from "./feed-types";
 
 const FEED_ID_RE = /^[A-Za-z0-9_-]{8,32}$/;
+// A minted feed id is 16 password-derived bytes, base64url without padding.
+const MINT_FEED_ID_RE = /^[A-Za-z0-9_-]{22}$/;
+const AUTH_KEY_RE = /^[0-9a-f]{64}$/;
 const MEMBER_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const SLOT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 export function validateFeedId(id: string): boolean {
   return FEED_ID_RE.test(id);
+}
+
+export function validateMintFeedId(id: unknown): id is string {
+  return typeof id === "string" && MINT_FEED_ID_RE.test(id);
+}
+
+export function validateAuthKey(key: unknown): key is string {
+  return typeof key === "string" && AUTH_KEY_RE.test(key);
 }
 
 export function validateMemberId(id: string): boolean {
@@ -40,12 +50,4 @@ export function isValidCard(
     typeof c.name === "string" &&
     c.name.length <= MAX_MEMBER_NAME_LEN
   );
-}
-
-export function generateFeedId(): string {
-  // 9 random bytes = 12 base64url chars, ~72 bits. Matches Python
-  // secrets.token_urlsafe(9).
-  const bytes = new Uint8Array(9);
-  crypto.getRandomValues(bytes);
-  return urlsafeBase64Encode(bytes);
 }

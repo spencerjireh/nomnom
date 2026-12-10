@@ -4,17 +4,19 @@
 
 import {
   bytesToHex,
+  hexToBytes,
   hmacSha256Hex,
   urlsafeBase64Encode,
 } from "../src/crypto-util";
-import { deriveFeedKey } from "../src/feed-auth";
 import type { Feed } from "../src/feed";
+import type { AuthLimiter } from "../src/limiter";
 import { env, SELF } from "cloudflare:test";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
     BUCKET: R2Bucket;
     FEED: DurableObjectNamespace<Feed>;
+    AUTH_LIMITER: DurableObjectNamespace<AuthLimiter>;
   }
 }
 
@@ -23,6 +25,26 @@ const FEED_KEY_PREFIX = "NMNM-FEEDKEY-SHA256";
 
 export const TEST_SECRET = "test-secret-do-not-use-in-prod";
 export const BASE = "https://relay.test";
+
+// Auth keys of the feeds this test run minted, by feed id. A feed that was
+// never minted signs with a throwaway key, which is exactly what a client
+// guessing at an id would have.
+const AUTH_KEYS = new Map<string, string>();
+
+export function randomHex(byteLen: number): string {
+  const bytes = new Uint8Array(byteLen);
+  crypto.getRandomValues(bytes);
+  return bytesToHex(bytes);
+}
+
+function authKeyFor(feedId: string): Uint8Array {
+  return hexToBytes(AUTH_KEYS.get(feedId) ?? randomHex(32));
+}
+
+// A feed id of the shape clients derive: 16 bytes, base64url, 22 chars.
+export function randomFeedId(): string {
+  return randomBase64(16);
+}
 
 function pathOnly(p: string): string {
   const q = p.indexOf("?");
@@ -59,15 +81,15 @@ export async function signedFeedRequest(
   method: string,
   path: string,
   feedId: string,
-  opts: { body?: BodyInit; contentLength?: number } = {},
+  opts: { body?: BodyInit; contentLength?: number; ip?: string } = {},
 ): Promise<Request> {
   const ts = Math.floor(Date.now() / 1000);
   const msg = `${method}\n${pathOnly(path)}\n${ts}`;
-  const feedKey = await deriveFeedKey(feedId);
-  const mac = await hmacSha256Hex(feedKey, msg);
+  const mac = await hmacSha256Hex(authKeyFor(feedId), msg);
   const headers: Record<string, string> = {
     Authorization: `${FEED_KEY_PREFIX} ${ts}:${mac}`,
   };
+  if (opts.ip !== undefined) headers["CF-Connecting-IP"] = opts.ip;
   if (opts.contentLength !== undefined) {
     headers["Content-Length"] = String(opts.contentLength);
   }
@@ -88,9 +110,9 @@ export async function feedWsUrl(
 ): Promise<string> {
   const path = `/feeds/${feedId}/ws`;
   const ts = opts.tsOverride ?? Math.floor(Date.now() / 1000);
-  const feedKey = await deriveFeedKey(feedId);
   const mac =
-    opts.macOverride ?? (await hmacSha256Hex(feedKey, `GET\n${path}\n${ts}`));
+    opts.macOverride ??
+    (await hmacSha256Hex(authKeyFor(feedId), `GET\n${path}\n${ts}`));
   return `${BASE}${path}?since=${sinceSeq}&auth=${ts}:${mac}`;
 }
 
@@ -196,6 +218,7 @@ export interface MintedFeed {
   feed_id: string;
   created_at: number;
   member_id: string;
+  auth_key: string;
 }
 
 export async function mintFeed(
@@ -203,7 +226,11 @@ export async function mintFeed(
   opts: { name?: string; identityPubkey?: string } = {},
 ): Promise<MintedFeed> {
   const memberId = randomMemberId();
+  const feedId = randomFeedId();
+  const authKey = randomHex(32);
   const body = JSON.stringify({
+    feed_id: feedId,
+    auth_key: authKey,
     member_card: {
       member_id: memberId,
       identity_pubkey: opts.identityPubkey ?? randomBase64(32),
@@ -216,5 +243,6 @@ export async function mintFeed(
     throw new Error(`mint failed: ${res.status} ${await res.text()}`);
   }
   const parsed = (await res.json()) as { feed_id: string; created_at: number };
-  return { ...parsed, member_id: memberId };
+  AUTH_KEYS.set(parsed.feed_id, authKey);
+  return { ...parsed, member_id: memberId, auth_key: authKey };
 }

@@ -7,6 +7,7 @@ import {
   openFeedWs,
   putSlot,
   randomBase64,
+  randomFeedId,
   randomMemberId,
   signedFeedRequest,
 } from "./helpers";
@@ -29,12 +30,11 @@ describe("GET /feeds/:id/ws (WebSocket push)", () => {
     expect(res.status).toBe(426);
   });
 
-  it("404 on an unknown feed", async () => {
-    const fakeId = randomBase64(9);
-    const res = await SELF.fetch(await feedWsUrl(fakeId), {
+  it("401 on an unknown feed", async () => {
+    const res = await SELF.fetch(await feedWsUrl(randomFeedId()), {
       headers: { Upgrade: "websocket" },
     });
-    expect(res.status).toBe(404);
+    expect(res.status).toBe(401);
   });
 
   it("replays posts with seq > since on connect, in order", async () => {

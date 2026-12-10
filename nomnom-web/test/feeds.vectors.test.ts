@@ -14,7 +14,10 @@ import {
   ed25519PubFromSeed,
   ed25519Sign,
   ed25519Verify,
-  feedKeyFromToken,
+  canonicalRelayHost,
+  deriveChannelKeys,
+  deriveChannelKeysSync,
+  normalizePassword,
   feedSubkeys,
   feedRequestMac,
   feedSeal,
@@ -65,10 +68,49 @@ describe("Ed25519 adversarial verify (cross-impl agreement)", () => {
   }
 });
 
-describe("feed key derivation", () => {
-  it("derives the feed key from the URL token", () => {
-    expect(hex(feedKeyFromToken(v.token))).toBe(v.feedKeyHex);
+describe("channel password -> keys", () => {
+  // Real scrypt parameters in pure JS: about a second per vector.
+  for (const [i, c] of v.channel.entries()) {
+    it(`vector ${i} (${c.relayHost}): matches the CLI`, { timeout: 60_000 }, () => {
+      expect(canonicalRelayHost(c.relayUrl)).toBe(c.relayHost);
+      const k = deriveChannelKeysSync(c.password, c.relayUrl);
+      expect(k.feedId).toBe(c.feedId);
+      expect(hex(k.authKey)).toBe(c.authKeyHex);
+      expect(hex(k.feedKey)).toBe(c.feedKeyHex);
+    });
+  }
+
+  it("the async (worker) path agrees with the sync one", { timeout: 60_000 }, async () => {
+    const c = v.channel[0];
+    const seen: number[] = [];
+    const k = await deriveChannelKeys(c.password, c.relayUrl, (f) => seen.push(f));
+    expect(k.feedId).toBe(c.feedId);
+    expect(hex(k.authKey)).toBe(c.authKeyHex);
+    expect(hex(k.feedKey)).toBe(c.feedKeyHex);
+    expect(seen.at(-1)).toBe(1);
   });
+
+  it("the three outputs are distinct, and the feed id is 22 url-safe chars", () => {
+    for (const c of v.channel) {
+      expect(c.feedId).toMatch(/^[A-Za-z0-9_-]{22}$/);
+      expect(c.authKeyHex).not.toBe(c.feedKeyHex);
+    }
+  });
+
+  it("counts password length in code points after NFKC, and never trims", () => {
+    expect(() => normalizePassword("seven77")).toThrow("at least 8");
+    expect(normalizePassword("\u{1f511}".repeat(8))).toHaveLength(16);
+    expect(normalizePassword(" padded ")).toBe(" padded ");
+    expect(normalizePassword("ｆｕｌｌｗｉｄｔｈ")).toBe("fullwidth");
+  });
+
+  it("rejects a relay address that is not http(s)", () => {
+    expect(() => canonicalRelayHost("ftp://relay.example.com")).toThrow("http(s)");
+    expect(() => canonicalRelayHost("not a url")).toThrow("invalid relay address");
+  });
+});
+
+describe("feed key derivation", () => {
   it("derives enc/mac subkeys", () => {
     const { encKey, macKey } = feedSubkeys(hexToBytes(v.feedKeyHex));
     expect(hex(encKey)).toBe(v.subkeys.encKeyHex);
@@ -131,13 +173,13 @@ describe("feed post (seal/open)", () => {
 describe("feed request auth", () => {
   it("reproduces the request MAC", () => {
     const rm = v.requestMac;
-    expect(feedRequestMac(hexToBytes(v.feedKeyHex), rm.method, rm.path, rm.ts)).toBe(rm.mac);
+    expect(feedRequestMac(hexToBytes(v.authKeyHex), rm.method, rm.path, rm.ts)).toBe(rm.mac);
   });
   it("builds the Authorization header and strips the query string", () => {
     const rm = v.requestMac;
-    expect(feedAuthHeader(hexToBytes(v.feedKeyHex), rm.method, rm.path, rm.ts)).toBe(rm.authorization);
+    expect(feedAuthHeader(hexToBytes(v.authKeyHex), rm.method, rm.path, rm.ts)).toBe(rm.authorization);
     expect(
-      feedAuthHeader(hexToBytes(v.feedKeyHex), rm.method, rm.path + "?wait=30000", rm.ts),
+      feedAuthHeader(hexToBytes(v.authKeyHex), rm.method, rm.path + "?wait=30000", rm.ts),
     ).toBe(rm.authorization);
   });
 });

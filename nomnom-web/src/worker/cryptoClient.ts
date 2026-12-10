@@ -12,6 +12,8 @@ import type {
   ProgressPhase,
   FeedSealReq,
   FeedOpenReq,
+  DeriveChannelReq,
+  DerivedChannel,
 } from "./protocol";
 
 type ProgressFn = (phase: ProgressPhase, fraction: number) => void;
@@ -101,6 +103,10 @@ class CryptoClient {
     onProgress?: ProgressFn,
   ): Promise<WorkerResults["feedOpen"]> {
     return this.call("feedOpen", req, { transfer: [req.blob], onProgress });
+  }
+
+  deriveChannel(req: DeriveChannelReq, onProgress?: ProgressFn): Promise<DerivedChannel> {
+    return this.call("deriveChannel", req, { onProgress });
   }
 }
 

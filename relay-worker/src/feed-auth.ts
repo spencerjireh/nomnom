@@ -1,80 +1,67 @@
-// Feed-key signature verification for /feeds/:id/* endpoints.
+// Per-feed request authentication for /feeds/:id/* endpoints.
 //
 // Authorization: NMNM-FEEDKEY-SHA256 <unix_ts>:<hex_mac>
-//   feed_key = HKDF-SHA256(
-//                salt="nomnom-feed-v1",
-//                ikm=urlsafeBase64Decode(feed_id),
-//                info=feed_id,
-//                length=32,
-//              )
-//   mac      = HMAC-SHA256(feed_key, method + "\n" + path + "\n" + unix_ts)
+//   mac = HMAC-SHA256(auth_key, method + "\n" + path + "\n" + unix_ts)
 //
-// Same shape as the deployment-wide HMAC scheme, keyed by a per-feed key derived
-// from the URL token. Possession of the feed URL grants access to that feed only;
-// leaks don't compromise the rest of the relay.
+// `auth_key` is 32 bytes the client derives from the channel password
+// (scrypt, then HKDF with its own info string) and registers at mint. The
+// relay stores it and nothing else: the encryption key is a sibling HKDF
+// output the relay never sees, so holding `auth_key` lets the relay check who
+// may talk to a feed without being able to read it.
+//
+// An unknown feed and a wrong MAC are deliberately indistinguishable (same
+// status, same body, same work), because the feed id is itself derived from
+// the password: telling them apart would turn the relay into a password
+// oracle. Envelope problems (missing header, malformed, clock skew) are
+// decided before any key is looked up and reveal nothing, so they keep their
+// own reasons.
 
 import {
   constantTimeEqualHex,
+  hexToBytes,
   hmacSha256Hex,
   parseSignedAuth,
-  urlsafeBase64Decode,
   type AuthResult,
 } from "./crypto-util";
 
 export type { AuthResult } from "./crypto-util";
 
 const AUTH_PREFIX = "NMNM-FEEDKEY-SHA256 ";
-const HKDF_SALT = new TextEncoder().encode("nomnom-feed-v1");
+// Stand-in key for unknown feeds, so the miss path does the same HMAC work.
+const DUMMY_KEY = new Uint8Array(32);
 
-export async function deriveFeedKey(feedId: string): Promise<Uint8Array> {
-  const ikm = urlsafeBase64Decode(feedId);
-  const info = new TextEncoder().encode(feedId);
-  const baseKey = await crypto.subtle.importKey(
-    "raw",
-    ikm,
-    "HKDF",
-    false,
-    ["deriveBits"],
-  );
-  const bits = await crypto.subtle.deriveBits(
-    { name: "HKDF", hash: "SHA-256", salt: HKDF_SALT, info },
-    baseKey,
-    256,
-  );
-  return new Uint8Array(bits);
-}
+export type FeedAuthEnvelope =
+  | { ok: true; tsStr: string; macHex: string }
+  | Extract<AuthResult, { ok: false }>;
 
-export async function verifyFeedKey(
-  req: Request,
-  feedId: string,
-): Promise<AuthResult> {
-  const url = new URL(req.url);
-  // A browser WebSocket (the /ws endpoint) can't set an Authorization header,
-  // so accept the same `<ts>:<mac>` envelope from an `?auth=` query param as a
-  // fallback. The MAC signs the bare pathname (query excluded), so carrying it
-  // in the query doesn't change what's signed.
+// Parse the `<ts>:<mac>` envelope from the Authorization header, or from the
+// `?auth=` query param (a browser WebSocket cannot set headers). The MAC signs
+// the bare pathname, so carrying it in the query does not change what is
+// signed.
+export function parseFeedAuth(req: Request, url: URL): FeedAuthEnvelope {
   let header = req.headers.get("Authorization") ?? "";
   if (!header.startsWith(AUTH_PREFIX)) {
     const q = url.searchParams.get("auth");
     if (q) header = AUTH_PREFIX + q;
   }
-  const parsed = parseSignedAuth(header, AUTH_PREFIX, {
+  return parseSignedAuth(header, AUTH_PREFIX, {
     missing: "missing-feed-mac",
     bad: "bad-feed-mac",
   });
-  if (!parsed.ok) return parsed;
+}
 
-  let feedKey: Uint8Array;
-  try {
-    feedKey = await deriveFeedKey(feedId);
-  } catch {
-    return { ok: false, status: 403, reason: "bad-feed-id" };
-  }
-
-  const msg = `${req.method}\n${url.pathname}\n${parsed.tsStr}`;
-  const expected = await hmacSha256Hex(feedKey, msg);
-  if (!constantTimeEqualHex(expected, parsed.macHex)) {
-    return { ok: false, status: 401, reason: "bad-feed-mac" };
-  }
-  return { ok: true };
+// True iff the envelope's MAC verifies under the feed's stored auth key.
+// `authKeyHex` is null for a feed that does not exist; the answer is then
+// always false, after the same amount of work.
+export async function verifyFeedMac(
+  req: Request,
+  url: URL,
+  env: { tsStr: string; macHex: string },
+  authKeyHex: string | null,
+): Promise<boolean> {
+  const key = authKeyHex === null ? DUMMY_KEY : hexToBytes(authKeyHex);
+  const msg = `${req.method}\n${url.pathname}\n${env.tsStr}`;
+  const expected = await hmacSha256Hex(key, msg);
+  const match = constantTimeEqualHex(expected, env.macHex);
+  return authKeyHex !== null && match;
 }

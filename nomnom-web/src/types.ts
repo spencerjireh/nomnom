@@ -15,16 +15,19 @@ export interface Member {
   joined_at?: number;
 }
 
-/** A feed this device has opened or joined. Shape mirrors the CLI's feeds.json,
- * plus a local-only `auto_save` toggle: when true, received files decrypt
+/** The channel this device is on. Shape mirrors the CLI's feeds.json: the relay
+ * it lives on and the keys its password derives to (hex; the password itself is
+ * never stored). `auth_key` signs requests to the relay, `feed_key` seals and
+ * opens posts; they are not interchangeable. Plus a local-only `auto_save` toggle: when true, received files decrypt
  * straight to disk; when false (the safe default) they hold in the timeline
  * awaiting an explicit [save] / [discard]. `last_seq` is the relay's monotonic
  * post cursor: the highest seq this device has processed. */
 export interface Feed {
   name: string; // local nickname
   feed_id: string;
-  feed_token: string;
-  url: string; // https://host/f/<token>
+  relay_url: string; // origin, e.g. https://relay.example.com
+  auth_key: string; // 32 bytes hex
+  feed_key: string; // 32 bytes hex
   joined_at: number;
   member_id: string; // this device's id within the feed
   members_cache: Member[];
@@ -33,7 +36,8 @@ export interface Feed {
 }
 
 /**
- * A globally-pinned identity (TOFU), keyed by Ed25519 sig_pub. Mirrors the CLI's
+ * A device identity this one has seen on the channel, keyed by Ed25519 sig_pub.
+ * Recorded silently (a channel is one person's own devices; there is no prompt). Mirrors the CLI's
  * known_peers.json v2 records (id `feed-<sig_pub16>`).
  */
 export interface PeerPin {
@@ -44,15 +48,6 @@ export interface PeerPin {
 }
 
 export type PeerStore = Record<string, PeerPin>; // peerId -> pin
-
-/** A first-contact prompt for a newly-seen feed member. */
-export interface TofuRequest {
-  peerName: string;
-  sigPub: string;
-  fingerprint: string;
-}
-
-export type OnTofu = (req: TofuRequest) => Promise<boolean>;
 
 /** Progress callback: overall fraction in [0, 1]. Rendered on timeline rows. */
 export type OnProgress = (fraction: number) => void;

@@ -4,16 +4,17 @@
 // and the feed's own bookkeeping. R2 holds ciphertext bodies only, keyed
 // feeds/<id>/slots/<slot_id>; nothing ever lists the bucket. The object also
 // owns the live connections — hibernatable WebSockets for the web client and
-// awaited long-polls for the CLI — and a daily alarm that enforces the 30-day
-// retention window.
+// awaited long-polls for the CLI. Posts are kept until deleted; nothing expires.
 //
 // Tables (created by `create()` only; never lazily anywhere else):
-//   feed    (feed_id, created_at, last_used_at)   single row
+//   feed    (feed_id, auth_key, schema, created_at, last_used_at)   single row
 //   members (member_id PK, card, identity_pubkey, name, joined_at)
 //   posts   (seq AUTOINCREMENT PK, slot_id UNIQUE, created_at, size)
 //
-// `feed_id` is stored because `ctx.id.name` is undefined inside the object and
-// `alarm()` needs it to build R2 keys with no request in hand. AUTOINCREMENT
+// `feed_id` is stored because `ctx.id.name` is undefined inside the object.
+// `auth_key` (hex) is what the Worker checks request MACs against; it is a
+// password-derived value that cannot decrypt anything. `schema` versions the
+// tables so a later release can migrate a live feed in place. AUTOINCREMENT
 // (not bare rowid) so a deleted max-seq is never reused: a client whose cursor
 // sits on that seq would otherwise miss the next post.
 //
@@ -23,10 +24,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { errorResponse, MAX_BUDGET_MS, parseSince } from "./http";
 import {
-  ALARM_PERIOD_MS,
-  FEED_IDLE_SEC,
   MAX_MEMBER_COUNT,
-  POST_TTL_SEC,
   TOUCH_THROTTLE_SEC,
   fail,
   ok,
@@ -69,6 +67,7 @@ export class Feed extends DurableObject<FeedEnv> {
   // or already-purged id leaves zero storage behind.
   private live: boolean;
   private feedId = "";
+  private authKeyHex = "";
   private createdAt = 0;
   private lastUsedAt = 0;
   // Long-poll waiters. Only meaningful while an RPC is in flight, which blocks
@@ -85,12 +84,20 @@ export class Feed extends DurableObject<FeedEnv> {
   constructor(ctx: DurableObjectState, env: FeedEnv) {
     super(ctx, env);
     // One statement per wake: the feed row exists iff `create()` ran, so a
-    // "no such table" throw is the not-live signal.
-    let row: { feed_id: string; created_at: number; last_used_at: number } | null;
+    // "no such table" throw is the not-live signal. A feed left over from the
+    // pre-password relay has no auth_key column, throws the same way, and so
+    // reads as not live.
+    type FeedRow = {
+      feed_id: string;
+      auth_key: string;
+      created_at: number;
+      last_used_at: number;
+    };
+    let row: FeedRow | null;
     try {
       row = ctx.storage.sql
-        .exec<{ feed_id: string; created_at: number; last_used_at: number }>(
-          "SELECT feed_id, created_at, last_used_at FROM feed",
+        .exec<FeedRow>(
+          "SELECT feed_id, auth_key, created_at, last_used_at FROM feed",
         )
         .one();
     } catch {
@@ -99,6 +106,7 @@ export class Feed extends DurableObject<FeedEnv> {
     this.live = row !== null;
     if (row) {
       this.feedId = row.feed_id;
+      this.authKeyHex = row.auth_key;
       this.createdAt = row.created_at;
       this.lastUsedAt = row.last_used_at;
     }
@@ -114,6 +122,7 @@ export class Feed extends DurableObject<FeedEnv> {
 
   async create(
     feedId: string,
+    authKeyHex: string,
     card: MemberCard,
     cardJson: string,
   ): Promise<DoResult<{ created_at: number }>> {
@@ -123,6 +132,8 @@ export class Feed extends DurableObject<FeedEnv> {
       this.sql.exec(
         `CREATE TABLE feed (
            feed_id TEXT NOT NULL,
+           auth_key TEXT NOT NULL,
+           schema INTEGER NOT NULL DEFAULT 1,
            created_at INTEGER NOT NULL,
            last_used_at INTEGER NOT NULL
          )`,
@@ -144,12 +155,10 @@ export class Feed extends DurableObject<FeedEnv> {
            size INTEGER NOT NULL
          )`,
       );
-      // No index on created_at on purpose: its only reader is the daily
-      // retention sweep over at most 30 days of rows, and an index would cost
-      // a row write per insert and per delete for that one scan.
       this.sql.exec(
-        "INSERT INTO feed (feed_id, created_at, last_used_at) VALUES (?, ?, ?)",
+        "INSERT INTO feed (feed_id, auth_key, created_at, last_used_at) VALUES (?, ?, ?, ?)",
         feedId,
+        authKeyHex,
         now,
         now,
       );
@@ -162,12 +171,18 @@ export class Feed extends DurableObject<FeedEnv> {
         now,
       );
     });
-    await this.ctx.storage.setAlarm(Date.now() + ALARM_PERIOD_MS);
     this.live = true;
     this.feedId = feedId;
+    this.authKeyHex = authKeyHex;
     this.createdAt = now;
     this.lastUsedAt = now;
     return ok({ created_at: now });
+  }
+
+  // The key the Worker verifies request MACs against, or null when there is
+  // no such feed. Writes nothing, so probing unknown ids leaves no storage.
+  async authKey(): Promise<string | null> {
+    return this.live ? this.authKeyHex : null;
   }
 
   async meta(): Promise<DoResult<{ created_at: number; last_used_at: number }>> {
@@ -176,7 +191,7 @@ export class Feed extends DurableObject<FeedEnv> {
     return ok({ created_at: this.createdAt, last_used_at: this.lastUsedAt });
   }
 
-  // DELETE /feeds/:id — everything goes: rows, blobs, sockets, alarm.
+  // DELETE /feeds/:id — everything goes: rows, blobs, sockets.
   async purge(): Promise<DoResult<null>> {
     if (!this.live) return fail(404, "feed-not-found");
     await this.purgeStorage();
@@ -442,43 +457,14 @@ export class Feed extends DurableObject<FeedEnv> {
     }
   }
 
-  // ---------- alarm: retention ----------
-
-  async alarm(): Promise<void> {
-    if (!this.live) return;
-    const now = nowSec();
-    // Rows go first, then blobs: a crash in between leaves an unreachable blob
-    // (nothing lists the bucket), never a row pointing at nothing. Rows already
-    // gone means a retried alarm cannot double-count.
-    const stale = this.sql
-      .exec<{ slot_id: string }>(
-        "DELETE FROM posts WHERE created_at < ? RETURNING slot_id",
-        now - POST_TTL_SEC,
-      )
-      .toArray();
-    await this.deleteBlobs(stale.map((r) => r.slot_id));
-    // Cheap check first (in memory), then a one-row probe instead of a count.
-    if (
-      this.lastUsedAt < now - FEED_IDLE_SEC &&
-      this.sql.exec("SELECT 1 FROM posts LIMIT 1").toArray().length === 0
-    ) {
-      await this.purgeStorage();
-      return;
-    }
-    // Last statement on purpose: if anything above threw, the runtime retries
-    // the alarm and the sweep re-runs.
-    await this.ctx.storage.setAlarm(Date.now() + ALARM_PERIOD_MS);
-  }
-
   // ---------- helpers ----------
 
   private slotKey(slotId: string): string {
     return slotKey(this.feedId, slotId);
   }
 
-  // Reset the idle clock, at most once per TOUCH_THROTTLE_SEC. Downloads skip
-  // this (they never reach the DO); every download is preceded by a list or a
-  // /ws connect that does not.
+  // Record activity, at most once per TOUCH_THROTTLE_SEC. Informational only
+  // (reported by /meta); nothing expires on it.
   private touch(now: number): void {
     if (now - this.lastUsedAt < TOUCH_THROTTLE_SEC) return;
     this.sql.exec("UPDATE feed SET last_used_at = ?", now);

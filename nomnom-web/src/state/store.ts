@@ -18,7 +18,6 @@ import {
   type PeerStore,
   type RelayConfig,
   type TimelineEntry,
-  type TofuRequest,
 } from "../types";
 
 /** Explicit user-driven send in flight. Per-file progress/errors live on the
@@ -41,7 +40,9 @@ interface Store {
   transfer: TransferSlice;
   /** The channel's session timeline. In-memory only — never persisted. */
   timeline: TimelineEntry[];
-  tofu: { request: TofuRequest; resolve: (ok: boolean) => void } | null;
+  /** Why the channel is not live right now (the relay no longer has it, or is
+   * throttling this network), for the banner above the timeline. Session only. */
+  channelError: string | null;
 
   hydrate: () => void;
   setName: (name: string) => void;
@@ -51,9 +52,10 @@ interface Store {
   setChannel: (feed: Feed) => void;
   patchChannel: (patch: Partial<Feed>) => void;
   setAutoSave: (autoSave: boolean) => void;
+  setChannelError: (message: string | null) => void;
   leaveChannel: () => void;
 
-  // TOFU pins (keyed by Ed25519 sig_pub)
+  // seen-device pins (keyed by Ed25519 sig_pub)
   isPinned: (sigPub: string) => boolean;
   pinPeer: (sigPub: string, name: string) => void;
   forgetPeer: (peerId: string) => void;
@@ -73,11 +75,6 @@ interface Store {
    * in-flight or failed user send) the relay can't reconstruct. */
   rebuildTimeline: (rows: TimelineEntry[]) => void;
 
-  requestTofu: (request: TofuRequest) => Promise<boolean>;
-  /** Resolve the current prompt. `forSigPub` (the identity the caller rendered)
-   * guards against a stale rapid click settling the next queued identity. */
-  resolveTofu: (ok: boolean, forSigPub?: string) => void;
-
   factoryReset: () => void;
 }
 
@@ -88,32 +85,6 @@ export const useSending = (): boolean => useStore((s) => s.transfer.sending);
 export const useStore = create<Store>((set, get) => {
   const persistChannel = () => persistence.saveChannel(get().channel);
 
-  // Pending first-contact prompts, FIFO. The store exposes only the HEAD as
-  // `tofu` (what the modal renders); the rest wait their turn. Two concurrent
-  // refreshRoster callers (a user send + the ambient roster loop) used to race
-  // on a single slot — the second overwrote the first and orphaned its resolver,
-  // hanging the send and permanently disabling the composer. Now every awaiter
-  // for the same identity shares one entry, and different identities queue.
-  type TofuEntry = {
-    request: TofuRequest;
-    resolvers: Array<(ok: boolean) => void>;
-  };
-  let tofuQueue: TofuEntry[] = [];
-  const headTofu = (): Store["tofu"] =>
-    tofuQueue.length === 0
-      ? null
-      : {
-          request: tofuQueue[0].request,
-          resolve: (ok: boolean) => get().resolveTofu(ok),
-        };
-  // Resolve (with `ok`) and clear every pending prompt — used when the channel
-  // goes away so awaiting roster refreshes don't dangle.
-  const drainTofu = (ok: boolean) => {
-    const pending = tofuQueue;
-    tofuQueue = [];
-    for (const e of pending) for (const r of e.resolvers) r(ok);
-  };
-
   return {
     identity: null,
     relay: null,
@@ -121,7 +92,7 @@ export const useStore = create<Store>((set, get) => {
     peers: {},
     transfer: IDLE_TRANSFER,
     timeline: [],
-    tofu: null,
+    channelError: null,
 
     hydrate: () => {
       let identity = persistence.loadIdentity();
@@ -153,15 +124,12 @@ export const useStore = create<Store>((set, get) => {
     // --- channel ---
 
     setChannel: (feed) => {
-      // Re-pairing to a different channel clears the previous timeline AND any
-      // pending first-contact prompts, so a stale prompt from the old channel
-      // can't apply its trust decision in the new one.
+      // Re-pairing to a different channel clears the previous timeline.
       const replacing = get().channel?.feed_id !== feed.feed_id;
-      if (replacing) drainTofu(false);
       set({
         channel: feed,
         timeline: replacing ? [] : get().timeline,
-        tofu: replacing ? null : get().tofu,
+        channelError: replacing ? null : get().channelError,
       });
       persistChannel();
     },
@@ -175,15 +143,16 @@ export const useStore = create<Store>((set, get) => {
 
     setAutoSave: (autoSave) => get().patchChannel({ auto_save: autoSave }),
 
+    setChannelError: (message) => {
+      if (get().channelError !== message) set({ channelError: message });
+    },
+
     leaveChannel: () => {
-      // Resolve every open first-contact prompt so awaiting roster refreshes
-      // don't hang forever once their channel is gone.
-      drainTofu(false);
-      set({ channel: null, timeline: [], tofu: null });
+      set({ channel: null, timeline: [], channelError: null });
       persistChannel();
     },
 
-    // --- TOFU pins ---
+    // --- seen-device pins ---
 
     isPinned: (sigPub) => get().peers[feedPeerId(sigPub)]?.sig_pub === sigPub,
 
@@ -260,42 +229,10 @@ export const useStore = create<Store>((set, get) => {
         return { timeline: [...liveOnly, ...rows] };
       }),
 
-    requestTofu: (request) =>
-      new Promise<boolean>((resolve) => {
-        const existing = tofuQueue.find(
-          (e) => e.request.sigPub === request.sigPub,
-        );
-        if (existing) {
-          // Already prompting (or queued) for this identity — share its outcome
-          // instead of opening a second modal and orphaning this resolver.
-          existing.resolvers.push(resolve);
-          return;
-        }
-        tofuQueue.push({ request, resolvers: [resolve] });
-        set({ tofu: headTofu() });
-      }),
-
-    resolveTofu: (ok, forSigPub) => {
-      const head = tofuQueue[0];
-      if (!head) return;
-      // Guard against a stale rapid second click (double-click / key repeat)
-      // resolving the NEXT identity with one intended decision: the modal passes
-      // the sigPub it rendered, so if the head has already advanced, ignore.
-      if (forSigPub !== undefined && head.request.sigPub !== forSigPub) return;
-      tofuQueue.shift();
-      // Advance the modal to the next prompt first, then settle the awaiters.
-      set({ tofu: headTofu() });
-      for (const r of head.resolvers) r(ok);
-    },
-
     factoryReset: () => {
       // Tear down any in-flight transfer first so its abort controller and
       // worker thread don't leak past the reset.
       get().transfer.abort?.abort();
-      // Resolve every pending TOFU prompt so a receive-side roster refresh
-      // awaiting one doesn't dangle (the transfer slice doesn't cover
-      // receive-side TOFU).
-      drainTofu(false);
       cryptoClient.cancel();
       persistence.reset();
       const identity = generateIdentity();
@@ -307,7 +244,7 @@ export const useStore = create<Store>((set, get) => {
         peers: {},
         transfer: IDLE_TRANSFER,
         timeline: [],
-        tofu: null,
+        channelError: null,
       });
     },
   };

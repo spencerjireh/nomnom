@@ -45,8 +45,9 @@ function makeFeed(name: string, overrides: Partial<Feed> = {}): Feed {
   return {
     name,
     feed_id: `id-${name}`,
-    feed_token: `tok-${name}`,
-    url: `https://r.example/f/${name}`,
+    relay_url: "https://r.example",
+    auth_key: "11".repeat(32),
+    feed_key: "22".repeat(32),
     joined_at: 1_700_000_000,
     member_id: `me-${name}`,
     members_cache: [],
@@ -207,8 +208,9 @@ describe("persistence migration", () => {
       JSON.stringify({
         name: "channel",
         feed_id: "id",
-        feed_token: "tok",
-        url: "https://r.example/f/tok",
+        relay_url: "https://r.example",
+        auth_key: "11".repeat(32),
+        feed_key: "22".repeat(32),
         joined_at: 1,
         member_id: "me",
         members_cache: [],
@@ -243,11 +245,11 @@ describe("persistence migration", () => {
     expect(persistence.loadChannel()).toBeNull();
   });
 
-  it("migrates the first feed out of a legacy nomnom:feeds array", () => {
+  it("does not resurrect a feed from a legacy nomnom:feeds array", () => {
     localStorage.setItem(
       "nomnom:feeds",
       JSON.stringify({
-        default: "home", // legacy field — ignored
+        default: "home",
         feeds: [
           {
             name: "home",
@@ -263,10 +265,7 @@ describe("persistence migration", () => {
         ],
       }),
     );
-
-    const ch = persistence.loadChannel();
-    expect(ch?.feed_id).toBe("legacy-id");
-    expect(ch?.auto_save).toBe(true);
+    expect(persistence.loadChannel()).toBeNull();
   });
 
   it("round-trips a channel with auto_save=true through save+load", () => {
@@ -287,88 +286,50 @@ describe("rail collapsed preference", () => {
   });
 });
 
-describe("tofu prompt queue", () => {
-  const alice = { peerName: "alice", sigPub: "PUB1", fingerprint: "fp1" };
-  const bob = { peerName: "bob", sigPub: "PUB2", fingerprint: "fp2" };
-
-  it("shares one prompt across concurrent requests for the same identity", async () => {
-    const s = store.useStore.getState();
-    const p1 = s.requestTofu(alice);
-    const p2 = s.requestTofu(alice); // same sigPub, concurrent — must not orphan
-    expect(store.useStore.getState().tofu?.request.sigPub).toBe("PUB1");
-
-    s.resolveTofu(true);
-    expect(await p1).toBe(true);
-    expect(await p2).toBe(true);
-    expect(store.useStore.getState().tofu).toBeNull();
+describe("channel persistence shape", () => {
+  it("round-trips a password-derived channel", () => {
+    persistence.saveChannel(makeFeed("channel"));
+    expect(persistence.loadChannel()).toEqual(makeFeed("channel"));
   });
 
-  it("a second concurrent request never orphans its promise (composer unlock)", async () => {
-    // Before the fix, the second requestTofu overwrote the first's resolver, so
-    // the first await hung forever — runSend's finally/endSend never ran and the
-    // composer stayed disabled. Both must settle.
-    const s = store.useStore.getState();
-    const pSend = s.requestTofu(alice);
-    const pLoop = s.requestTofu(alice);
-    s.resolveTofu(true);
-    await expect(Promise.all([pSend, pLoop])).resolves.toEqual([true, true]);
+  it("ignores a pre-password (URL token) channel so the user is asked to join", () => {
+    localStorage.setItem(
+      "nomnom:channel",
+      JSON.stringify({
+        name: "channel",
+        feed_id: "testfeedtoken00",
+        feed_token: "testfeedtoken00",
+        url: "https://r.example/f/testfeedtoken00",
+        joined_at: 1,
+        member_id: "me",
+        members_cache: [],
+        last_seq: 0,
+      }),
+    );
+    expect(persistence.loadChannel()).toBeNull();
   });
 
-  it("queues distinct identities and resolves them in FIFO order", async () => {
-    const s = store.useStore.getState();
-    const p1 = s.requestTofu(alice);
-    const p2 = s.requestTofu(bob);
-    expect(store.useStore.getState().tofu?.request.sigPub).toBe("PUB1");
-
-    s.resolveTofu(true);
-    expect(await p1).toBe(true);
-    // The next prompt is now surfaced to the modal.
-    expect(store.useStore.getState().tofu?.request.sigPub).toBe("PUB2");
-
-    s.resolveTofu(false);
-    expect(await p2).toBe(false);
-    expect(store.useStore.getState().tofu).toBeNull();
+  it("ignores a channel whose keys are not 32 bytes of hex", () => {
+    localStorage.setItem(
+      "nomnom:channel",
+      JSON.stringify({ ...makeFeed("channel"), feed_key: "abcd" }),
+    );
+    expect(persistence.loadChannel()).toBeNull();
   });
+});
 
-  it("leaveChannel drains all pending prompts (resolve false)", async () => {
+describe("channel error banner state", () => {
+  it("is cleared by leaving and by re-pairing to a different channel", () => {
     const s = store.useStore.getState();
     s.setChannel(makeFeed("channel"));
-    const p1 = s.requestTofu(alice);
-    const p2 = s.requestTofu(bob);
-
-    s.leaveChannel();
-    expect(await p1).toBe(false);
-    expect(await p2).toBe(false);
-    expect(store.useStore.getState().tofu).toBeNull();
-  });
-
-  it("re-pairing to a different channel drains pending prompts", async () => {
-    const s = store.useStore.getState();
-    s.setChannel(makeFeed("channel"));
-    const p1 = s.requestTofu(alice);
+    s.setChannelError("the relay no longer has this channel.");
+    expect(store.useStore.getState().channelError).not.toBeNull();
 
     s.setChannel(makeFeed("channel", { feed_id: "id-other" }));
-    // The old channel's prompt must not carry into the new channel.
-    expect(await p1).toBe(false);
-    expect(store.useStore.getState().tofu).toBeNull();
-  });
+    expect(store.useStore.getState().channelError).toBeNull();
 
-  it("a stale second resolve can't settle the next queued identity", async () => {
-    const s = store.useStore.getState();
-    const p1 = s.requestTofu(alice);
-    const p2 = s.requestTofu(bob);
-
-    // The modal rendered alice; a real decision + a stale double-click both carry
-    // alice's sigPub. Only the first settles alice; the second is ignored, so
-    // bob's prompt is NOT decided by the stray click.
-    s.resolveTofu(true, alice.sigPub);
-    s.resolveTofu(true, alice.sigPub); // stale — head is now bob
-    expect(await p1).toBe(true);
-    expect(store.useStore.getState().tofu?.request.sigPub).toBe("PUB2");
-
-    // bob is still pending and only resolves with its own decision.
-    s.resolveTofu(false, bob.sigPub);
-    expect(await p2).toBe(false);
-    expect(store.useStore.getState().tofu).toBeNull();
+    s.setChannelError("again");
+    s.leaveChannel();
+    expect(store.useStore.getState().channelError).toBeNull();
   });
 });

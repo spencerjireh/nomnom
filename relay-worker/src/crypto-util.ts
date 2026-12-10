@@ -1,7 +1,7 @@
 // Shared crypto + auth helpers used by both auth schemes (relay HMAC + per-feed
 // signature). Kept together because the MAC primitive, URL-safe base64, and the
 // `Authorization: <prefix> <ts>:<mac>` parse path are crypto-adjacent and all
-// three modules (auth.ts, feed-auth.ts, feeds.ts, tests/helpers.ts) need them.
+// three modules (auth.ts, feed-auth.ts, tests/helpers.ts) need them.
 
 export const TIMESTAMP_WINDOW_SEC = 300;
 
@@ -13,6 +13,14 @@ export function bytesToHex(bytes: Uint8Array): string {
   let out = "";
   for (let i = 0; i < bytes.length; i++) {
     out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+export function hexToBytes(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length >> 1);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = Number.parseInt(hex.substr(i * 2, 2), 16);
   }
   return out;
 }
@@ -42,8 +50,8 @@ export function urlsafeBase64Decode(s: string): Uint8Array {
 }
 
 /**
- * HMAC-SHA256 over msg, returning hex. `key` is bytes for derived keys (feed
- * key) and a string for the relay's raw deployment secret — string is encoded
+ * HMAC-SHA256 over msg, returning hex. `key` is bytes for a feed's auth key
+ * and a string for the relay's raw deployment secret — string is encoded
  * to UTF-8 before importKey.
  */
 export async function hmacSha256Hex(

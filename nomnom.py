@@ -15,6 +15,7 @@ import contextlib
 import curses
 import enum
 import fnmatch
+import getpass
 import hashlib
 import hmac
 import http.client
@@ -33,6 +34,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.parse
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -1570,6 +1572,18 @@ class NomnomTransportError(NomnomError):
     fetch this slot right now" (leave the cursor put and retry) from a permanent
     rejection like tamper or a 404 (advance past it). Being a NomnomError, it is
     still caught by the CLI dispatcher's generic handler."""
+
+
+class NomnomAuthError(NomnomError):
+    """The relay does not recognise this channel (wrong password, or the
+    channel no longer exists). Retrying cannot help, and every retry counts
+    against this network's address in the relay's guess throttle, so loops
+    must stop on it rather than back off and try again."""
+
+
+class NomnomRateLimited(NomnomError):
+    """The relay is throttling this network's address after too many failed
+    channel lookups. Loops must wait a good while before the next request."""
 
 
 def _require_git_repo(root: Path) -> None:
@@ -3656,7 +3670,7 @@ def ed25519_verify(msg: bytes, sig: bytes, pub: bytes) -> bool:
     return _ed_point_encode(sB) == _ed_point_encode(rhs)
 
 
-# ----- identity + known-peer (TOFU) store -----
+# ----- identity + known-peer (pin) store -----
 
 def _nomnom_config_dir() -> Path:
     base = os.environ.get("XDG_CONFIG_HOME")
@@ -3700,7 +3714,7 @@ def _load_identity() -> dict:
             _atomic_write_text(path, json.dumps(ident))
         except OSError as e:
             # A fresh signing key that never reaches disk means peers will see
-            # a new fingerprint next run and TOFU-reprompt — warn rather than
+            # a new identity next run — warn rather than
             # fail silently. (TUI redirects stderr, so this only shows in CLI.)
             sys.stderr.write(f"warning: could not persist identity: {e}\n")
     return ident
@@ -3867,7 +3881,7 @@ def _set_peer_nickname(needle: str, nickname: str | None) -> tuple[str, str] | N
     return target, nickname or ""
 
 
-# ---------- TOFU helpers ----------
+# ---------- fingerprint helper ----------
 
 
 def _ik_fingerprint(ik_hex: str) -> str:
@@ -3882,24 +3896,14 @@ def _ik_fingerprint(ik_hex: str) -> str:
     return ":".join(d[i:i + 4] for i in range(0, 16, 4))
 
 
-def _tofu_assert_main_thread() -> None:
-    """Refuse to call input() outside the main thread.
-
-    A worker thread reaching `input()` would corrupt curses-owned stdin or
-    block the receive long-poll; better to fail loudly than silently hang.
-    """
-    if threading.current_thread() is not threading.main_thread():
-        raise RuntimeError(
-            "TOFU prompt invoked from non-main thread; pass on_tofu callback",
-        )
-
-
-# ----- feed TOFU (global identity pinning, keyed by Ed25519 sig_pub) -----
+# ----- device pins (keyed by Ed25519 sig_pub) -----
 #
-# Feed posts are signed by the sender's Ed25519 identity key. We pin those
-# identities globally (across all feeds) so the same person stays trusted no
-# matter how many feeds they join. The synthetic peer id is `feed-<sig_pub16>`
-# so v2-pinned identities don't collide with any legacy DH pins still on disk.
+# Posts are signed by the sending device's Ed25519 identity key. A channel is
+# one person's own devices, all of which hold the channel password, so a newly
+# seen device is pinned silently: there is no trust prompt. The pin is a record
+# of which identities this device has seen (`nomnom peers`), and the roster
+# cache is what a post's signing key is checked against. The synthetic peer id
+# is `feed-<sig_pub16>` so these don't collide with any legacy DH pins on disk.
 
 
 def _feed_peer_id(sig_pub_hex: str) -> str:
@@ -3934,79 +3938,38 @@ def _save_feed_pin(sig_pub_hex: str, name: str) -> None:
     _save_known_peers(peers)
 
 
-def _tofu_check_feed_member(
-    card: dict, *, trust_new: bool = False,
-) -> bool:
-    """Run TOFU on a feed member card. Returns True if trusted, False if declined.
-
-    The card looks like {member_id, identity_pubkey, name}. We pin globally by
-    identity_pubkey (sig_pub_hex). On first-ever sighting we either auto-pin
-    (trust_new) or prompt; subsequent feeds where the same identity appears
-    are silent. A mismatch (same person's sig_pub seen with a DIFFERENT
-    fingerprint we already pinned) can't happen since the pin IS keyed by
-    sig_pub — a different sig_pub is a different identity from our POV.
+def _pin_feed_member(card: dict) -> bool:
+    """Pin a channel member's identity if it is new. True iff the card carries
+    an identity at all. The card looks like {member_id, identity_pubkey, name}.
     """
     sig_pub = card.get("identity_pubkey")
     name = card.get("name") or "(no name)"
     if not isinstance(sig_pub, str) or not sig_pub:
         return False
-    if _find_pinned_sig(sig_pub) is not None:
-        return True
-    if trust_new:
+    if _find_pinned_sig(sig_pub) is None:
         _save_feed_pin(sig_pub, name)
-        if not _in_tui():
-            sys.stderr.write(
-                f"audit: TOFU pinned {name!r} (fingerprint "
-                f"{_ik_fingerprint(sig_pub)})\n",
-            )
-        return True
-    # Inside the curses TUI, stdin/stderr are owned by curses (and may be
-    # captured), so input() can't prompt. A handler installed via
-    # `_tui_tofu` renders a modal instead and returns the user's choice.
-    handler = _TUI_TOFU_HANDLER
-    if handler is not None:
-        if handler(card):
-            _save_feed_pin(sig_pub, name)
-            return True
-        return False
-    _tofu_assert_main_thread()
-    sys.stderr.write("\n")
-    sys.stderr.write(f"  first contact with {name!r}.\n")
-    sys.stderr.write(f"    fingerprint: {_ik_fingerprint(sig_pub)}\n")
-    sys.stderr.write(
-        "  verify out-of-band if it matters.\n",
-    )
-    sys.stderr.write("  trust and pin this device? [y/N]: ")
-    sys.stderr.flush()
-    try:
-        ans = input().strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        return False
-    if ans in ("y", "yes"):
-        _save_feed_pin(sig_pub, name)
-        return True
-    return False
+    return True
 
 
 # ---------- feed crypto ----------
 #
 # Feeds v2 transport.
 #
-# The user-facing URL is host/f/<token>. The token is the credential, and
-# every member of the feed derives the same symmetric AEAD key from it. The
-# Worker authenticates per-request signatures the same way (HMAC keyed by the
-# feed_key), so anyone holding the URL can talk to the Worker for that feed
-# but nothing else on the relay.
+# The only credential is the channel password. `_derive_channel` stretches it
+# with scrypt and splits the result into three independent values: a public
+# feed id (the channel's address on the relay), an auth key (registered with
+# the relay at creation; signs every request), and the feed key (never leaves
+# the devices; encrypts and authenticates posts). The relay can check requests
+# but cannot derive the feed key from anything it holds.
 #
 # Sender authenticity comes from a separate Ed25519 signature over each post's
 # transcript: posts unsigned (or signed by a key that doesn't match the
-# claimed member's pinned identity) are dropped.
+# claimed member's identity in the roster) are dropped.
 
 _FEED_MAGIC = b"NMNF\x01"  # 4-byte tag + 1-byte format version
 _FEED_NONCE_LEN = 12
 _FEED_MAC_LEN = 32
 _FEED_HEADER_LEN = len(_FEED_MAGIC) + _FEED_NONCE_LEN + _FEED_MAC_LEN
-_FEED_KEY_SALT = b"nomnom-feed-v1"
 _FEED_ENC_INFO = b"nomnom-feed-enc"
 _FEED_MAC_INFO = b"nomnom-feed-mac"
 _FEED_SIG_DOMAIN = b"nomnom-feed-sig-v1"
@@ -4019,28 +3982,88 @@ def _urlsafe_b64decode_loose(s: str) -> bytes:
     return base64.urlsafe_b64decode(s + "=" * pad)
 
 
-_FEED_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,32}$")
+# --- channel password -> keys ---
+#
+# These constants define every channel's address: changing any of them (or the
+# normalisation below) moves every channel. The web client mirrors them in
+# nomnom-web/src/crypto/channel.ts and the shared fixtures pin both.
+
+_DEFAULT_RELAY_URL = "https://relay.spencerjireh.com"
+_CHANNEL_SALT_PREFIX = b"nomnom-channel-v1|"
+_CHANNEL_SCRYPT_N = 2 ** 16          # ~64 MiB, well under a second natively
+_CHANNEL_SCRYPT_R = 8
+_CHANNEL_SCRYPT_P = 1
+_CHANNEL_SCRYPT_MAXMEM = 128 * 1024 * 1024
+_CHANNEL_ID_INFO = b"nomnom-channel-id"
+_CHANNEL_AUTH_INFO = b"nomnom-auth"
+_CHANNEL_ENC_INFO = b"nomnom-enc-root"
+_CHANNEL_MIN_PASSWORD = 8            # code points, after normalisation
 
 
-def _feed_key_from_token(token: str) -> bytes:
-    """Derive the 32-byte feed key from the URL token.
-
-    Mirrors the Worker's HKDF-SHA256 derivation: salt=`nomnom-feed-v1`,
-    ikm=raw bytes of the URL token, info=the token's string form. Both ends
-    must agree byte-for-byte; the Worker derives the same key on every
-    /feeds/:id/* request to verify signatures.
-    """
-    if not token:
-        raise ValueError("feed token must not be empty")
-    if not _FEED_TOKEN_RE.match(token):
-        raise ValueError(
-            "feed token must be 8-32 url-safe base64 chars",
+def _require_scrypt() -> None:
+    """Channel keys need hashlib.scrypt, which some Python builds lack (notably
+    macOS's /usr/bin/python3, linked against LibreSSL)."""
+    if not hasattr(hashlib, "scrypt"):
+        raise NomnomError(
+            "this Python has no hashlib.scrypt (its OpenSSL is too old), which "
+            "nomnom needs to turn the channel password into keys. run nomnom "
+            "with a Homebrew, python.org or uv-managed Python instead "
+            "(e.g. `uv run nomnom.py ...`).",
         )
-    try:
-        ikm = _urlsafe_b64decode_loose(token)
-    except (binascii.Error, ValueError) as e:
-        raise ValueError(f"feed token is not valid url-safe base64: {e}") from e
-    return _hkdf(salt=_FEED_KEY_SALT, ikm=ikm, info=token.encode("ascii"), length=32)
+
+
+def _canonical_relay_host(url: str) -> str:
+    """The relay's `host[:port]`, lowercased, default port dropped.
+
+    This string salts the password stretch, so it must come out identical on
+    every device (and match the browser's `new URL(url).host`). Consequence:
+    one relay reached under two names is two different sets of channels."""
+    host, port, _, is_https = _relay_split_url(url)
+    host = host.lower()
+    if not host.isascii():
+        raise NomnomError(
+            f"relay host must be plain ASCII (use its punycode form): {host!r}",
+        )
+    if ":" in host:
+        host = f"[{host}]"  # IPv6 literal, as URL.host renders it
+    if port != (443 if is_https else 80):
+        host = f"{host}:{port}"
+    return host
+
+
+def _normalize_password(password: str) -> str:
+    """NFKC-normalise and length-check a channel password. No trimming: the
+    password is exactly what was typed."""
+    norm = unicodedata.normalize("NFKC", password)
+    if len(norm) < _CHANNEL_MIN_PASSWORD:
+        raise NomnomError(
+            f"channel password must be at least {_CHANNEL_MIN_PASSWORD} characters.",
+        )
+    return norm
+
+
+def _derive_channel(password: str, relay_url: str) -> tuple[str, bytes, bytes]:
+    """Turn a channel password into (feed_id, auth_key, feed_key).
+
+    scrypt over the normalised password, salted with the relay host, gives a
+    32-byte root; HKDF with three distinct info strings splits it. `feed_id`
+    is public (it is in every request path). `auth_key` is shared with the
+    relay. `feed_key` is not, and nothing the relay holds leads back to it.
+    """
+    _require_scrypt()
+    norm = _normalize_password(password)
+    salt = _CHANNEL_SALT_PREFIX + _canonical_relay_host(relay_url).encode("ascii")
+    root = hashlib.scrypt(
+        norm.encode("utf-8"), salt=salt,
+        n=_CHANNEL_SCRYPT_N, r=_CHANNEL_SCRYPT_R, p=_CHANNEL_SCRYPT_P,
+        maxmem=_CHANNEL_SCRYPT_MAXMEM, dklen=32,
+    )
+    feed_id = base64.urlsafe_b64encode(
+        _hkdf(salt=b"", ikm=root, info=_CHANNEL_ID_INFO, length=16),
+    ).rstrip(b"=").decode("ascii")
+    auth_key = _hkdf(salt=b"", ikm=root, info=_CHANNEL_AUTH_INFO, length=32)
+    feed_key = _hkdf(salt=b"", ikm=root, info=_CHANNEL_ENC_INFO, length=32)
+    return feed_id, auth_key, feed_key
 
 
 def _feed_subkeys(feed_key: bytes) -> tuple[bytes, bytes]:
@@ -4050,10 +4073,10 @@ def _feed_subkeys(feed_key: bytes) -> tuple[bytes, bytes]:
     return enc, mac
 
 
-def _feed_request_mac(feed_key: bytes, method: str, path: str, ts: int) -> str:
+def _feed_request_mac(auth_key: bytes, method: str, path: str, ts: int) -> str:
     """Compute the per-request signature for /feeds/:id/* endpoints."""
     msg = f"{method}\n{path}\n{ts}".encode("ascii")
-    return hmac.new(feed_key, msg, hashlib.sha256).hexdigest()
+    return hmac.new(auth_key, msg, hashlib.sha256).hexdigest()
 
 
 def _feed_sig_transcript(
@@ -4267,13 +4290,14 @@ def feed_open(
 # ---------- feeds.json local store ----------
 #
 # Local persistence of joined feeds. One small file at ~/.config/nomnom/feeds.json
-# tracks every feed this device has opened or joined: nickname, URL token, the
-# member id this device uses inside the feed, a roster cache (for UI / TOFU
-# prompts), and the highest post seq processed so far (for resume).
+# holds the one channel this device is on: the relay it lives on, the keys
+# derived from the channel password (never the password itself), the member id
+# this device uses inside it, a roster cache, and the highest post seq
+# processed so far (for resume).
 #
 # Schema:
 #   {
-#     "version": 2,
+#     "version": 3,
 #     "default": "<nickname>" | null,
 #     "feeds": [Feed.to_dict(), ...]
 #   }
@@ -4282,33 +4306,40 @@ def feed_open(
 # relay's monotonic `seq` (`last_seq`) and dropped `expires_at`. A v1 file is
 # ignored on load (read as "no channel"): its feed no longer exists on the
 # rewritten relay, and "run `nomnom init` / `nomnom join`" is the right prompt.
+#
+# Version 3 replaced the URL-token credential (`feed_token`, `url`) with keys
+# derived from a channel password (`relay_url`, `auth_key`, `feed_key`). A v2
+# file is ignored the same way: its channel cannot be reached any more.
 
-_FEEDS_CONFIG_SCHEMA = 2
+_FEEDS_CONFIG_SCHEMA = 3
 
 # nomnom has exactly one "channel": a single feed shared across all of a user's
 # own devices. It's stored as the lone entry in feeds.json under this fixed
-# name. The relay keeps it alive while any device uses it and purges it after
-# 30 days of inactivity; posts age out 30 days after creation.
+# name. The relay keeps it, and every post in it, until they are deleted.
 _CHANNEL_NAME = "channel"
 
 
 @dataclass
 class Feed:
-    """A feed this device has joined.
+    """The channel this device is on.
 
-    `feed_id` and `feed_token` are currently the same string — they're kept
-    distinct for forward compatibility if the URL anatomy ever splits the
-    identifier from the credential (e.g. fragment-style URLs).
+    `auth_key` and `feed_key` are hex. They are what the channel password
+    derives to (see `_derive_channel`); the password itself is never stored.
+    `relay_url` is kept whole (scheme and port included) so a local dev relay
+    works, and `allow_private` records the user's opt-in to a private address
+    so a joined device does not need relay.json to keep talking to it.
     """
 
     name: str
     feed_id: str
-    feed_token: str
-    url: str
+    relay_url: str
+    auth_key: str
+    feed_key: str
     joined_at: int
     member_id: str
     members_cache: list[dict] = field(default_factory=list)
     last_seq: int = 0
+    allow_private: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -4318,18 +4349,36 @@ class Feed:
         if not isinstance(d, dict):
             raise ValueError("feed entry is not a JSON object")
         try:
-            return cls(
+            feed = cls(
                 name=str(d["name"]),
                 feed_id=str(d["feed_id"]),
-                feed_token=str(d.get("feed_token", d["feed_id"])),
-                url=str(d["url"]),
+                relay_url=str(d["relay_url"]),
+                auth_key=str(d["auth_key"]),
+                feed_key=str(d["feed_key"]),
                 joined_at=int(d["joined_at"]),
                 member_id=str(d["member_id"]),
                 members_cache=list(d.get("members_cache", [])),
                 last_seq=int(d.get("last_seq", 0)),
+                allow_private=d.get("allow_private") is True,
             )
+            for key in (feed.auth_key, feed.feed_key):
+                if len(bytes.fromhex(key)) != 32:
+                    raise ValueError("key is not 32 bytes of hex")
         except (KeyError, TypeError, ValueError) as e:
             raise ValueError(f"feed entry missing/invalid field: {e}") from e
+        return feed
+
+
+def _feed_ctx(feed: Feed) -> tuple[dict, bytes, bytes]:
+    """(relay, auth_key, feed_key) for talking to `feed`'s channel.
+
+    `relay` is the dict the HTTP helpers take. The two keys do different jobs
+    and must not be swapped: `auth_key` signs requests to the relay, `feed_key`
+    seals and opens posts."""
+    relay: dict = {"url": feed.relay_url}
+    if feed.allow_private:
+        relay["allow_private"] = True
+    return relay, bytes.fromhex(feed.auth_key), bytes.fromhex(feed.feed_key)
 
 
 def _feeds_config_path() -> Path:
@@ -4405,36 +4454,6 @@ def _default_feed(config: dict) -> Feed | None:
     return _find_feed(config, name)
 
 
-def _format_feed_url(host: str, feed_id: str) -> str:
-    """Build the shareable feed URL. Always https://."""
-    if "://" not in host:
-        host = f"https://{host}"
-    return f"{host.rstrip('/')}/f/{feed_id}"
-
-
-def _parse_feed_url(url: str) -> tuple[str, str]:
-    """Split a feed URL into (host, feed_id). Strict: requires /f/<token>."""
-    raw = url.strip()
-    if not raw:
-        raise NomnomError("feed url must not be empty")
-    if raw.startswith("https://"):
-        rest = raw[len("https://"):]
-    elif raw.startswith("http://"):
-        rest = raw[len("http://"):]
-    else:
-        rest = raw
-    if "/f/" not in rest:
-        raise NomnomError("feed url must contain '/f/<token>'")
-    host, _, token = rest.partition("/f/")
-    if not host or "/" in token or not token:
-        raise NomnomError("malformed feed url")
-    if not _FEED_TOKEN_RE.match(token):
-        raise NomnomError(
-            "feed token in url must be 8-32 url-safe base64 chars",
-        )
-    return host, token
-
-
 def _add_or_replace_feed(config: dict, feed: Feed) -> dict:
     """Insert `feed` into config (replacing any existing entry with the same name).
 
@@ -4462,11 +4481,11 @@ def _persist_members_cache(feed: Feed) -> None:
 # ---------- Relay transport ----------
 # nomnom moves files through a Cloudflare Worker the user deploys to their
 # own account. The Worker is a blind board: each feed is an append-only index
-# of ciphertext posts with a monotonic `seq` cursor, kept for 30 days. The CLI
+# of ciphertext posts with a monotonic `seq` cursor, kept until deleted. The CLI
 # long-polls `GET /feeds/:id/slots?since=<seq>&wait=` (the Worker holds the
 # request open for up to 30 seconds until a post lands), then fetches each
-# post body. The relay HMAC secret gates minting; a per-feed key derived from
-# the feed URL signs everything else.
+# post body. The relay HMAC secret gates minting; a per-channel auth key
+# derived from the channel password signs everything else.
 
 _RELAY_AUTH_PREFIX = "NMNM-HMAC-SHA256 "
 _RELAY_MAX_BODY = 256 * 1024 * 1024          # 256 MiB; free tier caps at 100 MiB at edge
@@ -4761,79 +4780,39 @@ def _qs(**params: int) -> str:
 _FEED_AUTH_PREFIX = "NMNM-FEEDKEY-SHA256 "
 
 
-def _feed_relay_dict(host: str) -> dict:
-    """Build a relay-shaped dict for feed-key-signed requests.
-
-    Reuses the connection helpers (_relay_open, _relay_full_path) but skips
-    the HMAC scheme — the URL token IS the credential for /feeds/:id/*.
-    """
-    if "://" not in host:
-        host = f"https://{host}"
-    relay = {"url": host.rstrip("/")}
-    # Honor the configured relay's private-address opt-in when the feed lives on
-    # that same host, so _relay_open's re-check doesn't reject a local dev relay.
-    cfg = _load_relay_config()
-    if cfg and cfg.get("allow_private"):
-        cfg_host = urllib.parse.urlsplit(cfg["url"]).hostname
-        if cfg_host and cfg_host == urllib.parse.urlsplit(relay["url"]).hostname:
-            relay["allow_private"] = True
-    return relay
-
-
-def _feed_auth_headers(feed_key: bytes, method: str, path: str) -> dict[str, str]:
+def _feed_auth_headers(auth_key: bytes, method: str, path: str) -> dict[str, str]:
     """Authorization header for one /feeds/:id/* request.
 
     Same shape as `_relay_hmac_headers` (method + path + unix_ts), keyed by
-    the per-feed key. The Worker re-derives the same key from the URL token
-    and verifies on receipt. Query strings are stripped so the signed path
-    matches the Worker's `url.pathname`.
+    the channel's auth key, which the relay stored when the channel was
+    created. Query strings are stripped so the signed path matches the
+    Worker's `url.pathname`.
     """
     bare_path = path.split("?", 1)[0]
     ts = str(int(time.time()))
     msg = f"{method}\n{bare_path}\n{ts}".encode("utf-8")
-    mac = hmac.new(feed_key, msg, hashlib.sha256).hexdigest()
+    mac = hmac.new(auth_key, msg, hashlib.sha256).hexdigest()
     return {
         "Authorization": f"{_FEED_AUTH_PREFIX}{ts}:{mac}",
         "User-Agent": _RELAY_USER_AGENT,
     }
 
 
-def _feed_request_on(
+def _feed_request(
     relay: dict,
-    feed_key: bytes,
+    auth_key: bytes,
     method: str,
     path: str,
     *,
     body: bytes | None = None,
     content_type: str = "application/octet-stream",
 ) -> tuple[int, bytes]:
-    """One-shot feed-key-signed request against an explicit relay dict.
-
-    `_feed_request` builds that dict from a host via `_feed_relay_dict`, which
-    consults the SAVED relay config for the private-address opt-in. The self-
-    test runs before any config exists (during `relay init`), so it passes the
-    in-flight relay dict here directly."""
+    """One-shot auth-key-signed request against `relay`. Returns (status, body)."""
     full_path = _relay_full_path(relay, path)
-    headers = _feed_auth_headers(feed_key, method, full_path)
+    headers = _feed_auth_headers(auth_key, method, full_path)
     return _http_send(
         relay, method, full_path,
         body=body, headers=headers, content_type=content_type,
-    )
-
-
-def _feed_request(
-    host: str,
-    feed_key: bytes,
-    method: str,
-    path: str,
-    *,
-    body: bytes | None = None,
-    content_type: str = "application/octet-stream",
-) -> tuple[int, bytes]:
-    """One-shot feed-key-signed request. Returns (status, body)."""
-    return _feed_request_on(
-        _feed_relay_dict(host), feed_key, method, path,
-        body=body, content_type=content_type,
     )
 
 
@@ -4859,14 +4838,21 @@ def _raise_feed_error(status: int, body: bytes) -> NoReturn:
             raise NomnomError(
                 "relay rejected feed request (clock skew). sync the system clock.",
             )
-        raise NomnomError(
-            "relay rejected feed-key signature. the feed URL may be wrong or stale.",
+        raise NomnomAuthError(
+            "the relay has no channel for that password. check the password "
+            "(and that this is the right relay), or create the channel with "
+            "`nomnom init`.",
+        )
+    if status == 429:
+        raise NomnomRateLimited(
+            "the relay is throttling this network after too many failed "
+            "channel lookups. wait about 15 minutes and try again.",
         )
     # Malformed ids arrive as 400 (older relays sent 403); both stay specific.
     if status in (400, 403):
         raise NomnomError(f"relay refused feed request: {reason or '(no detail)'}")
     if status == 404:
-        raise NomnomError("feed not found on relay")
+        raise NomnomError("not found on the relay")
     if status == 409:
         raise NomnomError(f"relay returned 409: {reason or '(no detail)'}")
     if status == 413:
@@ -4874,10 +4860,20 @@ def _raise_feed_error(status: int, body: bytes) -> NoReturn:
     raise NomnomError(f"relay returned HTTP {status}: {reason or '(no body)'}")
 
 
-def _relay_mint_feed(relay: dict, *, member_card: dict) -> dict:
-    """POST /feeds — HMAC-gated. Returns {feed_id, created_at}."""
+def _relay_mint_feed(
+    relay: dict, *, feed_id: str, auth_key: bytes, member_card: dict,
+) -> dict:
+    """POST /feeds — HMAC-gated. Returns {feed_id, created_at}.
+
+    The client names the feed and registers the key its requests will be
+    signed with; both come from `_derive_channel`."""
     body = json.dumps(
-        {"member_card": member_card}, separators=(",", ":"),
+        {
+            "feed_id": feed_id,
+            "auth_key": auth_key.hex(),
+            "member_card": member_card,
+        },
+        separators=(",", ":"),
     ).encode("utf-8")
     status, data = _relay_request(
         relay, "POST", "/feeds", body=body,
@@ -4888,19 +4884,24 @@ def _relay_mint_feed(relay: dict, *, member_card: dict) -> dict:
             return json.loads(data)
         except json.JSONDecodeError as e:
             raise NomnomError(f"relay returned bad JSON: {e}") from e
+    if status == 409:
+        raise NomnomError(
+            "a channel with this password already exists on the relay. "
+            "run `nomnom join` to add this device to it.",
+        )
     _raise_relay_error(status, data)
 
 
 def _feed_json(
-    host: str, feed_key: bytes, method: str, path: str,
+    relay: dict, auth_key: bytes, method: str, path: str,
     *, ok: int = 200, body: bytes | None = None,
     content_type: str = "application/octet-stream",
 ) -> dict:
-    """Feed-key request that returns parsed JSON on `ok`, else raises.
+    """Auth-key request that returns parsed JSON on `ok`, else raises.
 
     Folds the parse-or-raise tail repeated across the feed GET/POST endpoints."""
     status, data = _feed_request(
-        host, feed_key, method, path, body=body, content_type=content_type,
+        relay, auth_key, method, path, body=body, content_type=content_type,
     )
     if status == ok:
         try:
@@ -4910,16 +4911,16 @@ def _feed_json(
     _raise_feed_error(status, data)
 
 
-def _relay_get_feed_meta(host: str, feed_id: str, feed_key: bytes) -> dict:
-    return _feed_json(host, feed_key, "GET", f"/feeds/{feed_id}/meta")
+def _relay_get_feed_meta(relay: dict, feed_id: str, auth_key: bytes) -> dict:
+    return _feed_json(relay, auth_key, "GET", f"/feeds/{feed_id}/meta")
 
 
 def _relay_put_member(
-    host: str, feed_id: str, feed_key: bytes, member_id: str, card: dict,
+    relay: dict, feed_id: str, auth_key: bytes, member_id: str, card: dict,
 ) -> None:
     body = json.dumps(card, separators=(",", ":")).encode("utf-8")
     status, data = _feed_request(
-        host, feed_key, "PUT", f"/feeds/{feed_id}/members/{member_id}",
+        relay, auth_key, "PUT", f"/feeds/{feed_id}/members/{member_id}",
         body=body, content_type="application/json",
     )
     if status == 204:
@@ -4928,11 +4929,11 @@ def _relay_put_member(
 
 
 def _relay_delete_member(
-    host: str, feed_id: str, feed_key: bytes, member_id: str,
+    relay: dict, feed_id: str, auth_key: bytes, member_id: str,
 ) -> None:
     try:
         status, data = _feed_request(
-            host, feed_key, "DELETE", f"/feeds/{feed_id}/members/{member_id}",
+            relay, auth_key, "DELETE", f"/feeds/{feed_id}/members/{member_id}",
         )
     except NomnomError:
         return  # leave is best-effort
@@ -4941,18 +4942,18 @@ def _relay_delete_member(
 
 
 def _relay_list_members(
-    host: str, feed_id: str, feed_key: bytes,
+    relay: dict, feed_id: str, auth_key: bytes,
     *, since_ts: int = 0, wait_ms: int = 0,
 ) -> dict:
     return _feed_json(
-        host, feed_key, "GET",
+        relay, auth_key, "GET",
         f"/feeds/{feed_id}/members{_qs(wait=wait_ms, since=since_ts)}",
     )
 
 
-def _relay_close_feed(host: str, feed_id: str, feed_key: bytes) -> None:
+def _relay_close_feed(relay: dict, feed_id: str, auth_key: bytes) -> None:
     status, data = _feed_request(
-        host, feed_key, "DELETE", f"/feeds/{feed_id}",
+        relay, auth_key, "DELETE", f"/feeds/{feed_id}",
     )
     if status in (204, 404):
         return
@@ -4960,14 +4961,14 @@ def _relay_close_feed(host: str, feed_id: str, feed_key: bytes) -> None:
 
 
 def _relay_put_feed_slot(
-    host: str, feed_id: str, feed_key: bytes, slot_id: str, body: bytes,
+    relay: dict, feed_id: str, auth_key: bytes, slot_id: str, body: bytes,
 ) -> None:
     if len(body) > _RELAY_MAX_BODY:
         raise NomnomError(
             f"payload too large for relay: {len(body)} > {_RELAY_MAX_BODY} bytes",
         )
     status, data = _feed_request(
-        host, feed_key, "PUT", f"/feeds/{feed_id}/slots/{slot_id}",
+        relay, auth_key, "PUT", f"/feeds/{feed_id}/slots/{slot_id}",
         body=body,
     )
     if status == 204:
@@ -4976,7 +4977,7 @@ def _relay_put_feed_slot(
 
 
 def _relay_get_feed_slot(
-    host: str, feed_id: str, feed_key: bytes, slot_id: str,
+    relay: dict, feed_id: str, auth_key: bytes, slot_id: str,
 ) -> bytes | None:
     # 200 -> bytes, 404 -> None (slot gone; a permanent, advance-safe outcome).
     # Everything else — a network error or a non-404 status — is a transient
@@ -4986,7 +4987,7 @@ def _relay_get_feed_slot(
     # and permanently drop an unread post.
     try:
         status, data = _feed_request(
-            host, feed_key, "GET", f"/feeds/{feed_id}/slots/{slot_id}",
+            relay, auth_key, "GET", f"/feeds/{feed_id}/slots/{slot_id}",
         )
     except NomnomError as e:
         raise NomnomTransportError(str(e)) from e
@@ -4996,12 +4997,14 @@ def _relay_get_feed_slot(
         return None
     try:
         _raise_feed_error(status, data)
+    except (NomnomAuthError, NomnomRateLimited):
+        raise  # not transient: retrying only digs the throttle deeper
     except NomnomError as e:
         raise NomnomTransportError(str(e)) from e
 
 
 def _relay_list_feed_slots(
-    host: str, feed_id: str, feed_key: bytes,
+    relay: dict, feed_id: str, auth_key: bytes,
     *, since_seq: int = 0, wait_ms: int = 0,
 ) -> list:
     """Posts with seq > since_seq, ascending: [{seq, slot_id, created_at}].
@@ -5009,7 +5012,7 @@ def _relay_list_feed_slots(
     With `wait_ms`, the Worker holds the request open (up to 30 s) until a post
     lands, so an empty list means the wait timed out."""
     parsed = _feed_json(
-        host, feed_key, "GET",
+        relay, auth_key, "GET",
         f"/feeds/{feed_id}/slots{_qs(wait=wait_ms, since=since_seq)}",
     )
     return parsed.get("slots") or []
@@ -5045,9 +5048,10 @@ def _raise_relay_error(status: int, body: bytes) -> NoReturn:
 
 def _relay_self_test(relay: dict) -> tuple[int, str]:
     """End-to-end check: /health, then mint a throwaway feed (proves the HMAC
-    secret), round-trip a 1 KB post through it with the feed key, and delete
-    the feed. Signs feed requests against `relay` directly (not the saved
-    config) so it works during `relay init`, before relay.json exists."""
+    secret), round-trip a 1 KB post through it with the feed's auth key, and
+    delete the feed. Takes `relay` directly (not the saved config) so it works
+    during `relay init`, before relay.json exists. The throwaway feed's id and
+    key are random, not password-derived."""
     if not _relay_health(relay):
         return 1, "relay /health unreachable (URL wrong, or worker not deployed)"
     card = {
@@ -5058,21 +5062,22 @@ def _relay_self_test(relay: dict) -> tuple[int, str]:
     blob = secrets.token_bytes(1024)
     slot = "selftest-" + secrets.token_urlsafe(9)
     start = time.monotonic()
+    feed_id = secrets.token_urlsafe(16)
+    auth_key = secrets.token_bytes(32)
     try:
-        feed_id = str(_relay_mint_feed(relay, member_card=card).get("feed_id") or "")
+        _relay_mint_feed(
+            relay, feed_id=feed_id, auth_key=auth_key, member_card=card,
+        )
     except NomnomError as e:
         return 1, str(e)
-    if not feed_id:
-        return 1, "relay minted a feed without a feed_id"
-    feed_key = _feed_key_from_token(feed_id)
     try:
-        status, data = _feed_request_on(
-            relay, feed_key, "PUT", f"/feeds/{feed_id}/slots/{slot}", body=blob,
+        status, data = _feed_request(
+            relay, auth_key, "PUT", f"/feeds/{feed_id}/slots/{slot}", body=blob,
         )
         if status != 204:
             _raise_feed_error(status, data)
-        status, got = _feed_request_on(
-            relay, feed_key, "GET", f"/feeds/{feed_id}/slots/{slot}",
+        status, got = _feed_request(
+            relay, auth_key, "GET", f"/feeds/{feed_id}/slots/{slot}",
         )
         if status != 200:
             _raise_feed_error(status, got)
@@ -5080,9 +5085,9 @@ def _relay_self_test(relay: dict) -> tuple[int, str]:
         return 1, str(e)
     finally:
         try:
-            _feed_request_on(relay, feed_key, "DELETE", f"/feeds/{feed_id}")
+            _feed_request(relay, auth_key, "DELETE", f"/feeds/{feed_id}")
         except NomnomError:
-            pass  # best-effort cleanup; the relay purges idle feeds anyway
+            pass  # best-effort cleanup; a leftover test feed is one empty row
     if got != blob:
         return 1, "relay round-trip body mismatch (storage wrong?)"
     elapsed_ms = int((time.monotonic() - start) * 1000)
@@ -5098,7 +5103,7 @@ def _the_channel() -> Feed | None:
 def _no_channel_hint() -> str:
     return (
         "no channel yet. run `nomnom init` (first device) or "
-        "`nomnom join <secret>` (other devices)."
+        "`nomnom join` (other devices)."
     )
 
 
@@ -5110,58 +5115,44 @@ def _resolve_target_feed() -> Feed | None:
     return feed
 
 
-def _refresh_roster_with_tofu(
-    feed: Feed, host: str, feed_key: bytes, *, trust_new: bool,
+def _refresh_roster(
+    feed: Feed, relay: dict, auth_key: bytes,
 ) -> list[dict] | None:
-    """Fetch the live roster and prompt TOFU on any newly-seen identities.
+    """Fetch the live roster and silently pin any newly-seen device.
 
     Returns the fresh roster on success, None if the relay errored. Updates
     `feed.members_cache` in place but does NOT persist — the caller decides
     when to write feeds.json.
     """
     try:
-        resp = _relay_list_members(host, feed.feed_id, feed_key)
+        resp = _relay_list_members(relay, feed.feed_id, auth_key)
     except NomnomError as e:
         sys.stderr.write(f"error: {e}\n")
         return None
     roster = resp.get("members") or []
-    known_in_cache = {
-        m.get("identity_pubkey")
-        for m in (feed.members_cache or [])
-        if isinstance(m, dict)
-    }
     for m in roster:
-        if not isinstance(m, dict):
-            continue
-        if m.get("member_id") == feed.member_id:
-            continue
-        sig_pub = m.get("identity_pubkey")
-        if sig_pub in known_in_cache:
-            # Seen locally before; either already pinned or previously declined.
-            continue
-        _tofu_check_feed_member(m, trust_new=trust_new)
+        if isinstance(m, dict) and m.get("member_id") != feed.member_id:
+            _pin_feed_member(m)
     feed.members_cache = roster
     return roster
 
 
 def _feed_send_bytes(
-    target: "Feed", data: bytes, filename: str, *, trust_new: bool = False,
+    target: "Feed", data: bytes, filename: str,
 ) -> list[str]:
     """Encrypt and broadcast `data` into `target`. Returns status lines.
 
-    Refreshes the roster (running TOFU on any newly-seen identities) before
-    sealing, so member counts are accurate and senders are authenticated.
-    Raises NomnomError on oversize input or a relay failure.
+    Refreshes the roster before sealing, so member counts are accurate and new
+    devices are pinned. Raises NomnomError on oversize input or a relay failure.
     """
     if len(data) > _RELAY_MAX_BODY:
         raise NomnomError(
             f"too large for relay ({len(data)} bytes; limit {_RELAY_MAX_BODY}).",
         )
-    feed_key = _feed_key_from_token(target.feed_token)
-    host, _ = _parse_feed_url(target.url)
+    relay, auth_key, feed_key = _feed_ctx(target)
 
-    # Always-fresh roster on send: accurate member counts + TOFU on new identities.
-    roster = _refresh_roster_with_tofu(target, host, feed_key, trust_new=trust_new)
+    # Always-fresh roster on send: accurate member counts, new devices pinned.
+    roster = _refresh_roster(target, relay, auth_key)
     if roster is None:
         raise NomnomError("could not refresh feed roster.")
     others = [m for m in roster if m.get("member_id") != target.member_id]
@@ -5183,7 +5174,7 @@ def _feed_send_bytes(
         body=data,
     )
     slot_id = secrets.token_urlsafe(12)
-    _relay_put_feed_slot(host, target.feed_id, feed_key, slot_id, blob)
+    _relay_put_feed_slot(relay, target.feed_id, auth_key, slot_id, blob)
     # Persist the cache refresh.
     _persist_members_cache(target)
     lines.append(
@@ -5216,7 +5207,7 @@ def _emit_to_feed(data: bytes, filename: str) -> tuple[int, list[str]]:
         return 1, [f"send failed: {e}"]
 
 
-def cmd_send(path: str, *, trust_new: bool = False) -> int:
+def cmd_send(path: str) -> int:
     """Broadcast a file to every other device on your channel."""
     p = Path(path).expanduser()
     if not p.is_file():
@@ -5243,7 +5234,7 @@ def cmd_send(path: str, *, trust_new: bool = False) -> int:
     if target is None:
         return 1
     # NomnomError propagates to the dispatcher, which prints + returns 1.
-    lines = _feed_send_bytes(target, data, p.name, trust_new=trust_new)
+    lines = _feed_send_bytes(target, data, p.name)
     for ln in lines:
         sys.stderr.write(ln + "\n")
     return 0
@@ -5258,7 +5249,7 @@ def _safe_filename(name: str) -> str:
 
 
 def _receive_one_post(
-    *, feed: Feed, host: str, feed_key: bytes, slot_id: str,
+    *, feed: Feed, relay: dict, auth_key: bytes, feed_key: bytes, slot_id: str,
 ) -> tuple[str, int, str, str] | None:
     """Fetch and verify a single post. Returns (filename, bytes, sender_name, out_path).
 
@@ -5266,7 +5257,7 @@ def _receive_one_post(
     is this device's own broadcast (nothing to write back). Raises
     NomnomError on tamper / signature failure / unknown sender.
     """
-    raw = _relay_get_feed_slot(host, feed.feed_id, feed_key, slot_id)
+    raw = _relay_get_feed_slot(relay, feed.feed_id, auth_key, slot_id)
     if raw is None:
         return None
     # Resolve sender from cached roster first; refresh if missing.
@@ -5299,7 +5290,7 @@ def _receive_one_post(
 
 
 def _receive_and_report(
-    *, feed: Feed, host: str, feed_key: bytes, slot_id: str,
+    *, feed: Feed, relay: dict, auth_key: bytes, feed_key: bytes, slot_id: str,
 ) -> bool:
     """Fetch/verify/write one post and narrate to stderr. True iff a file landed.
 
@@ -5312,9 +5303,10 @@ def _receive_and_report(
     """
     try:
         res = _receive_one_post(
-            feed=feed, host=host, feed_key=feed_key, slot_id=slot_id,
+            feed=feed, relay=relay, auth_key=auth_key, feed_key=feed_key,
+            slot_id=slot_id,
         )
-    except NomnomTransportError:
+    except (NomnomTransportError, NomnomAuthError, NomnomRateLimited):
         raise
     except NomnomError as e:
         sys.stderr.write(f"warning: {e}\n")
@@ -5329,11 +5321,9 @@ def _receive_and_report(
     return True
 
 
-def _receive_refresh_roster(
-    feed: Feed, host: str, feed_key: bytes, trust_new: bool,
-) -> None:
-    """Refresh the roster (running TOFU prompts) and persist it onto `feed`."""
-    roster = _refresh_roster_with_tofu(feed, host, feed_key, trust_new=trust_new)
+def _receive_refresh_roster(feed: Feed, relay: dict, auth_key: bytes) -> None:
+    """Refresh the roster (pinning new devices) and persist it onto `feed`."""
+    roster = _refresh_roster(feed, relay, auth_key)
     if roster is not None:
         _persist_members_cache(feed)
 
@@ -5359,7 +5349,7 @@ def _receive_persist_seq(feed: Feed, last_seq: int) -> None:
         _save_feeds_config(cfg)
 
 
-def cmd_receive(*, once: bool = False, trust_new: bool = False) -> int:
+def cmd_receive(*, once: bool = False) -> int:
     """Watch your channel for new files; write each to cwd.
 
     Long-polls the relay's post index from the persisted `seq` cursor (the
@@ -5370,8 +5360,7 @@ def cmd_receive(*, once: bool = False, trust_new: bool = False) -> int:
     target = _resolve_target_feed()
     if target is None:
         return 1
-    feed_key = _feed_key_from_token(target.feed_token)
-    host, _ = _parse_feed_url(target.url)
+    relay, auth_key, feed_key = _feed_ctx(target)
 
     received_any = False
     if not once:
@@ -5380,13 +5369,12 @@ def cmd_receive(*, once: bool = False, trust_new: bool = False) -> int:
 
     last_seq = target.last_seq
     while True:
-        # Roster refresh + TOFU prompts before each slot long-poll. Up to a
-        # 30s lag between a new member joining and the prompt firing, but
-        # interleaving keeps the I/O on a single thread.
-        _receive_refresh_roster(target, host, feed_key, trust_new)
+        # Roster refresh before each slot long-poll, so a device that joined
+        # since the last one is known by the time its post is checked.
+        _receive_refresh_roster(target, relay, auth_key)
         try:
             slots = _relay_list_feed_slots(
-                host, target.feed_id, feed_key,
+                relay, target.feed_id, auth_key,
                 since_seq=last_seq, wait_ms=_RELAY_DEFAULT_WAIT_MS,
             )
         except KeyboardInterrupt:
@@ -5403,7 +5391,8 @@ def cmd_receive(*, once: bool = False, trust_new: bool = False) -> int:
         for seq, slot_id in _new_posts(slots, last_seq):
             try:
                 landed = _receive_and_report(
-                    feed=target, host=host, feed_key=feed_key, slot_id=slot_id,
+                    feed=target, relay=relay, auth_key=auth_key,
+                    feed_key=feed_key, slot_id=slot_id,
                 )
             except NomnomTransportError as e:
                 # Transport hiccup fetching this slot — leave the cursor put and
@@ -5453,7 +5442,7 @@ def _ensure_relay_configured(*, interactive: bool = True) -> dict | None:
     cfg = _load_relay_config()
     if cfg is not None:
         return cfg
-    hint = "run `nomnom init` (first device) or `nomnom join <secret>` (other devices)"
+    hint = "run `nomnom init` (first device) or `nomnom join` (other devices)"
     if not interactive or _in_tui():
         raise NomnomError(f"no relay configured. {hint}.")
     if not sys.stdin.isatty():
@@ -5532,18 +5521,98 @@ def _cmd_relay_init(args) -> int:
     return 0 if cfg is not None else 1
 
 
+def _read_password(args, *, confirm: bool) -> str:
+    """Get the channel password without it touching shell history or argv.
+
+    Order: `--password-stdin` (first line of stdin), then $NOMNOM_PASSWORD,
+    then a no-echo prompt. `confirm` asks twice at the prompt: when creating a
+    channel a typo would make one nobody can join."""
+    if getattr(args, "password_stdin", False):
+        line = sys.stdin.readline()
+        return line[:-1] if line.endswith("\n") else line
+    env = os.environ.get("NOMNOM_PASSWORD")
+    if env:
+        return env
+    if not sys.stdin.isatty():
+        raise NomnomError(
+            "no channel password given. pass --password-stdin, set "
+            "NOMNOM_PASSWORD, or run interactively.",
+        )
+    try:
+        password = getpass.getpass("channel password: ")
+        if confirm and getpass.getpass("again, to confirm: ") != password:
+            raise NomnomError("the two passwords did not match.")
+    except (EOFError, KeyboardInterrupt):
+        sys.stderr.write("\n")
+        raise NomnomError("cancelled.") from None
+    return password
+
+
+def _relay_for_join(relay_url: str | None, allow_private: bool) -> dict:
+    """Which relay a joining device talks to: `--relay`, else the configured
+    relay.json, else the built-in default. No relay secret is involved; only
+    the URL (and the private-address opt-in) matter here."""
+    cfg = _load_relay_config()
+    if relay_url:
+        url = relay_url.strip().rstrip("/")
+        if not url.startswith(("http://", "https://")):
+            url = "https://" + url
+    elif cfg is not None:
+        url = cfg["url"]
+    else:
+        url = _DEFAULT_RELAY_URL
+    relay: dict = {"url": url}
+    if allow_private or (
+        cfg is not None and cfg["url"] == url and cfg.get("allow_private")
+    ):
+        relay["allow_private"] = True
+    _relay_split_url(url)  # validate shape before anything is derived from it
+    return relay
+
+
+def _store_channel(
+    relay: dict, feed_id: str, auth_key: bytes, feed_key: bytes,
+    *, member_id: str, joined_at: int, members: list[dict],
+) -> "Feed":
+    """Make `feed_id` this device's one channel, replacing any other."""
+    feed = Feed(
+        name=_CHANNEL_NAME,
+        feed_id=feed_id,
+        relay_url=relay["url"],
+        auth_key=auth_key.hex(),
+        feed_key=feed_key.hex(),
+        joined_at=joined_at,
+        member_id=member_id,
+        members_cache=members,
+        allow_private=bool(relay.get("allow_private")),
+    )
+    cfg = _load_feeds_config()
+    cfg["feeds"] = [feed]
+    cfg["default"] = _CHANNEL_NAME
+    _save_feeds_config(cfg)
+    return feed
+
+
+def _join_hint(relay_url: str) -> str:
+    """How another device joins: just `nomnom join`, plus `--relay` when the
+    channel is not on the built-in default relay (the relay's host is part of
+    what the password is stretched with, so it has to match)."""
+    if relay_url.rstrip("/") == _DEFAULT_RELAY_URL:
+        return "`nomnom join`"
+    return f"`nomnom join --relay {relay_url}`"
+
+
 def cmd_init(args) -> int:
     """Set up the relay (first device) and create your one permanent channel.
 
     Run once, on the device that owns the relay. Configures relay.json if it's
-    missing, mints a single long-lived feed (the "channel"), stores it, and
-    prints the channel secret to paste on your other devices via `nomnom join`.
+    missing, asks for a channel password, and creates the channel that password
+    names. Every other device then needs only the password (`nomnom join`).
     """
     if _the_channel() is not None:
         sys.stderr.write(
             "error: a channel already exists on this device. run "
-            "`nomnom channel` to show its secret, or `nomnom reset` to "
-            "start over.\n",
+            "`nomnom channel` to see it, or `nomnom reset` to start over.\n",
         )
         return 1
 
@@ -5562,6 +5631,10 @@ def cmd_init(args) -> int:
         if relay is None:
             return 1
 
+    # NomnomError propagates to the dispatcher, which prints + returns 1.
+    password = _read_password(args, confirm=True)
+    feed_id, auth_key, feed_key = _derive_channel(password, relay["url"])
+
     ident = _load_identity()
     member_id = secrets.token_hex(16)
     card = {
@@ -5569,41 +5642,19 @@ def cmd_init(args) -> int:
         "identity_pubkey": ident["sig_pub"],
         "name": ident["name"],
     }
-    # NomnomError propagates to the dispatcher, which prints + returns 1.
-    result = _relay_mint_feed(relay, member_card=card)
-
-    feed_id = str(result.get("feed_id") or "")
-    if not feed_id:
-        sys.stderr.write("error: relay did not return a feed_id.\n")
-        return 1
+    result = _relay_mint_feed(
+        relay, feed_id=feed_id, auth_key=auth_key, member_card=card,
+    )
     created_at = int(result.get("created_at") or time.time())
-    host = _relay_split_url(relay["url"])[0]
-    feed = Feed(
-        name=_CHANNEL_NAME,
-        feed_id=feed_id,
-        feed_token=feed_id,
-        url=_format_feed_url(host, feed_id),
-        joined_at=created_at,
-        member_id=member_id,
-        members_cache=[
-            {
-                "member_id": member_id,
-                "identity_pubkey": ident["sig_pub"],
-                "name": ident["name"],
-                "joined_at": created_at,
-            },
-        ],
+    _store_channel(
+        relay, feed_id, auth_key, feed_key,
+        member_id=member_id, joined_at=created_at,
+        members=[{**card, "joined_at": created_at}],
     )
-    cfg = _load_feeds_config()
-    cfg["feeds"] = [feed]
-    cfg["default"] = _CHANNEL_NAME
-    _save_feeds_config(cfg)
-
     sys.stderr.write(
-        "channel created. paste this secret on your other devices "
-        "(`nomnom join <secret>`):\n",
+        "channel created. on your other devices, run "
+        f"{_join_hint(relay['url'])} and enter the same password.\n",
     )
-    print(feed.url)
     return 0
 
 
@@ -5613,24 +5664,30 @@ def _refresh_channel_roster(feed: Feed) -> list[dict]:
     Shared by `cmd_channel` and the TUI ChannelScreen so both cache identically
     (mirrors the CLI/TUI parity goal of `_join_channel`). Raises NomnomError on
     relay failure."""
-    feed_key = _feed_key_from_token(feed.feed_token)
-    host, _ = _parse_feed_url(feed.url)
-    members = _relay_list_members(host, feed.feed_id, feed_key).get("members") or []
+    relay, auth_key, _ = _feed_ctx(feed)
+    members = _relay_list_members(relay, feed.feed_id, auth_key).get("members") or []
+    for m in members:
+        if isinstance(m, dict) and m.get("member_id") != feed.member_id:
+            _pin_feed_member(m)
     feed.members_cache = members
     _persist_members_cache(feed)
     return members
 
 
 def cmd_channel(_args) -> int:
-    """Show your channel secret (to add devices) and the device roster."""
+    """Show where your channel lives and which devices are on it.
+
+    There is no secret to print: the channel is its password, which is not
+    stored. To add a device, run `nomnom join` there and type the password."""
     feed = _the_channel()
     if feed is None:
         sys.stderr.write(f"error: {_no_channel_hint()}\n")
         return 1
+    print(f"relay: {feed.relay_url}")
     sys.stderr.write(
-        "channel secret (paste on another device with `nomnom join`):\n",
+        f"to add a device, run {_join_hint(feed.relay_url)} on it and enter "
+        "your channel password.\n",
     )
-    print(feed.url)
     try:
         members = _refresh_channel_roster(feed)
     except NomnomError as e:
@@ -5647,18 +5704,21 @@ def cmd_channel(_args) -> int:
     return 0
 
 
-def _join_channel(secret: str) -> "Feed":
-    """Add this device to the channel named by `secret` (a feed URL).
+def _join_channel(
+    password: str, relay_url: str | None = None, *, allow_private: bool = False,
+) -> "Feed":
+    """Add this device to the channel `password` names on the relay.
 
     Performs the relay handshake, replaces any channel already stored on this
     device, persists feeds.json, and returns the stored Feed. Raises
-    NomnomError on a malformed secret or a relay failure. Shared by `cmd_join`
-    (CLI) and the TUI ChannelScreen so both behave identically.
+    NomnomError on a bad password or a relay failure (a wrong password and a
+    channel that does not exist are the same answer from the relay). Shared by
+    `cmd_join` (CLI) and the TUI ChannelScreen so both behave identically.
     """
-    host, feed_id = _parse_feed_url(secret)
-    feed_key = _feed_key_from_token(feed_id)
-    # Probe the channel exists + the secret is correct before publishing.
-    _relay_get_feed_meta(host, feed_id, feed_key)  # 404s here if the URL is wrong
+    relay = _relay_for_join(relay_url, allow_private)
+    feed_id, auth_key, feed_key = _derive_channel(password, relay["url"])
+    # Probe before publishing a member card: a wrong password stops here.
+    _relay_get_feed_meta(relay, feed_id, auth_key)
     ident = _load_identity()
     member_id = secrets.token_hex(16)
     card = {
@@ -5666,33 +5726,30 @@ def _join_channel(secret: str) -> "Feed":
         "identity_pubkey": ident["sig_pub"],
         "name": ident["name"],
     }
-    _relay_put_member(host, feed_id, feed_key, member_id, card)
-    roster = _relay_list_members(host, feed_id, feed_key)
-    feed = Feed(
-        name=_CHANNEL_NAME,
-        feed_id=feed_id,
-        feed_token=feed_id,
-        url=_format_feed_url(host, feed_id),
-        joined_at=int(time.time()),
-        member_id=member_id,
-        members_cache=list(roster.get("members") or []),
+    _relay_put_member(relay, feed_id, auth_key, member_id, card)
+    roster = list(_relay_list_members(relay, feed_id, auth_key).get("members") or [])
+    for m in roster:
+        if isinstance(m, dict) and m.get("member_id") != member_id:
+            _pin_feed_member(m)
+    return _store_channel(
+        relay, feed_id, auth_key, feed_key,
+        member_id=member_id, joined_at=int(time.time()), members=roster,
     )
-    cfg = _load_feeds_config()
-    cfg["feeds"] = [feed]
-    cfg["default"] = _CHANNEL_NAME
-    _save_feeds_config(cfg)
-    return feed
 
 
 def cmd_join(args) -> int:
-    """Add this device to your channel by pasting its secret.
+    """Add this device to your channel with its password.
 
-    Doesn't require relay.json — the channel secret (the feed URL) is the
-    credential for /feeds/:id/* endpoints. Replaces any channel already
-    configured on this device, so re-pairing is just running this again.
+    Needs nothing but the password: no relay secret, nothing to paste.
+    Replaces any channel already configured on this device, so re-pairing is
+    just running this again.
     """
     # NomnomError propagates to the dispatcher, which prints + returns 1.
-    feed = _join_channel(args.secret)
+    password = _read_password(args, confirm=False)
+    feed = _join_channel(
+        password, getattr(args, "relay", None),
+        allow_private=getattr(args, "allow_private", False),
+    )
     sys.stderr.write(
         f"joined the channel ({len(feed.members_cache)} device(s)).\n",
     )
@@ -5785,9 +5842,9 @@ def cmd_reset(_args) -> int:
     sys.stderr.write(
         f"about to delete {target} and {len(entries)} entries "
         f"({', '.join(entries)}).\n"
-        f"this wipes identity, pinned identities, joined feeds, and relay "
-        f"config. identity rotation invalidates every remote pin; rejoining "
-        f"feeds requires a fresh URL from another member.\n",
+        f"this wipes identity, pinned identities, the channel, and relay "
+        f"config. your channel itself is untouched: rejoin it with "
+        f"`nomnom join` and its password.\n",
     )
     try:
         ans = input("proceed? [y/N]: ").strip().lower()
@@ -5829,7 +5886,7 @@ def _cmd_peers_list(_args) -> int:
             continue
         name = rec.get("name") or "?"
         nickname = rec.get("nickname") or ""
-        fp = _ik_fingerprint(rec.get("ik_pub", ""))
+        fp = _ik_fingerprint(rec.get("sig_pub") or rec.get("ik_pub", ""))
         last = rec.get("last_transfer")
         last_str = (
             datetime.fromtimestamp(int(last)).strftime("%Y-%m-%d %H:%M")
@@ -5879,7 +5936,7 @@ def _cmd_peers_fingerprint(args) -> int:
         sys.stderr.write(f"error: peer {args.peer!r} is ambiguous.\n")
         return 1
     _pid, rec = matches[0]
-    print(_ik_fingerprint(rec.get("ik_pub", "")))
+    print(_ik_fingerprint(rec.get("sig_pub") or rec.get("ik_pub", "")))
     return 0
 
 
@@ -5928,12 +5985,6 @@ def show_help_modal(stdscr, lines: list[str]) -> None:  # pragma: no cover
 
 _TUI_ACTIVE = False
 
-# When set (inside the curses TUI), `_tofu_check_feed_member` calls this
-# instead of input() to prompt for first-contact trust. Installed via
-# `_tui_tofu`; takes a member card dict and returns True to pin.
-_TUI_TOFU_HANDLER = None
-
-
 def _in_tui() -> bool:
     """True while the curses TUI (the picker loop or a Screen) owns the terminal.
 
@@ -5941,39 +5992,6 @@ def _in_tui() -> bool:
     branch on this to avoid corrupting the curses display.
     """
     return _TUI_ACTIVE
-
-
-@contextlib.contextmanager
-def _tui_tofu(stdscr):  # pragma: no cover - curses I/O
-    """Install a curses TOFU prompt for the duration of a feed operation.
-
-    Feed send/receive may surface a first-contact prompt; inside curses that
-    must be a modal, not input(). Restores the previous handler on exit so
-    nesting is safe.
-    """
-    global _TUI_TOFU_HANDLER
-    prev = _TUI_TOFU_HANDLER
-    _TUI_TOFU_HANDLER = lambda card: _tofu_modal(stdscr, card)
-    try:
-        yield
-    finally:
-        _TUI_TOFU_HANDLER = prev
-
-
-def _tofu_modal(stdscr, card: dict) -> bool:  # pragma: no cover - curses I/O
-    """Blocking y/N modal for a first-contact feed identity. Returns True to pin."""
-    name = card.get("name") or "(no name)"
-    fp = _ik_fingerprint(card.get("identity_pubkey") or "")
-    body = [
-        " first contact ".center(40, "─"),
-        f" {name}",
-        f"   fingerprint: {fp}",
-        " verify out-of-band if it matters.",
-        "─" * 40,
-        " trust and pin this device?  [y/N] ",
-    ]
-    _draw_overlay(stdscr, body, min_w=40)
-    return _modal_yn(stdscr, default=False)
 
 
 def _drive_screens(stdscr, initial: Screen) -> None:  # pragma: no cover - curses I/O
@@ -6019,7 +6037,7 @@ _MORE_VERBS: tuple[str, ...] = ("Receive", "Channel", "Rebuild", "Extensions")
 
 _MORE_DESCS: dict[str, str] = {
     "Receive":    "Watch your channel for incoming files",
-    "Channel":    "Show the channel secret + devices; add this device",
+    "Channel":    "Show the channel relay + devices; add this device",
     "Rebuild":    "Reconstruct a file tree from a bundle .txt",
     "Extensions": "Edit the text/binary/name/secret lists",
 }
@@ -6089,8 +6107,7 @@ def _emit_picker_result(stdscr, result: PickResult, root: Path):
     failure, `banner` = a one-line notice for the next picker render.
 
     stdout/stderr are redirected so the handlers' progress prints don't
-    corrupt the display; `_tui_tofu` hosts any first-contact SEND prompt as a
-    modal since those streams can't host `input()`."""
+    corrupt the display."""
     repo_name = root.name
     if result.verb == Verb.BUNDLE and not result.selected:
         return [], "", "no files selected."
@@ -6101,8 +6118,7 @@ def _emit_picker_result(stdscr, result: PickResult, root: Path):
     err_buf = io.StringIO()
     rc = 0
     try:
-        with _tui_tofu(stdscr), \
-             contextlib.redirect_stdout(out_buf), \
+        with contextlib.redirect_stdout(out_buf), \
              contextlib.redirect_stderr(err_buf):
             if result.verb == Verb.BUNDLE:
                 rc, lines = _emit_bundle(
@@ -6186,11 +6202,10 @@ class ReceiveScreen(Screen):
 
     A background daemon thread runs the relay's 30 s long-poll and drops each
     batch of new posts on a queue; `on_idle` (the curses thread) drains the
-    queue and does the fetch/verify/write — keeping all curses + TOFU work on
-    the main thread. The worker waits for `_drained` before re-listing so the
+    queue and does the fetch/verify/write — keeping all curses work on the
+    main thread. The worker waits for `_drained` before re-listing so the
     cursor it polls from is the one the main thread has advanced to. Keys stay
-    responsive; Esc/q stops. First-contact prompts surface as a modal via
-    `_tui_tofu`.
+    responsive; Esc/q stops.
     """
 
     title = "Receive"
@@ -6200,13 +6215,15 @@ class ReceiveScreen(Screen):
     ]
     _TICK_MS = 250    # curses getch timeout: drain the queue, redraw
     _RETRY_S = 2.0    # worker backoff after a relay error
+    _THROTTLED_S = 60.0  # worker backoff when the relay says rate-limited
 
     def __init__(self) -> None:
         self.received: list[str] = []
         self.status = ""
         self.error = ""
         self.feed = _the_channel()
-        self.host = ""
+        self.relay: dict = {}
+        self.auth_key = b""
         self.feed_key = b""
         self.last_seq = 0
         self._queue: "queue.Queue" = queue.Queue()
@@ -6216,13 +6233,7 @@ class ReceiveScreen(Screen):
         if self.feed is None:
             self.error = _no_channel_hint()
             return
-        try:
-            self.feed_key = _feed_key_from_token(self.feed.feed_token)
-            self.host, _ = _parse_feed_url(self.feed.url)
-        except NomnomError as e:
-            self.error = str(e)
-            self.feed = None
-            return
+        self.relay, self.auth_key, self.feed_key = _feed_ctx(self.feed)
         self.last_seq = self.feed.last_seq
         self.status = "watching your channel..."
 
@@ -6275,13 +6286,23 @@ class ReceiveScreen(Screen):
 
     def _poll_worker(self) -> None:  # pragma: no cover - background thread/IO
         """Long-poll the post index onto the queue. Network I/O only — all
-        curses/TOFU/decrypt work stays on the main (curses) thread."""
+        curses/decrypt work stays on the main (curses) thread."""
         while not self._stop.is_set():
             try:
                 slots = _relay_list_feed_slots(
-                    self.host, self.feed.feed_id, self.feed_key,
+                    self.relay, self.feed.feed_id, self.auth_key,
                     since_seq=self.last_seq, wait_ms=_RELAY_DEFAULT_WAIT_MS,
                 )
+            except NomnomAuthError as e:
+                # The channel is gone or the keys are wrong. Asking again
+                # cannot help and each try is counted against this network.
+                self._queue.put(("error", str(e)))
+                return
+            except NomnomRateLimited as e:
+                self._queue.put(("error", str(e)))
+                if self._stop.wait(self._THROTTLED_S):
+                    return
+                continue
             except NomnomError as e:
                 self._queue.put(("error", str(e)))
                 if self._stop.wait(self._RETRY_S):
@@ -6304,23 +6325,21 @@ class ReceiveScreen(Screen):
             self._thread.start()
 
     def _handle_slot(self, slot_id: str) -> bool:  # pragma: no cover - curses I/O
-        """Fetch/verify/write one slot. Caller wraps this in `_tui_tofu` +
-        redirect_stderr so prompts modal correctly and narration stays off-screen.
+        """Fetch/verify/write one slot. Caller wraps this in redirect_stderr
+        so narration stays off-screen.
 
         False only on a transient fetch failure (NomnomTransportError): the
         caller then leaves the cursor put so the post is re-listed. Anything
         else — landed, own post, or a permanent rejection — is advance-safe."""
         # Updates self.feed.members_cache in place (TUI intentionally doesn't
         # persist per-slot; ReceiveScreen persists the cursor separately).
-        _refresh_roster_with_tofu(
-            self.feed, self.host, self.feed_key, trust_new=False,
-        )
+        _refresh_roster(self.feed, self.relay, self.auth_key)
         try:
             res = _receive_one_post(
-                feed=self.feed, host=self.host,
+                feed=self.feed, relay=self.relay, auth_key=self.auth_key,
                 feed_key=self.feed_key, slot_id=slot_id,
             )
-        except NomnomTransportError as e:
+        except (NomnomTransportError, NomnomAuthError, NomnomRateLimited) as e:
             self.status = f"relay error: {e} (retrying)"
             return False
         except (NomnomError, OSError) as e:
@@ -6351,9 +6370,9 @@ class ReceiveScreen(Screen):
         if not items:
             return ScreenAction.CONTINUE
         # Redirect stderr: the feed helpers narrate to it, which would corrupt
-        # curses. The TOFU modal draws via curses directly, so it's unaffected.
+        # curses.
         err_buf = io.StringIO()
-        with _tui_tofu(stdscr), contextlib.redirect_stderr(err_buf):
+        with contextlib.redirect_stderr(err_buf):
             for kind, payload in items:
                 if kind == "error":
                     self.status = f"relay error: {payload}"
@@ -6758,19 +6777,18 @@ class ExtensionsScreen(Screen):
 
 
 class ChannelScreen(Screen):
-    """Show the channel secret + devices, and pair this device from the TUI.
+    """Show the channel's relay + devices, and pair this device from the TUI.
 
-    Closes the old bootstrap gap: when no channel exists, the screen opens
-    straight into 'join' mode so a freshly-installed device can paste its
-    secret without dropping to the shell. With a channel configured it shows
-    the secret to copy, the device roster, and a re-pair / leave action.
+    When no channel exists, the screen opens straight into 'join' mode so a
+    freshly-installed device can type the channel password without dropping
+    to the shell. With a channel configured it shows the relay, the device
+    roster, and a re-pair / leave action.
     """
 
     title = "Channel"
     help_lines = [
-        "c            copy the channel secret",
         "r            refresh the device list from the relay",
-        "j            paste a secret to add (re-pair) this device",
+        "j            type the channel password to (re-)pair this device",
         "l            leave the channel on this device",
         "esc / q      back to the picker",
     ]
@@ -6780,7 +6798,7 @@ class ChannelScreen(Screen):
         self.error = ""
         self.message = ""
         self.buf = ""
-        # No channel yet → go straight to paste-a-secret so the TUI can
+        # No channel yet → go straight to the password prompt so the TUI can
         # bootstrap a new device on its own.
         self.mode = "view" if self.feed is not None else "join"
         self.devices: list[dict] = (
@@ -6816,9 +6834,9 @@ class ChannelScreen(Screen):
             except curses.error:
                 pass
         footer = (
-            "enter:add  esc:cancel"
+            "enter:join  esc:cancel"
             if self.mode == "join"
-            else "c:copy  r:refresh  j:re-pair  l:leave  esc/q:back"
+            else "r:refresh  j:re-pair  l:leave  esc/q:back"
         )
         try:
             stdscr.addstr(h - 1, 0, footer[: max(1, w - 1)], theme["dim"])
@@ -6826,18 +6844,21 @@ class ChannelScreen(Screen):
             pass
 
     def _render_join(self, stdscr, theme, h, w):  # pragma: no cover
-        prompt = "paste your channel secret, then Enter:"
+        prompt = "type your channel password, then Enter:"
+        masked = "*" * len(self.buf)
         try:
             stdscr.addstr(2, 2, prompt[: max(1, w - 4)], theme["dim"])
-            stdscr.addstr(4, 2, self.buf[-(w - 4):][: max(1, w - 4)], 0)
+            stdscr.addstr(4, 2, masked[-(w - 4):][: max(1, w - 4)], 0)
         except curses.error:
             pass
 
     def _render_view(self, stdscr, theme, h, w):  # pragma: no cover
         try:
-            stdscr.addstr(2, 2, "secret (paste on another device):"[: w - 4],
+            stdscr.addstr(2, 2, "relay (add a device with `nomnom join`):"[: w - 4],
                           theme["dim"])
-            stdscr.addstr(3, 2, (self.feed.url if self.feed else "")[: w - 4], 0)
+            stdscr.addstr(
+                3, 2, (self.feed.relay_url if self.feed else "")[: w - 4], 0,
+            )
             stdscr.addstr(5, 2, f"devices ({len(self.devices)}):"[: w - 4], 0)
         except curses.error:
             pass
@@ -6865,12 +6886,12 @@ class ChannelScreen(Screen):
                 return ScreenAction.CONTINUE
             return ScreenAction.BACK
         if ch in (10, 13):  # Enter submits
-            secret = self.buf.strip()
+            password = self.buf  # verbatim: a password is not trimmed
             self.buf = ""
-            if not secret:
+            if not password:
                 return ScreenAction.CONTINUE
             try:
-                self.feed = _join_channel(secret)
+                self.feed = _join_channel(password)
             except NomnomError as e:
                 self.error = str(e)
                 return ScreenAction.CONTINUE
@@ -6883,6 +6904,8 @@ class ChannelScreen(Screen):
             self.buf = self.buf[:-1]
             return ScreenAction.CONTINUE
         if 32 <= ch < 127:
+            # ASCII only: curses hands over other input a byte at a time. A
+            # password with other characters goes through `nomnom join`.
             self.buf += chr(ch)
         return ScreenAction.CONTINUE
 
@@ -6896,11 +6919,6 @@ class ChannelScreen(Screen):
             self.buf = ""
             self.message = ""
             self.error = ""
-        elif ch == ord("c") and self.feed is not None:
-            if copy_to_clipboard(self.feed.url):
-                self.message = "secret copied to clipboard"
-            else:
-                self.message = "no clipboard tool (pbcopy/wl-copy/xclip)"
         elif ch == ord("r") and self.feed is not None:
             try:
                 self.devices = _refresh_channel_roster(self.feed)
@@ -6910,10 +6928,9 @@ class ChannelScreen(Screen):
                 self.error = str(e)
         elif ch == ord("l") and self.feed is not None:
             try:
-                feed_key = _feed_key_from_token(self.feed.feed_token)
-                host, _ = _parse_feed_url(self.feed.url)
+                relay, auth_key, _ = _feed_ctx(self.feed)
                 _relay_delete_member(
-                    host, self.feed.feed_id, feed_key, self.feed.member_id,
+                    relay, self.feed.feed_id, auth_key, self.feed.member_id,
                 )
             except NomnomError as e:
                 self.error = str(e)
@@ -6924,7 +6941,7 @@ class ChannelScreen(Screen):
             _save_feeds_config(cfg)
             self.feed = None
             self.devices = []
-            self.message = "left the channel; paste a secret to re-pair"
+            self.message = "left the channel; type its password to re-pair"
             self.mode = "join"
         return ScreenAction.CONTINUE
 
@@ -7321,13 +7338,6 @@ def _build_send_parser() -> argparse.ArgumentParser:
         ),
     )
     sub.add_argument("file", help="Path to the file to send.")
-    sub.add_argument(
-        "--trust-new", action="store_true",
-        help=(
-            "Auto-accept TOFU prompts on first sight of a device's identity. "
-            "Scriptable but loses the explicit gate."
-        ),
-    )
     return sub
 
 
@@ -7347,13 +7357,6 @@ def _build_receive_parser() -> argparse.ArgumentParser:
             "default is to keep listening for subsequent transfers."
         ),
     )
-    sub.add_argument(
-        "--trust-new", action="store_true",
-        help=(
-            "Auto-accept TOFU prompts on first sight of a device's identity. "
-            "Scriptable but loses the explicit gate."
-        ),
-    )
     return sub
 
 
@@ -7362,9 +7365,8 @@ def _build_reset_parser() -> argparse.ArgumentParser:
         prog="nomnom reset",
         description=(
             "Wipe ~/.config/nomnom/ (identity, pinned peers, relay config) "
-            "after a y/N prompt. Identity rotation invalidates every remote "
-            "pin, so peer devices will see a TOFU mismatch on the next "
-            "transfer."
+            "after a y/N prompt. The channel itself is untouched; rejoin it "
+            "with `nomnom join` and its password."
         ),
     )
 
@@ -7401,7 +7403,7 @@ def _build_relay_parser() -> argparse.ArgumentParser:
         help=(
             "Print the bare `host#secret` (relay HMAC, NOT redacted). Lets "
             "another owner device run `nomnom init` against the same relay; "
-            "regular devices just need the channel secret from `nomnom channel`."
+            "regular devices just need the channel password (`nomnom join`)."
         ),
     )
     sp.add_parser("clear", help="Delete relay.json after confirmation.")
@@ -7412,14 +7414,38 @@ def _build_join_parser() -> argparse.ArgumentParser:
     sub = argparse.ArgumentParser(
         prog="nomnom join",
         description=(
-            "Add this device to your channel by pasting its secret (the "
-            "host/f/<token> URL from `nomnom init` or `nomnom channel`). The "
-            "secret alone is the credential; no relay HMAC is needed here. "
-            "Replaces any channel already configured on this device."
+            "Add this device to your channel. The channel password is all "
+            "it needs; you are prompted for it (it is never taken as an "
+            "argument, so it stays out of shell history). Replaces any "
+            "channel already configured on this device."
         ),
     )
-    sub.add_argument("secret", help="Channel secret (host/f/<token>).")
+    _add_password_args(sub)
+    sub.add_argument(
+        "--relay", default=None, metavar="URL",
+        help=(
+            "Relay the channel lives on. Default: the relay in relay.json if "
+            f"this device has one, else {_DEFAULT_RELAY_URL}."
+        ),
+    )
+    sub.add_argument(
+        "--allow-private", action="store_true",
+        help=(
+            "Allow a relay URL that resolves to a private / loopback / "
+            "link-local address (e.g., a local dev Worker)."
+        ),
+    )
     return sub
+
+
+def _add_password_args(sub: argparse.ArgumentParser) -> None:
+    sub.add_argument(
+        "--password-stdin", action="store_true",
+        help=(
+            "Read the channel password from the first line of stdin instead "
+            "of prompting (for scripts). $NOMNOM_PASSWORD also works."
+        ),
+    )
 
 
 def _build_init_parser() -> argparse.ArgumentParser:
@@ -7427,10 +7453,12 @@ def _build_init_parser() -> argparse.ArgumentParser:
         prog="nomnom init",
         description=(
             "Set up the relay (first device) and create your one permanent "
-            "channel. Run once, on the device that owns the relay. Prints the "
-            "channel secret to paste on your other devices with `nomnom join`."
+            "channel. Run once, on the device that owns the relay. Asks for "
+            "a channel password (8+ characters); every other device then "
+            "joins with just that password via `nomnom join`."
         ),
     )
+    _add_password_args(sub)
     sub.add_argument(
         "--allow-private", action="store_true",
         help=(
@@ -7445,8 +7473,9 @@ def _build_channel_parser() -> argparse.ArgumentParser:
     return argparse.ArgumentParser(
         prog="nomnom channel",
         description=(
-            "Show your channel secret (paste on another device with "
-            "`nomnom join`) and the list of devices currently on it."
+            "Show the relay your channel lives on and the list of devices "
+            "currently on it. To add a device, run `nomnom join` there and "
+            "enter the channel password."
         ),
     )
 
@@ -7454,7 +7483,7 @@ def _build_channel_parser() -> argparse.ArgumentParser:
 def _build_peers_parser() -> argparse.ArgumentParser:
     sub = argparse.ArgumentParser(
         prog="nomnom peers",
-        description="Inspect and manage the TOFU peer pins.",
+        description="Inspect and manage the pinned device identities.",
     )
     sp = sub.add_subparsers(dest="action", metavar="ACTION")
     sp.add_parser("list", help="Show all pinned peers.")
@@ -7523,11 +7552,11 @@ _DISPATCH = {
     ),
     "send": (
         _build_send_parser,
-        lambda a: cmd_send(a.file, trust_new=a.trust_new),
+        lambda a: cmd_send(a.file),
     ),
     "receive": (
         _build_receive_parser,
-        lambda a: cmd_receive(once=a.once, trust_new=a.trust_new),
+        lambda a: cmd_receive(once=a.once),
     ),
     "init": (
         _build_init_parser,
@@ -7616,12 +7645,12 @@ def _emit_bundle(
 _RETIRED_VERBS = {
     "pair": (
         "`nomnom pair` was retired. To add another device, run `nomnom init` "
-        "on the first device and share the printed channel secret; then run "
-        "`nomnom join <secret>` on the other device."
+        "on the first device and choose a channel password; then run "
+        "`nomnom join` on the other device and enter it."
     ),
     "open": (
         "`nomnom open` was retired. nomnom now has one permanent channel: run "
-        "`nomnom init` once on the first device, then `nomnom join <secret>` "
+        "`nomnom init` once on the first device, then `nomnom join` "
         "on the others."
     ),
     "feeds": (
@@ -7662,7 +7691,7 @@ def _maybe_print_v2_migration_notice() -> None:
     sys.stderr.write(
         f"nomnom: pair is retired. "
         f"{len(legacy)} legacy pin(s) preserved as identity records but no "
-        "longer transport. run `nomnom init` or `nomnom join <secret>` to "
+        "longer transport. run `nomnom init` or `nomnom join` to "
         "send/receive.\n",
     )
 
@@ -7748,8 +7777,9 @@ def main() -> int:
             "extension lists; commit / pr / item bundle git context for "
             "an LLM; rebuild reconstructs a file tree from a bundle .txt; "
             "init sets up the relay and creates your one permanent channel "
-            "(first device); join <secret> adds another device to it; "
-            "channel shows the secret + devices; send / receive move files "
+            "(first device); join adds another device to it with just the "
+            "channel password; channel shows its relay + devices; send / "
+            "receive move files "
             "across your devices via the Cloudflare Worker relay you deploy "
             "yourself (receive listens until Ctrl-C); relay manages the relay "
             "config; peers manages pinned identities; reset wipes "

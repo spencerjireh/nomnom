@@ -2,7 +2,7 @@
 
 A Cloudflare Worker that brokers encrypted file transfers for [nomnom](../README.md).
 
-The Worker is a blind board. Each feed is one **SQLite-backed Durable Object** holding an append-only index of posts (a monotonic `seq` cursor), the member roster, the live connections, and a daily alarm that enforces the 30-day retention window. Ciphertext bodies live in **R2** under `feeds/<id>/slots/<slot_id>`; nothing ever lists the bucket. The CLI long-polls the index; the browser client holds a hibernatable **WebSocket** that the object pushes `post` / `member` / `deleted` frames over. All cryptography (identity keys, feed keys, AEAD ciphertext) happens client-side; the Worker only sees ciphertext and opaque ids.
+The Worker is a blind board. Each feed is one **SQLite-backed Durable Object** holding the key its requests are signed with, an append-only index of posts (a monotonic `seq` cursor), the member roster, and the live connections. Posts are kept until deleted. Ciphertext bodies live in **R2** under `feeds/<id>/slots/<slot_id>`; nothing ever lists the bucket. The CLI long-polls the index; the browser client holds a hibernatable **WebSocket** that the object pushes `post` / `member` / `deleted` frames over. All cryptography (identity keys, feed keys, AEAD ciphertext) happens client-side; the Worker only sees ciphertext and opaque ids. A second, tiny Durable Object class (`AuthLimiter`, one per client address) throttles failed channel lookups.
 
 ## Prerequisites
 
@@ -48,35 +48,38 @@ nomnom relay test
 
 `relay test` mints a throwaway feed, posts 1 KB through it, reads it back, and deletes the feed, so it exercises both auth schemes and storage end to end.
 
-### Upgrading from the R2-indexed relay
+### Upgrading from the URL-token relay
 
-Earlier versions kept the post index in R2 object listings and relied on a bucket lifecycle rule for expiry. This version is a clean cut: old feeds are not migrated, and the lifecycle rule must go (the object's alarm now owns expiry, and a bucket rule would delete bodies out from under live index rows).
+Earlier versions addressed a channel by a random URL token (`https://relay…/f/<token>`) that was also the key material. This version derives the address and keys from a channel password instead. It is a clean cut: old channels cannot be reached and nothing is migrated.
 
 ```sh
-npx wrangler r2 bucket lifecycle remove nomnom-relay --name nomnom-cleanup
-npx wrangler r2 bucket lifecycle list nomnom-relay        # should be empty
-# wipe leftover objects (or delete + recreate the bucket)
+# wipe the old channels' bodies (or delete + recreate the bucket)
 npx wrangler r2 object delete nomnom-relay --prefix feeds/ --force
-npx wrangler deploy
+# if you still have the old lifecycle rule from the R2-indexed relay, remove it:
+npx wrangler r2 bucket lifecycle list nomnom-relay        # should be empty
+npx wrangler deploy                                       # applies migration v3 (AuthLimiter)
 ```
 
-Then re-run `nomnom init` on one device and `nomnom join` (or paste the secret into the web app) on the others. Old clients and old `feeds.json` / browser state are ignored.
+Then run `nomnom init` on one device, choose a password, and enter it on the others (`nomnom join`, or the web app). Old clients and old `feeds.json` / browser state are ignored. The old feeds' Durable Objects stay behind as small inert SQLite rows; they hold no bodies and answer nothing.
 
 ## Onboarding other devices
 
-A join URL is per-feed, not per-relay. The first device mints a feed and shares the URL; other devices paste it. The relay HMAC stays on the device(s) that mint feeds.
+The first device creates the channel with a password; every other device types the same password. The relay HMAC stays on the device(s) that create channels.
 
 ```sh
 # device 1 (with relay configured)
 nomnom init
-# channel created. paste this secret on your other devices:
-# https://relay.your-subdomain.workers.dev/f/k4n2pX9qLm3T
+# channel password:
+# again, to confirm:
 
 # device 2 (no relay setup needed)
-nomnom join 'https://relay.your-subdomain.workers.dev/f/k4n2pX9qLm3T'
+nomnom join --relay https://relay.your-subdomain.workers.dev
+# channel password:
 ```
 
-If you want to give another device permission to mint feeds on the same relay (i.e. fully share the deployment), copy `relay.json` over or hand them the relay-HMAC token from `nomnom relay show --token`. Most users won't need this — one minting device + many joiners is the usual shape.
+The relay's host is part of what the password is stretched with, so every device must reach the relay under the same `host[:port]`. One relay served under two hostnames is two separate sets of channels.
+
+If you want to give another device permission to create channels on the same relay (i.e. fully share the deployment), copy `relay.json` over or hand them the relay-HMAC token from `nomnom relay show --token`. Most users won't need this — one creating device + many joiners is the usual shape.
 
 ## Endpoints
 
@@ -89,28 +92,31 @@ Two auth schemes:
      mac = HMAC-SHA256(NOMNOM_HMAC_SECRET, method + "\n" + path + "\n" + unix_ts)
   ```
 
-- **Feed-key signature** (per-feed key derived from the URL token) gates `/feeds/:id/*`:
+- **Auth-key signature** (the key registered when the feed was created) gates `/feeds/:id/*`:
 
   ```
   Authorization: NMNM-FEEDKEY-SHA256 <unix_ts>:<hex_mac>
-     feed_key = HKDF-SHA256(salt="nomnom-feed-v1", ikm=urlsafeB64(feed_id), info=feed_id, length=32)
-     mac      = HMAC-SHA256(feed_key, method + "\n" + path + "\n" + unix_ts)
+     mac = HMAC-SHA256(auth_key, method + "\n" + path + "\n" + unix_ts)
   ```
 
-Either way, `unix_ts` must be within ±300 seconds of the Worker's clock. The `/feeds/:id/ws` endpoint also accepts the feed-key signature as an `?auth=<ts>:<mac>` query parameter (a browser WebSocket can't set headers); the signed message is unchanged — the MAC still covers the bare pathname.
+  `auth_key` and `feed_id` both come from the channel password, client-side (see the root README's Crypto section). The Worker stores `auth_key` and checks against it; it is not the encryption key and cannot be turned into it.
+
+Either way, `unix_ts` must be within ±300 seconds of the Worker's clock. The `/feeds/:id/ws` endpoint also accepts the auth-key signature as an `?auth=<ts>:<mac>` query parameter (a browser WebSocket can't set headers); the signed message is unchanged — the MAC still covers the bare pathname.
+
+A request for a feed that does not exist and a request with a wrong MAC get the same answer, `401 {"error":"unauthorized"}`, because each is a guess at a channel password. Those failures are counted per client address (`CF-Connecting-IP`; IPv6 by /64): more than `AUTH_FAIL_LIMIT` (10) within `AUTH_FAIL_WINDOW_SEC` (600) blocks the address for `AUTH_BLOCK_SEC` (900), during which every feed request from it gets `429 {"error":"rate-limited"}` with `Retry-After`, a correct one included. An address already talking to a feed successfully keeps working. Malformed envelopes (`missing-feed-mac`, `bad-feed-mac`, `clock-skew`) are not counted. All three numbers are `[vars]` in `wrangler.toml`. Clients stop on the 401 and wait on the 429.
 
 | Method | Path | Auth | Notes |
 |---|---|---|---|
 | `GET` | `/health` | none | `200 "ok"` |
 | `GET` | `/auth` | relay HMAC | `204` if the signature verifies. Lets a client check a pasted secret without minting. |
-| `POST` | `/feeds` | relay HMAC | Body: `{member_card}`. Returns `{feed_id, created_at}`. |
-| `GET` | `/feeds/:id/meta` | feed-key | `{created_at, last_used_at}` or 404. |
-| `DELETE` | `/feeds/:id` | feed-key | Closes the feed: rows, bodies, sockets, alarm. |
+| `POST` | `/feeds` | relay HMAC | Body: `{feed_id, auth_key, member_card}` (`feed_id` 22 url-safe chars, `auth_key` 64 hex). Returns `{feed_id, created_at}`. 409 `feed-exists` if the id is taken. |
+| `GET` | `/feeds/:id/meta` | feed-key | `{created_at, last_used_at}`. |
+| `DELETE` | `/feeds/:id` | feed-key | Closes the feed: rows, bodies, sockets. |
 | `PUT` | `/feeds/:id/members/:mid` | feed-key | Publish a member card (`identity_pubkey`, `name`). Re-PUT to rename. 409 `feed-full` past 64 members. |
 | `DELETE` | `/feeds/:id/members/:mid` | feed-key | Leave (deletes the card). |
 | `GET` | `/feeds/:id/members?wait=&since=` | feed-key | `{members, fresh}`; long-polls up to `wait` ms until a card newer than `since` (a `joined_at` timestamp) appears. |
 | `PUT` | `/feeds/:id/slots/:slot_id` | feed-key | Post a body. Streams through the object into R2, then indexes it. 409 on a duplicate id. Broadcast: no delete-on-read. |
-| `GET` | `/feeds/:id/slots/:slot_id` | feed-key | Read a body straight from R2. 404 if never posted, deleted, or aged out. |
+| `GET` | `/feeds/:id/slots/:slot_id` | feed-key | Read a body straight from R2. 404 if never posted or deleted. |
 | `DELETE` | `/feeds/:id/slots/:slot_id` | feed-key | Hard-delete a post for everyone (row + body). 404 if absent. |
 | `GET` | `/feeds/:id/slots?wait=&since=` | feed-key | `{slots: [{seq, slot_id, created_at}]}` with `seq > since`, ascending. Long-polls up to `wait` ms (max 30 s) when empty. |
 | `GET` | `/feeds/:id/ws?since=&auth=` | feed-key | WebSocket. On connect, replays `post` frames with `seq > since`, then pushes live. Send `"ping"`; the edge answers `"pong"` without waking the object. |
@@ -123,19 +129,19 @@ Frames on the socket are JSON text:
 {"type":"deleted","slot_id":"…"}
 ```
 
-A feed that is purged (closed, or idle for 30 days) closes its sockets with code `1000 "feed-deleted"`; a reconnect then gets 404.
+A feed that is closed (`DELETE /feeds/:id`) closes its sockets with code `1000 "feed-deleted"`; a reconnect then gets 401.
 
-`feed_id` matches `[A-Za-z0-9_-]{8,32}`; `member_id` matches `[A-Za-z0-9_-]{8,64}`; `slot_id` matches `[A-Za-z0-9_-]{1,128}`. Bodies are capped at 256 MB (`411` without a `Content-Length`).
+`feed_id` matches `[A-Za-z0-9_-]{8,32}` on the wire (new feeds are always 22 chars); `member_id` matches `[A-Za-z0-9_-]{8,64}`; `slot_id` matches `[A-Za-z0-9_-]{1,128}`. Bodies are capped at 256 MB (`411` without a `Content-Length`).
 
-The HMAC and feed-key signatures authenticate clients to the Worker; they do not vouch for posted bodies. Body integrity + sender authenticity come from nomnom's AEAD wrapper + Ed25519 signature inside the post — the receiver's decrypt fails on tampering and the signature catches impersonation by URL holders.
+The HMAC and auth-key signatures authenticate clients to the Worker; they do not vouch for posted bodies. Body integrity + sender authenticity come from nomnom's AEAD wrapper + Ed25519 signature inside the post — the receiver's decrypt fails on tampering and the signature catches one device posting in another's name.
 
 ## Retention
 
-Each feed's object schedules a daily alarm at mint. Every run deletes posts older than 30 days (rows first, then their R2 bodies). If no posts remain and the feed has had no authenticated request for 30 days, the object deletes its own storage and the feed is gone; the next request to that id gets 404. An active channel never ages out. There is no bucket lifecycle rule and none should be added.
+Nothing expires. A post stays until a device deletes it (`DELETE /feeds/:id/slots/:slot_id`), and a feed stays until it is closed (`DELETE /feeds/:id`). There is no alarm, no idle purge, and no bucket lifecycle rule; do not add one (it would delete bodies out from under live index rows).
 
 ## Rotating the relay HMAC
 
-Wipe the local config on one device and re-run `nomnom relay init` to generate a fresh secret, then push + deploy it. Other devices keep working without changes — feed-key signatures don't depend on the HMAC, so existing feeds stay reachable. Only minting (`nomnom init`) needs the new secret.
+Wipe the local config on one device and re-run `nomnom relay init` to generate a fresh secret, then push + deploy it. Other devices keep working without changes — auth-key signatures don't depend on the HMAC, so existing channels stay reachable. Only creating one (`nomnom init`) needs the new secret.
 
 ```sh
 nomnom relay clear
@@ -150,8 +156,8 @@ There is no `nomnom relay rotate-secret` command. Rotation is intentionally manu
 Cloudflare free tier (as of 2026):
 
 - **Workers Free:** 100,000 requests/day, **100 MB request body cap**. Long-poll and WebSocket idle time do not count against CPU.
-- **R2 Free:** 10 GB storage, 1M class-A operations/month (writes), 10M class-B operations/month (reads). The relay never lists the bucket, so cost scales with posts, not history.
-- **Durable Objects (SQLite):** 5M row reads/day, 100k row writes/day, 5 GB total. A post is one row write; `last_used_at` is written at most once per hour per feed; the alarm is one write per day per feed. Idle WebSockets hibernate: an open tab that receives nothing costs nothing.
+- **R2 Free:** 10 GB storage (nothing expires any more, so this is now a ceiling you can reach: delete posts you no longer need), 1M class-A operations/month (writes), 10M class-B operations/month (reads). The relay never lists the bucket, so cost scales with posts, not history.
+- **Durable Objects (SQLite):** 5M row reads/day, 100k row writes/day, 5 GB total. A post is one row write; `last_used_at` is written at most once per hour per feed. A failed channel lookup costs one small write in that address's limiter object, which deletes itself once its window and any block have passed. Idle WebSockets hibernate: an open tab that receives nothing costs nothing.
 
 For personal use across a few devices, transferring under 100 MB per file, you will not approach any of these limits.
 
@@ -159,16 +165,18 @@ To transfer files **between 100 MB and 256 MB**, you need the Workers Paid plan 
 
 ## What the relay sees
 
-- Ciphertext (opaque). The Worker cannot decrypt your files.
-- Feed ids in URLs and request logs, and the roster (member ids, names, identity public keys) in each feed's SQLite. An adversary with read access to the object's storage sees who participates in which feed and when — they cannot tell what was sent.
-- Source IPs in Cloudflare's standard request logs.
+- Ciphertext (opaque). The Worker cannot decrypt your files, and unlike the URL-token relay it holds nothing the encryption key can be computed from.
+- Feed ids in URLs and request logs, each feed's auth key, and the roster (member ids, names, identity public keys) in each feed's SQLite. An adversary with read access to the object's storage sees who participates in which feed and when — they cannot tell what was sent.
+- Source IPs in Cloudflare's standard request logs, and (briefly) as the names of limiter objects.
+
+The feed id and auth key are both derived from the channel password, so whoever can read them can test password guesses offline, at scrypt's cost per guess, without touching the relay. That is the whole attack surface of a channel: a long, unguessable password closes it.
 
 The relay has two credentials:
 
-- The **HMAC secret** is a *deployment* credential. Anyone with `relay.json` can mint new feeds on your Worker. Treat it like an SSH key for the relay.
-- A **feed URL** is a *per-feed* credential. Anyone with it can read, post, and delete posts in that feed for as long as the feed lives, but can't touch any other feed or mint new ones. Sharing a feed URL is intentionally a much smaller surface than sharing relay creds.
+- The **HMAC secret** is a *deployment* credential. Anyone with `relay.json` can create new channels on your Worker. Treat it like an SSH key for the relay.
+- A **channel password** is a *per-channel* credential. Anyone with it can read, post, and delete posts in that channel for as long as it lives, but can't touch any other channel or create new ones.
 
-Sender authentication inside feeds is handled by nomnom's Ed25519 signatures + TOFU identity pins (`~/.config/nomnom/known_peers.json`), independently of the relay.
+Sender authentication inside feeds is handled by nomnom's Ed25519 signatures, independently of the relay.
 
 ## Local development
 
@@ -178,6 +186,8 @@ npx wrangler dev
 # serves at http://localhost:8787
 # you can hit /health without auth; everything else needs a signature
 ```
+
+Point a CLI at it with `nomnom init --allow-private` (relay URL `http://localhost:8787`, secret `dev-secret`) and join from a second config dir with `nomnom join --relay http://localhost:8787 --allow-private`. Off Cloudflare's edge there is no `CF-Connecting-IP`, so every local client shares one limiter bucket.
 
 `wrangler dev` runs the Durable Object and an R2 stand-in locally. It does not connect to your production bucket by default; see Cloudflare docs for `--remote` mode if you want to test against real R2.
 

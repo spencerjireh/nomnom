@@ -1,7 +1,7 @@
 // Bridges the framework-free feed orchestration to the store. Module-level
 // (not a hook): every function reads state imperatively via useStore.getState(),
 // so each has a stable identity that components and effects can depend on
-// directly. Each action builds an AbortController, wires TOFU / persistence
+// directly. Each action builds an AbortController, wires pin / persistence
 // callbacks to store actions, and translates results and errors into channel
 // timeline rows.
 
@@ -9,18 +9,19 @@ import { useStore } from "./store";
 import { runSend } from "../orchestration/send";
 import { runReceive } from "../orchestration/receive";
 import { runHistory } from "../orchestration/history";
-import { openFeed, joinFeed, leaveFeed, feedContext, type TofuHooks } from "../orchestration/feed-actions";
+import { openFeed, joinFeed, leaveFeed, feedContext, type PinHooks } from "../orchestration/feed-actions";
+import { normalizePassword, normalizeRelayUrl } from "../crypto/channel";
 import { cryptoClient } from "../worker/cryptoClient";
-import { friendlyRelayMessage } from "../relay/errors";
-import { CHANNEL_NAME } from "../config";
+import { friendlyRelayMessage, isAuthFailure, isThrottled } from "../relay/errors";
+import { CHANNEL_NAME, DEFAULT_RELAY_URL, RELAY_THROTTLED_WAIT_MS } from "../config";
+import { sleep } from "../util/sleep";
 import { downloadBlob } from "../util/dom";
 import { newId } from "../util/ids";
 import type { Feed } from "../types";
 
-function tofuHooks(): TofuHooks {
+function pinHooks(): PinHooks {
   return {
     isPinned: (sigPub) => useStore.getState().isPinned(sigPub),
-    onTofu: (req) => useStore.getState().requestTofu(req),
     pinPeer: (sigPub, name) => useStore.getState().pinPeer(sigPub, name),
   };
 }
@@ -55,7 +56,7 @@ export async function send(payload: {
       feed,
       identity: s.identity,
       payload: { name: payload.name, data },
-      hooks: tofuHooks(),
+      hooks: pinHooks(),
       onProgress: (f) => useStore.getState().patchTimelineEntry(id, { progress: f }),
       onRoster: (roster) => useStore.getState().patchChannel({ members_cache: roster }),
       signal: abort.signal,
@@ -82,6 +83,36 @@ export async function receive(feed: Feed, signal: AbortSignal): Promise<void> {
   const s = useStore.getState();
   if (!s.identity) return;
   const identity = s.identity;
+  const setError = (msg: string | null) => useStore.getState().setChannelError(msg);
+
+  // Phase 0: one signed request to learn whether the relay knows this channel
+  // before anything else talks to it. A channel that is gone (deleted, or the
+  // relay was reset) answers 401 forever, and every further request would
+  // count against this network's address in the relay's throttle, so stop and
+  // say so. A 429 means the address is already throttled: wait it out.
+  // Anything else (offline, 5xx) falls through; the loops below self-heal.
+  const probe = feedContext(feed, identity);
+  for (;;) {
+    try {
+      await probe.client.getMeta(feed.feed_id, probe.authKey, signal);
+      setError(null);
+    } catch (e) {
+      if (signal.aborted) return;
+      if (isAuthFailure(e)) {
+        setError(
+          "the relay no longer has this channel. leave it (devices, below) and join again with its password.",
+        );
+        return;
+      }
+      if (isThrottled(e)) {
+        setError(friendlyRelayMessage(e));
+        await sleep(RELAY_THROTTLED_WAIT_MS, signal);
+        if (signal.aborted) return;
+        continue;
+      }
+    }
+    break;
+  }
 
   // Phase 1: rebuild the session timeline from the relay's still-live posts, so a
   // refresh restores history (sent + received) instead of starting blank. Runs
@@ -108,7 +139,7 @@ export async function receive(feed: Feed, signal: AbortSignal): Promise<void> {
     await runReceive({
       feed: { ...feed, last_seq: resumeFrom },
       identity,
-      hooks: tofuHooks(),
+      hooks: pinHooks(),
       onFile: (f) => {
         // Re-resolve auto_save each time — it may have flipped mid-watch.
         const autoSave = useStore.getState().channel?.auto_save ?? false;
@@ -147,8 +178,14 @@ export async function receive(feed: Feed, signal: AbortSignal): Promise<void> {
     });
   } catch (e) {
     if (signal.aborted) return;
-    // The watch loops self-heal on transient errors, so a rejection here means
-    // a programmer error — surface it without wedging the UI.
+    if (isAuthFailure(e)) {
+      setError(
+        "the relay no longer has this channel. leave it (devices, below) and join again with its password.",
+      );
+      return;
+    }
+    // The watch loops self-heal on transient errors, so any other rejection
+    // means a programmer error — surface it without wedging the UI.
     console.warn("nomnom: receive watch failed:", friendlyRelayMessage(e));
   }
 }
@@ -176,7 +213,7 @@ export async function saveHeld(id: string): Promise<void> {
   if (!row.slot_id || !s.identity || !feed) return;
   try {
     const ctx = feedContext(feed, s.identity);
-    const raw = await ctx.client.getSlot(feed.feed_id, ctx.feedKey, row.slot_id);
+    const raw = await ctx.client.getSlot(feed.feed_id, ctx.authKey, row.slot_id);
     if (raw === null) throw new Error("this file is no longer on the relay (expired)");
     const opened = await cryptoClient.feedOpen({
       feedKeyHex: ctx.feedKeyHex,
@@ -219,36 +256,56 @@ export async function deletePost(id: string): Promise<void> {
   }
   try {
     const ctx = feedContext(feed, s.identity);
-    await ctx.client.deleteSlot(feed.feed_id, ctx.feedKey, row.slot_id);
+    await ctx.client.deleteSlot(feed.feed_id, ctx.authKey, row.slot_id);
     useStore.getState().removeTimelineEntry(id);
   } catch (e) {
     useStore.getState().patchTimelineEntry(id, { error: friendlyRelayMessage(e) });
   }
 }
 
-/** Create the channel (owner only — needs a configured relay). Throws on failure. */
-export async function openChannel(): Promise<Feed> {
+/** Stretch a password into channel keys in the crypto worker. Validates the
+ * password first so a too-short one fails instantly, not after the stretch. */
+async function deriveKeys(password: string, relayUrl: string) {
+  normalizePassword(password);
+  return cryptoClient.deriveChannel({ password, relayUrl });
+}
+
+/** Create the channel a password names (owner only — needs a configured
+ * relay). Throws on failure, including when the channel already exists. */
+export async function openChannel(password: string): Promise<Feed> {
   const s = useStore.getState();
   if (!s.identity) throw new Error("no identity");
   if (!s.relay) throw new Error("no relay configured — set one in settings to create a channel.");
+  const keys = await deriveKeys(password, s.relay.url);
   const feed = await openFeed({
     identity: s.identity,
     relay: s.relay,
+    keys,
     name: CHANNEL_NAME,
   });
   useStore.getState().setChannel(feed);
   return feed;
 }
 
-/** Add this device by pasting the channel secret (no relay secret required). */
-export async function joinChannel(secret: string): Promise<Feed> {
+/** The relay a join goes to when the user has not typed one: the configured
+ * relay if this device has one, else the built-in default. */
+export function defaultJoinRelayUrl(): string {
+  return useStore.getState().relay?.url ?? DEFAULT_RELAY_URL;
+}
+
+/** Add this device to the channel a password names. Needs nothing else: no
+ * relay secret, nothing to paste. */
+export async function joinChannel(password: string, relayUrl?: string): Promise<Feed> {
   const s = useStore.getState();
   if (!s.identity) throw new Error("no identity");
+  const url = normalizeRelayUrl(relayUrl?.trim() || defaultJoinRelayUrl());
+  const keys = await deriveKeys(password, url);
   const feed = await joinFeed({
     identity: s.identity,
-    url: secret,
+    relayUrl: url,
+    keys,
     name: CHANNEL_NAME,
-    hooks: tofuHooks(),
+    hooks: pinHooks(),
   });
   useStore.getState().setChannel(feed);
   return feed;

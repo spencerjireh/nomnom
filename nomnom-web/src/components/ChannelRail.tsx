@@ -1,7 +1,7 @@
 import { useStore } from "../state/store";
 
 /** Left rail: brand, the single channel's status, and settings. Bootstrapping
- * (paste a secret / create a channel) lives in the main pane, not here. */
+ * (enter the password / create a channel) lives in the main pane, not here. */
 export function ChannelRail({
   onOpenSettings,
   onCollapse,

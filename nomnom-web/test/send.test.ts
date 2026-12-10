@@ -27,8 +27,9 @@ function makeFeed(): Feed {
   return {
     name: "channel",
     feed_id: "feedtoken01",
-    feed_token: "feedtoken01",
-    url: "https://relay.test/f/feedtoken01",
+    relay_url: "https://relay.test",
+    auth_key: "11".repeat(32),
+    feed_key: "22".repeat(32),
     joined_at: 1_700_000_000,
     member_id: "me",
     members_cache: [],
@@ -45,7 +46,7 @@ describe("runSend progress", () => {
     mockedContext.mockReturnValue({
       feed: makeFeed(),
       identity,
-      feedKey: new Uint8Array(32),
+      authKey: new Uint8Array(32),
       feedKeyHex: "00".repeat(32),
       client: { putSlot } as unknown as FeedContext["client"],
     });
@@ -69,7 +70,6 @@ describe("runSend progress", () => {
       payload: { name: "x.txt", data: new ArrayBuffer(16) },
       hooks: {
         isPinned: () => true,
-        onTofu: async () => true,
         pinPeer: () => {},
       },
       onProgress: (f) => seen.push(f),

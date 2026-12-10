@@ -6,10 +6,9 @@ import { ChannelRail } from "./ChannelRail";
 import { ChannelView } from "./ChannelView";
 import { EmptyPane } from "./EmptyPane";
 import { Settings } from "./Settings";
-import { TofuModal } from "./TofuModal";
 
 /** Two-pane shell. Left: brand + settings. Right: the channel timeline, or
- * (when there's no channel yet) the paste-a-secret / create-a-channel pane. */
+ * (when there's no channel yet) the join-with-password / create pane. */
 export function Shell() {
   const identity = useStore((s) => s.identity);
   const channel = useStore((s) => s.channel);
@@ -32,8 +31,8 @@ export function Shell() {
   }
 
   // Ambient watch: keep a receive loop running on the channel. Receiving needs
-  // only the channel secret (feed key + host come from its URL) — NOT the relay
-  // mint credential, which gates create() alone. So a join-only device (no relay
+  // only what the channel password derived (stored on the channel) — NOT the
+  // relay mint credential, which gates create() alone. So a join-only device (no relay
   // configured) still receives. Re-pairing aborts the old loop.
   useEffect(() => {
     if (!channelFeedId) return;
@@ -115,7 +114,6 @@ export function Shell() {
           }}
         />
       )}
-      <TofuModal />
     </main>
   );
 }
