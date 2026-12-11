@@ -1,11 +1,54 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
 name = "nomnom"
 version = "0.1.0"
-description = "Feed your repo to the LLM, one .txt snack at a time."
-requires-python = ">=3.8"
+description = "A private, end-to-end encrypted feed for your own devices, plus a repo bundler for LLMs."
+readme = "README.md"
+requires-python = ">=3.9"
 license = { file = "LICENSE" }
+
+[project.scripts]
+nomnom = "nomnom.cli:run"
+
+[dependency-groups]
+dev = ["pytest>=7", "ruff>=0.9", "mypy>=1.13"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["nomnom"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
+# nomnom.py is generated from the package (tools/build_single.py).
+extend-exclude = ["nomnom.py", "nomnom-web", "relay-worker"]
+
+[tool.ruff.format]
+# `nomnom register` rewrites this file's marker block in its own style.
+exclude = ["nomnom/extensions.py"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = [
+    "E501",  # the formatter owns line length
+    "E701", "E702",  # one-line `try: ...; except: ...` in curses code
+    "E741",
+]
+
+[tool.mypy]
+packages = ["nomnom"]
+python_version = "3.10"
+warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+# These screens read `self.feed` and the selected post after checking them in
+# the caller. Tighten when the screens are reworked.
+module = ["nomnom.tui.receive", "nomnom.tui.feed"]
+disable_error_code = ["union-attr", "arg-type", "index"]

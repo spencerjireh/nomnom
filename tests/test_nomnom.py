@@ -24,8 +24,7 @@ from pathlib import Path
 
 import pytest
 
-import nomnom
-
+from ._target import nomnom
 
 # Sealed attachment blobs for tests that fake the relay's post functions:
 # (slot_id, blob_id) -> sealed bytes. `_file_post` fills it; the autouse
@@ -51,15 +50,26 @@ def _blob_store(monkeypatch):
 def _capture_blobs(monkeypatch) -> None:
     """Route attachment uploads into _BLOB_STORE instead of the network."""
     monkeypatch.setattr(
-        nomnom, "_relay_put_blob",
-        lambda relay, fid, key, slot_id, blob_id, body:
-            _BLOB_STORE.__setitem__((slot_id, blob_id), body),
+        nomnom,
+        "_relay_put_blob",
+        lambda relay, fid, key, slot_id, blob_id, body: _BLOB_STORE.__setitem__(
+            (slot_id, blob_id), body
+        ),
     )
 
 
 def _file_post(
-    *, feed_key, feed_id, slot_id, sender_member_id, sender_sig_priv_hex,
-    sender_sig_pub_hex, filename, body, text="", rev=1,
+    *,
+    feed_key,
+    feed_id,
+    slot_id,
+    sender_member_id,
+    sender_sig_priv_hex,
+    sender_sig_pub_hex,
+    filename,
+    body,
+    text="",
+    rev=1,
 ) -> bytes:
     """A sealed post carrying one file, as `nomnom send` makes it. The file's
     sealed blob goes into _BLOB_STORE."""
@@ -72,11 +82,15 @@ def _file_post(
     }
     _BLOB_STORE[(slot_id, att["bid"])] = nomnom.blob_seal(feed_key=feed_key, data=body)
     return nomnom.feed_seal(
-        feed_key=feed_key, feed_id=feed_id, slot_id=slot_id,
+        feed_key=feed_key,
+        feed_id=feed_id,
+        slot_id=slot_id,
         sender_member_id=sender_member_id,
         sender_sig_priv_hex=sender_sig_priv_hex,
         sender_sig_pub_hex=sender_sig_pub_hex,
-        text=text, attachments=[att], rev=rev,
+        text=text,
+        attachments=[att],
+        rev=rev,
     )
 
 
@@ -84,7 +98,9 @@ def _sent_file(post: dict, feed) -> tuple:
     """Open a post captured from `_relay_put_feed_slot` and its one
     attachment. Returns (opened post, filename, file bytes)."""
     opened = nomnom.feed_open(
-        feed_key=_TEST_FEED_KEY, feed_id=feed.feed_id, blob=post["body"],
+        feed_key=_TEST_FEED_KEY,
+        feed_id=feed.feed_id,
+        blob=post["body"],
         expect_slot_id=post["slot_id"],
     )
     assert len(opened["att"]) == 1
@@ -124,41 +140,51 @@ def rels(items) -> list:
 
 # ---------- _glob_to_regex / GitignoreMatcher ----------
 
+
 class TestGlobToRegex:
-    @pytest.mark.parametrize("pattern,path,expected", [
-        ("*.log", "foo.log", True),
-        ("*.log", "src/foo.log", True),
-        ("*.log", "foo.txt", False),
-        ("foo", "foo", True),
-        ("foo", "bar/foo", True),
-        ("foo", "foobar", False),
-        ("foo?", "fooz", True),
-        ("foo?", "foozz", False),
-        ("foo[12]", "foo1", True),
-        ("foo[12]", "foo3", False),
-    ])
+    @pytest.mark.parametrize(
+        "pattern,path,expected",
+        [
+            ("*.log", "foo.log", True),
+            ("*.log", "src/foo.log", True),
+            ("*.log", "foo.txt", False),
+            ("foo", "foo", True),
+            ("foo", "bar/foo", True),
+            ("foo", "foobar", False),
+            ("foo?", "fooz", True),
+            ("foo?", "foozz", False),
+            ("foo[12]", "foo1", True),
+            ("foo[12]", "foo3", False),
+        ],
+    )
     def test_unanchored(self, pattern, path, expected):
         regex = nomnom._glob_to_regex(pattern, anchored=False)
         assert bool(regex.match(path)) is expected
 
-    @pytest.mark.parametrize("pattern,path,expected", [
-        ("build", "build", True),
-        ("build", "src/build", False),
-        ("a/b", "a/b", True),
-        ("a/b", "x/a/b", False),
-    ])
+    @pytest.mark.parametrize(
+        "pattern,path,expected",
+        [
+            ("build", "build", True),
+            ("build", "src/build", False),
+            ("a/b", "a/b", True),
+            ("a/b", "x/a/b", False),
+        ],
+    )
     def test_anchored(self, pattern, path, expected):
         regex = nomnom._glob_to_regex(pattern, anchored=True)
         assert bool(regex.match(path)) is expected
 
-    @pytest.mark.parametrize("pattern,path,expected", [
-        ("**/foo", "foo", True),
-        ("**/foo", "a/foo", True),
-        ("**/foo", "a/b/foo", True),
-        ("a/**/b", "a/b", True),
-        ("a/**/b", "a/x/b", True),
-        ("a/**/b", "a/x/y/b", True),
-    ])
+    @pytest.mark.parametrize(
+        "pattern,path,expected",
+        [
+            ("**/foo", "foo", True),
+            ("**/foo", "a/foo", True),
+            ("**/foo", "a/b/foo", True),
+            ("a/**/b", "a/b", True),
+            ("a/**/b", "a/x/b", True),
+            ("a/**/b", "a/x/y/b", True),
+        ],
+    )
     def test_double_star(self, pattern, path, expected):
         regex = nomnom._glob_to_regex(pattern, anchored=True)
         assert bool(regex.match(path)) is expected
@@ -168,17 +194,20 @@ class TestGlobToRegex:
         regex = nomnom._glob_to_regex("build", anchored=True)
         assert regex.match("build/x.txt")
 
-    @pytest.mark.parametrize("pattern,path,expected", [
-        # `[!...]` is gitignore-style negation; translates to Python `[^...]`.
-        ("foo[!12]", "foo3", True),
-        ("foo[!12]", "foo1", False),
-        ("foo[!12]", "foo2", False),
-        ("[!a-c]", "d", True),
-        ("[!a-c]", "b", False),
-        # Regression: literal char-class still works after the translation.
-        ("foo[12]", "foo1", True),
-        ("foo[12]", "foo3", False),
-    ])
+    @pytest.mark.parametrize(
+        "pattern,path,expected",
+        [
+            # `[!...]` is gitignore-style negation; translates to Python `[^...]`.
+            ("foo[!12]", "foo3", True),
+            ("foo[!12]", "foo1", False),
+            ("foo[!12]", "foo2", False),
+            ("[!a-c]", "d", True),
+            ("[!a-c]", "b", False),
+            # Regression: literal char-class still works after the translation.
+            ("foo[12]", "foo1", True),
+            ("foo[12]", "foo3", False),
+        ],
+    )
     def test_bracket_negation(self, pattern, path, expected):
         regex = nomnom._glob_to_regex(pattern, anchored=True)
         assert bool(regex.match(path)) is expected
@@ -234,6 +263,7 @@ class TestGitignoreMatcher:
 
 # ---------- is_binary ----------
 
+
 class TestIsBinary:
     def test_text_file_is_not_binary(self, tmp_path):
         p = tmp_path / "t.txt"
@@ -252,15 +282,19 @@ class TestIsBinary:
 
 # ---------- scan_repo ----------
 
+
 class TestScanRepo:
     def test_basic_layout_dirs_first_dfs(self, tmp_path):
-        make_repo(tmp_path, {
-            "src": {
-                "api": {"handlers.py": "x"},
-                "utils.py": "y",
+        make_repo(
+            tmp_path,
+            {
+                "src": {
+                    "api": {"handlers.py": "x"},
+                    "utils.py": "y",
+                },
+                "README.md": "readme",
             },
-            "README.md": "readme",
-        })
+        )
         gi = nomnom.load_gitignore(tmp_path)
         items = nomnom.scan_repo(tmp_path, gi)
         assert rels(items) == [
@@ -272,13 +306,16 @@ class TestScanRepo:
         ]
 
     def test_junk_dirs_pruned(self, tmp_path):
-        make_repo(tmp_path, {
-            "src": {"main.py": "x"},
-            "node_modules": {"pkg.txt": "junk"},
-            "__pycache__": {"a.pyc": "junk"},
-            ".git": {"HEAD": "ref"},
-            ".venv": {"bin": {"activate": "junk"}},
-        })
+        make_repo(
+            tmp_path,
+            {
+                "src": {"main.py": "x"},
+                "node_modules": {"pkg.txt": "junk"},
+                "__pycache__": {"a.pyc": "junk"},
+                ".git": {"HEAD": "ref"},
+                ".venv": {"bin": {"activate": "junk"}},
+            },
+        )
         gi = nomnom.load_gitignore(tmp_path)
         items = nomnom.scan_repo(tmp_path, gi)
         paths = rels(items)
@@ -289,12 +326,15 @@ class TestScanRepo:
         assert "src/main.py" in paths
 
     def test_gitignore_respected(self, tmp_path):
-        make_repo(tmp_path, {
-            ".gitignore": "secrets/\n*.log\n",
-            "secrets": {"key.txt": "shh"},
-            "app.log": "noise",
-            "app.py": "code",
-        })
+        make_repo(
+            tmp_path,
+            {
+                ".gitignore": "secrets/\n*.log\n",
+                "secrets": {"key.txt": "shh"},
+                "app.log": "noise",
+                "app.py": "code",
+            },
+        )
         gi = nomnom.load_gitignore(tmp_path)
         paths = rels(nomnom.scan_repo(tmp_path, gi))
         assert "secrets" not in paths
@@ -303,12 +343,15 @@ class TestScanRepo:
         assert "app.py" in paths
 
     def test_include_ignored_bypasses_gitignore(self, tmp_path):
-        make_repo(tmp_path, {
-            ".gitignore": "secrets/\n*.log\n",
-            "secrets": {"key.txt": "shh"},
-            "app.log": "noise",
-            "app.py": "code",
-        })
+        make_repo(
+            tmp_path,
+            {
+                ".gitignore": "secrets/\n*.log\n",
+                "secrets": {"key.txt": "shh"},
+                "app.log": "noise",
+                "app.py": "code",
+            },
+        )
         paths = rels(nomnom.scan_repo(tmp_path, nomnom.GitignoreMatcher([])))
         assert "secrets" in paths
         assert "secrets/key.txt" in paths
@@ -316,10 +359,13 @@ class TestScanRepo:
         assert "app.py" in paths
 
     def test_binary_files_skipped(self, tmp_path):
-        make_repo(tmp_path, {
-            "code.py": "print('hi')",
-            "blob.bin": b"\x00\x01\x02\x03",
-        })
+        make_repo(
+            tmp_path,
+            {
+                "code.py": "print('hi')",
+                "blob.bin": b"\x00\x01\x02\x03",
+            },
+        )
         gi = nomnom.load_gitignore(tmp_path)
         paths = rels(nomnom.scan_repo(tmp_path, gi))
         assert "code.py" in paths
@@ -357,17 +403,20 @@ class TestScanRepo:
 
 # ---------- build_tree / visible_indices ----------
 
+
 class TestBuildTree:
     def _items(self, *pairs):
         return [nomnom.ScanItem(rel=r, is_dir=is_dir) for r, is_dir in pairs]
 
     def test_parent_child_links(self):
-        nodes = nomnom.build_tree(self._items(
-            ("src", True),
-            ("src/api", True),
-            ("src/api/handlers.py", False),
-            ("README.md", False),
-        ))
+        nodes = nomnom.build_tree(
+            self._items(
+                ("src", True),
+                ("src/api", True),
+                ("src/api/handlers.py", False),
+                ("README.md", False),
+            )
+        )
         by_rel = {n.rel: i for i, n in enumerate(nodes)}
         assert nodes[by_rel["src"]].parent is None
         assert nodes[by_rel["src/api"]].parent == by_rel["src"]
@@ -377,32 +426,43 @@ class TestBuildTree:
         assert by_rel["src/api/handlers.py"] in nodes[by_rel["src/api"]].children
 
     def test_depth(self):
-        nodes = nomnom.build_tree(self._items(
-            ("a", True), ("a/b", True), ("a/b/c.py", False),
-        ))
+        nodes = nomnom.build_tree(
+            self._items(
+                ("a", True),
+                ("a/b", True),
+                ("a/b/c.py", False),
+            )
+        )
         assert [n.depth for n in nodes] == [0, 1, 2]
 
     def test_default_collapsed(self):
-        nodes = nomnom.build_tree(self._items(
-            ("src", True), ("src/main.py", False),
-        ))
+        nodes = nomnom.build_tree(
+            self._items(
+                ("src", True),
+                ("src/main.py", False),
+            )
+        )
         assert all(not n.expanded for n in nodes)
 
 
 class TestVisibleIndices:
     def test_root_always_visible(self):
-        nodes = nomnom.build_tree([
-            nomnom.ScanItem(rel="a", is_dir=True),
-            nomnom.ScanItem(rel="b.py", is_dir=False),
-        ])
+        nodes = nomnom.build_tree(
+            [
+                nomnom.ScanItem(rel="a", is_dir=True),
+                nomnom.ScanItem(rel="b.py", is_dir=False),
+            ]
+        )
         assert nomnom.visible_indices(nodes) == [0, 1]
 
     def test_collapsed_dir_hides_children(self):
-        nodes = nomnom.build_tree([
-            nomnom.ScanItem(rel="src", is_dir=True),
-            nomnom.ScanItem(rel="src/a.py", is_dir=False),
-            nomnom.ScanItem(rel="src/b.py", is_dir=False),
-        ])
+        nodes = nomnom.build_tree(
+            [
+                nomnom.ScanItem(rel="src", is_dir=True),
+                nomnom.ScanItem(rel="src/a.py", is_dir=False),
+                nomnom.ScanItem(rel="src/b.py", is_dir=False),
+            ]
+        )
         # src collapsed (default) -> only src visible
         assert nomnom.visible_indices(nodes) == [0]
         nodes[0].expanded = True
@@ -410,6 +470,7 @@ class TestVisibleIndices:
 
 
 # ---------- cascade_check ----------
+
 
 class TestCascadeCheck:
     def _three_level(self):
@@ -464,24 +525,21 @@ class TestCascadeCheck:
 
 # ---------- render_ascii_tree ----------
 
+
 class TestRenderAsciiTree:
     def test_single_file(self):
         out = nomnom.render_ascii_tree(["a.py"], "repo")
         assert out == "repo/\n└── a.py"
 
     def test_dirs_before_files(self):
-        out = nomnom.render_ascii_tree(
-            ["README.md", "src/main.py"], "repo"
-        )
+        out = nomnom.render_ascii_tree(["README.md", "src/main.py"], "repo")
         lines = out.splitlines()
         assert lines[0] == "repo/"
         # src/ should appear before README.md (dirs first)
         assert lines.index("├── src/") < lines.index("└── README.md")
 
     def test_nested_indentation(self):
-        out = nomnom.render_ascii_tree(
-            ["src/api/handlers.py", "src/api/models.py"], "repo"
-        )
+        out = nomnom.render_ascii_tree(["src/api/handlers.py", "src/api/models.py"], "repo")
         assert "repo/" in out
         assert "src/" in out
         assert "api/" in out
@@ -490,6 +548,7 @@ class TestRenderAsciiTree:
 
 
 # ---------- render_output ----------
+
 
 class TestRenderOutput:
     def test_includes_header_and_files(self, tmp_path):
@@ -502,9 +561,7 @@ class TestRenderOutput:
 
     def test_includes_tree_when_provided(self, tmp_path):
         (tmp_path / "a.py").write_text("x")
-        out = nomnom.render_output(
-            "myrepo", tmp_path, ["a.py"], "myrepo/\n└── a.py"
-        )
+        out = nomnom.render_output("myrepo", tmp_path, ["a.py"], "myrepo/\n└── a.py")
         assert "<file_tree>" in out
         assert "</file_tree>" in out
         assert "└── a.py" in out
@@ -546,6 +603,7 @@ class TestRenderOutput:
 
 # ---------- _unique_path ----------
 
+
 class TestUniquePath:
     def test_returns_base_when_free(self, tmp_path):
         base = tmp_path / "foo.txt"
@@ -582,6 +640,7 @@ class TestUniquePath:
 
 # ---------- pick_output_path ----------
 
+
 class TestPickOutputPath:
     def test_unique_when_no_collision(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
@@ -600,6 +659,7 @@ class TestPickOutputPath:
                 class _T:
                     def strftime(self, _fmt):
                         return fixed
+
                 return _T()
 
         monkeypatch.setattr(nomnom, "datetime", _FrozenDatetime)
@@ -614,6 +674,7 @@ class TestPickOutputPath:
 
 
 # ---------- picker state helpers ----------
+
 
 class TestCycleDestination:
     def test_file_to_clipboard(self):
@@ -639,15 +700,15 @@ class TestCycleDestination:
     def test_allowed_snaps_to_first_when_current_not_allowed(self):
         allowed = (nomnom.Destination.FILE, nomnom.Destination.CLIPBOARD)
         # STDOUT is not in allowed → snap to the first allowed entry.
-        assert nomnom.cycle_destination(nomnom.Destination.STDOUT, allowed) \
-            == nomnom.Destination.FILE
+        assert (
+            nomnom.cycle_destination(nomnom.Destination.STDOUT, allowed) == nomnom.Destination.FILE
+        )
 
 
 class TestCycleVerb:
     def test_full_cycle(self):
         v = nomnom.Verb.BUNDLE
-        for expected in (nomnom.Verb.COMMIT, nomnom.Verb.PR,
-                         nomnom.Verb.ITEM, nomnom.Verb.BUNDLE):
+        for expected in (nomnom.Verb.COMMIT, nomnom.Verb.PR, nomnom.Verb.ITEM, nomnom.Verb.BUNDLE):
             v = nomnom.cycle_verb(v)
             assert v == expected
 
@@ -664,9 +725,14 @@ class TestCycleVerb:
 class TestComputeSummary:
     def _node(self, rel, *, is_dir=False, checked=False, size=0, tokens=0):
         return nomnom.Node(
-            rel=rel, name=rel.rsplit("/", 1)[-1], is_dir=is_dir,
-            depth=rel.count("/"), parent=None,
-            checked=checked, size=size, tokens=tokens,
+            rel=rel,
+            name=rel.rsplit("/", 1)[-1],
+            is_dir=is_dir,
+            depth=rel.count("/"),
+            parent=None,
+            checked=checked,
+            size=size,
+            tokens=tokens,
         )
 
     def test_empty_selection(self):
@@ -734,7 +800,11 @@ class TestFormatFooter:
             (nomnom.Verb.ITEM, "verb: item"),
         ]:
             out = nomnom.format_footer(
-                nomnom.Destination.FILE, True, (3, 1000, 250), 120, verb,
+                nomnom.Destination.FILE,
+                True,
+                (3, 1000, 250),
+                120,
+                verb,
             )
             assert label in out
 
@@ -754,6 +824,7 @@ class TestFormatFooter:
 
 # ---------- --include / --exclude filters ----------
 
+
 class TestApplyIncludeExclude:
     def _items(self, *rels_and_dirs):
         out = []
@@ -767,8 +838,11 @@ class TestApplyIncludeExclude:
 
     def test_include_filters_files_and_keeps_parent_dirs(self):
         items = self._items(
-            ("src", True), ("src/a.py", False), ("src/a.js", False),
-            ("tests", True), ("tests/test_a.py", False),
+            ("src", True),
+            ("src/a.py", False),
+            ("src/a.js", False),
+            ("tests", True),
+            ("tests/test_a.py", False),
         )
         out = nomnom.apply_include_exclude(items, ["*.py"], [])
         rels = [(it.rel, it.is_dir) for it in out]
@@ -781,7 +855,8 @@ class TestApplyIncludeExclude:
 
     def test_exclude_drops_matching(self):
         items = self._items(
-            ("src/a.py", False), ("src/test_a.py", False),
+            ("src/a.py", False),
+            ("src/test_a.py", False),
         )
         out = nomnom.apply_include_exclude(items, [], ["test_*"])
         rels = [it.rel for it in out]
@@ -790,7 +865,8 @@ class TestApplyIncludeExclude:
 
     def test_include_then_exclude(self):
         items = self._items(
-            ("src/a.py", False), ("src/test_a.py", False),
+            ("src/a.py", False),
+            ("src/test_a.py", False),
             ("src/b.js", False),
         )
         out = nomnom.apply_include_exclude(items, ["*.py"], ["test_*"])
@@ -801,7 +877,9 @@ class TestApplyIncludeExclude:
 
     def test_deep_double_star(self):
         items = self._items(
-            ("a", True), ("a/b", True), ("a/b/c.py", False),
+            ("a", True),
+            ("a/b", True),
+            ("a/b/c.py", False),
             ("a/d.js", False),
         )
         out = nomnom.apply_include_exclude(items, ["**/*.py"], [])
@@ -810,7 +888,8 @@ class TestApplyIncludeExclude:
 
     def test_anchored_pattern(self):
         items = self._items(
-            ("src/a.py", False), ("nested/src/a.py", False),
+            ("src/a.py", False),
+            ("nested/src/a.py", False),
         )
         # Leading slash anchors at repo root.
         out = nomnom.apply_include_exclude(items, ["/src/"], [])
@@ -820,6 +899,7 @@ class TestApplyIncludeExclude:
 
 
 # ---------- more menu (picker "m" excursions) ----------
+
 
 class TestMoreMenu:
     def test_more_verbs_are_the_non_picker_verbs(self):
@@ -902,8 +982,10 @@ class TestExtensionsScreen:
         s = nomnom.ExtensionsScreen()
         labels = [section[0] for section in s.sections]
         assert labels == [
-            "Text extensions", "Binary extensions",
-            "Known text names", "Secret patterns",
+            "Text extensions",
+            "Binary extensions",
+            "Known text names",
+            "Secret patterns",
         ]
 
     def test_section_tuple_carries_kind(self):
@@ -914,8 +996,7 @@ class TestExtensionsScreen:
     def test_known_text_extension_present(self):
         s = nomnom.ExtensionsScreen()
         text_section = next(
-            entries for label, _kind, entries in s.sections
-            if label == "Text extensions"
+            entries for label, _kind, entries in s.sections if label == "Text extensions"
         )
         assert ".py" in text_section
 
@@ -958,18 +1039,24 @@ class TestExtensionsScreen:
             called["values"] = list(values)
             called["remove"] = remove
             return nomnom.RegisterResult(
-                target_name="TEXT_EXTENSIONS", added=list(values), wrote=True,
+                target_name="TEXT_EXTENSIONS",
+                added=list(values),
+                wrote=True,
             )
+
         monkeypatch.setattr(nomnom, "register_values", fake_register)
         # Make _load_sections cheap so it doesn't reflect real globals.
         monkeypatch.setattr(
-            nomnom.ExtensionsScreen, "_load_sections",
-            classmethod(lambda cls: [
-                ("Text extensions", "text", [".py"]),
-                ("Binary extensions", "binary", []),
-                ("Known text names", "name", []),
-                ("Secret patterns", "secret", []),
-            ]),
+            nomnom.ExtensionsScreen,
+            "_load_sections",
+            classmethod(
+                lambda cls: [
+                    ("Text extensions", "text", [".py"]),
+                    ("Binary extensions", "binary", []),
+                    ("Known text names", "name", []),
+                    ("Secret patterns", "secret", []),
+                ]
+            ),
         )
         s = nomnom.ExtensionsScreen()
         s.step = "add"
@@ -1005,17 +1092,23 @@ class TestExtensionsScreen:
             removed["values"] = list(values)
             removed["remove"] = remove
             return nomnom.RegisterResult(
-                target_name="TEXT_EXTENSIONS", removed=list(values), wrote=True,
+                target_name="TEXT_EXTENSIONS",
+                removed=list(values),
+                wrote=True,
             )
+
         monkeypatch.setattr(nomnom, "register_values", fake_register)
         monkeypatch.setattr(
-            nomnom.ExtensionsScreen, "_load_sections",
-            classmethod(lambda cls: [
-                ("Text extensions", "text", [".py"]),
-                ("Binary extensions", "binary", []),
-                ("Known text names", "name", []),
-                ("Secret patterns", "secret", []),
-            ]),
+            nomnom.ExtensionsScreen,
+            "_load_sections",
+            classmethod(
+                lambda cls: [
+                    ("Text extensions", "text", [".py"]),
+                    ("Binary extensions", "binary", []),
+                    ("Known text names", "name", []),
+                    ("Secret patterns", "secret", []),
+                ]
+            ),
         )
         s = nomnom.ExtensionsScreen()
         s.handle_key(ord("d"), stdscr=None)
@@ -1029,7 +1122,11 @@ class TestEmitBundle:
         out_dir.mkdir()
         monkeypatch.chdir(out_dir)
         rc, lines = nomnom._emit_bundle(
-            tmp_path.name, tmp_path, ["a.py"], True, nomnom.Destination.FILE,
+            tmp_path.name,
+            tmp_path,
+            ["a.py"],
+            True,
+            nomnom.Destination.FILE,
         )
         assert rc == 0
         bundles = list(out_dir.glob(f"{tmp_path.name}-*.txt"))
@@ -1043,7 +1140,10 @@ class TestEmitBundle:
         monkeypatch.chdir(out_dir)
         monkeypatch.setattr(nomnom, "copy_to_clipboard", lambda _t: False)
         rc, lines = nomnom._emit_bundle(
-            tmp_path.name, tmp_path, ["a.py"], True,
+            tmp_path.name,
+            tmp_path,
+            ["a.py"],
+            True,
             nomnom.Destination.CLIPBOARD,
         )
         assert rc == 0
@@ -1053,12 +1153,15 @@ class TestEmitBundle:
     def test_stdout_writes_to_stdout(self, tmp_path, capsys):
         make_repo(tmp_path, {"a.py": "x\n"})
         rc, lines = nomnom._emit_bundle(
-            tmp_path.name, tmp_path, ["a.py"], False,
+            tmp_path.name,
+            tmp_path,
+            ["a.py"],
+            False,
             nomnom.Destination.STDOUT,
         )
         assert rc == 0
         captured = capsys.readouterr()
-        assert "<file path=\"a.py\">" in captured.out
+        assert '<file path="a.py">' in captured.out
         assert any("stdout" in line for line in lines)
 
 
@@ -1075,6 +1178,7 @@ class TestNomnomError:
 
 
 # ---------- _resolve_git_repo ----------
+
 
 class TestResolveGitRepo:
     def test_raises_on_not_a_directory(self, tmp_path):
@@ -1097,6 +1201,7 @@ class TestResolveGitRepo:
 
 
 # ---------- preview pane ----------
+
 
 class TestRenderPreview:
     def test_text_head(self, tmp_path):
@@ -1148,10 +1253,12 @@ class TestScriptedBundle:
         make_repo(tmp_path, {"a.py": "print('a')\n", "b.py": "print('b')\n"})
         r = subprocess.run(
             [sys.executable, str(NOMNOM_PATH), "--all", "--stdout", str(tmp_path)],
-            capture_output=True, text=True, check=True,
+            capture_output=True,
+            text=True,
+            check=True,
         )
-        assert "<file path=\"a.py\">" in r.stdout
-        assert "<file path=\"b.py\">" in r.stdout
+        assert '<file path="a.py">' in r.stdout
+        assert '<file path="b.py">' in r.stdout
         assert "wrote " in r.stderr
 
     def test_all_writes_file_to_cwd(self, tmp_path):
@@ -1162,23 +1269,40 @@ class TestScriptedBundle:
         out_dir.mkdir()
         r = subprocess.run(
             [sys.executable, str(NOMNOM_PATH), "--all", str(repo)],
-            capture_output=True, text=True, cwd=out_dir, check=True,
+            capture_output=True,
+            text=True,
+            cwd=out_dir,
+            check=True,
         )
         bundles = list(out_dir.glob("repo-*.txt"))
         assert len(bundles) == 1
         body = bundles[0].read_text()
-        assert "<file path=\"a.py\">" in body
+        assert '<file path="a.py">' in body
         assert "wrote " in r.stderr
 
     def test_include_filters_via_all_stdout(self, tmp_path):
-        make_repo(tmp_path, {
-            "src": {"a.py": "py\n", "b.js": "js\n"},
-            "test_a.py": "t\n",
-        })
+        make_repo(
+            tmp_path,
+            {
+                "src": {"a.py": "py\n", "b.js": "js\n"},
+                "test_a.py": "t\n",
+            },
+        )
         r = subprocess.run(
-            [sys.executable, str(NOMNOM_PATH), "--all", "--stdout",
-             "--include", "*.py", "--exclude", "test_*", str(tmp_path)],
-            capture_output=True, text=True, check=True,
+            [
+                sys.executable,
+                str(NOMNOM_PATH),
+                "--all",
+                "--stdout",
+                "--include",
+                "*.py",
+                "--exclude",
+                "test_*",
+                str(tmp_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
         )
         assert "src/a.py" in r.stdout
         assert "src/b.js" not in r.stdout
@@ -1187,9 +1311,17 @@ class TestScriptedBundle:
     def test_no_match_exits_cleanly(self, tmp_path):
         make_repo(tmp_path, {"a.js": "js\n"})
         r = subprocess.run(
-            [sys.executable, str(NOMNOM_PATH), "--all", "--stdout",
-             "--include", "*.py", str(tmp_path)],
-            capture_output=True, text=True,
+            [
+                sys.executable,
+                str(NOMNOM_PATH),
+                "--all",
+                "--stdout",
+                "--include",
+                "*.py",
+                str(tmp_path),
+            ],
+            capture_output=True,
+            text=True,
         )
         assert r.returncode == 0
         assert "no files matched" in r.stderr
@@ -1199,7 +1331,8 @@ class TestScriptedBundle:
         make_repo(tmp_path, {"a.py": "x\n"})
         r = subprocess.run(
             [sys.executable, str(NOMNOM_PATH), str(tmp_path)],
-            capture_output=True, text=True,
+            capture_output=True,
+            text=True,
             stdin=subprocess.DEVNULL,
         )
         assert r.returncode == 1
@@ -1207,6 +1340,7 @@ class TestScriptedBundle:
 
 
 # ---------- is_binary extension shortcuts ----------
+
 
 class TestIsBinaryExtensions:
     def test_known_text_extension_skips_byte_sniff(self, tmp_path):
@@ -1234,33 +1368,40 @@ class TestIsBinaryExtensions:
 
 # ---------- secret files ----------
 
+
 class TestIsSecretFile:
-    @pytest.mark.parametrize("name", [
-        ".env",
-        ".env.production",
-        ".env.local",
-        "cert.pem",
-        "private.key",
-        "id_rsa",
-        "id_ed25519",
-        ".netrc",
-        ".npmrc",
-        ".pypirc",
-        "secrets.yaml",
-        "credentials",
-        "credentials.json",
-        "keystore.pfx",
-    ])
+    @pytest.mark.parametrize(
+        "name",
+        [
+            ".env",
+            ".env.production",
+            ".env.local",
+            "cert.pem",
+            "private.key",
+            "id_rsa",
+            "id_ed25519",
+            ".netrc",
+            ".npmrc",
+            ".pypirc",
+            "secrets.yaml",
+            "credentials",
+            "credentials.json",
+            "keystore.pfx",
+        ],
+    )
     def test_secret_names_match(self, name):
         assert nomnom.is_secret_file(name) is True
 
-    @pytest.mark.parametrize("name", [
-        "env.example",
-        "keys.txt",
-        "id_rsa.pub",
-        "README.md",
-        "config.yaml",
-    ])
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "env.example",
+            "keys.txt",
+            "id_rsa.pub",
+            "README.md",
+            "config.yaml",
+        ],
+    )
     def test_safe_names_do_not_match(self, name):
         assert nomnom.is_secret_file(name) is False
 
@@ -1298,11 +1439,13 @@ class TestScanReposSkipSecrets:
 
 # ---------- clipboard ----------
 
+
 class TestClipboardDetect:
     def test_pbcopy_wins_when_present(self, monkeypatch):
         monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
         monkeypatch.setattr(
-            nomnom.shutil, "which",
+            nomnom.shutil,
+            "which",
             lambda c: "/usr/bin/pbcopy" if c == "pbcopy" else None,
         )
         assert nomnom.detect_clipboard_cmd() == ["pbcopy"]
@@ -1311,9 +1454,7 @@ class TestClipboardDetect:
         monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
         avail = {"xclip": "/usr/bin/xclip"}
         monkeypatch.setattr(nomnom.shutil, "which", lambda c: avail.get(c))
-        assert nomnom.detect_clipboard_cmd() == [
-            "xclip", "-selection", "clipboard"
-        ]
+        assert nomnom.detect_clipboard_cmd() == ["xclip", "-selection", "clipboard"]
 
     def test_wayland_prefers_wl_copy(self, monkeypatch):
         monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
@@ -1325,9 +1466,7 @@ class TestClipboardDetect:
         monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
         avail = {"xsel": "/usr/bin/xsel"}
         monkeypatch.setattr(nomnom.shutil, "which", lambda c: avail.get(c))
-        assert nomnom.detect_clipboard_cmd() == [
-            "xsel", "--clipboard", "--input"
-        ]
+        assert nomnom.detect_clipboard_cmd() == ["xsel", "--clipboard", "--input"]
 
     def test_returns_none_when_nothing_available(self, monkeypatch):
         monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
@@ -1341,7 +1480,10 @@ class TestCopyToClipboard:
 
         def fake_run(cmd, input, text, check):
             captured.update(cmd=cmd, input=input, text=text, check=check)
-            class R: pass
+
+            class R:
+                pass
+
             return R()
 
         monkeypatch.setattr(nomnom, "detect_clipboard_cmd", lambda: ["pbcopy"])
@@ -1369,6 +1511,7 @@ class TestCopyToClipboard:
 
 
 # ---------- register / unregister ----------
+
 
 def make_fixture(
     tmp_path,
@@ -1595,6 +1738,7 @@ class TestRegister:
 
 # ---------- git/gh bundle helpers ----------
 
+
 def _git(args: list[str], cwd: Path) -> None:
     env = {
         **os.environ,
@@ -1604,13 +1748,20 @@ def _git(args: list[str], cwd: Path) -> None:
         "GIT_COMMITTER_EMAIL": "test@nomnom.local",
     }
     subprocess.run(
-        ["git", *args], cwd=str(cwd), env=env,
-        check=True, capture_output=True, text=True,
+        ["git", *args],
+        cwd=str(cwd),
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
     )
 
 
 def make_git_repo(
-    root: Path, *, initial: dict | None = None, message: str = "init",
+    root: Path,
+    *,
+    initial: dict | None = None,
+    message: str = "init",
 ) -> None:
     root.mkdir(parents=True, exist_ok=True)
     _git(["init", "-q", "-b", "main"], root)
@@ -1636,10 +1787,12 @@ def _make_run_stub(table: dict[tuple[str, ...], tuple[int, str, str]]):
             if tuple(cmd[: len(k)]) == k:
                 return v
         return original(cmd, cwd)
+
     return stub
 
 
 # ---------- cmd_commit ----------
+
 
 class TestCommitBundle:
     def test_happy_path_writes_bundle(self, tmp_path, monkeypatch, capsys):
@@ -1659,11 +1812,11 @@ class TestCommitBundle:
         bundles = list(out_dir.glob("myrepo-main-commit-*.txt"))
         assert len(bundles) == 1
         text = bundles[0].read_text()
-        assert "<section name=\"git_status\">" in text
-        assert "<section name=\"diff_summary\">" in text
-        assert "<section name=\"staged_diff\">" in text
-        assert "<section name=\"unstaged_diff\">" in text
-        assert "<section name=\"recent_commits\">" in text
+        assert '<section name="git_status">' in text
+        assert '<section name="diff_summary">' in text
+        assert '<section name="staged_diff">' in text
+        assert '<section name="unstaged_diff">' in text
+        assert '<section name="recent_commits">' in text
         assert "<file_tree>" in text
         assert "a.txt" in text and "b.txt" in text
 
@@ -1684,7 +1837,9 @@ class TestCommitBundle:
             nomnom.cmd_commit(str(repo))
 
     def test_detached_head_uses_sha_in_filename(
-        self, tmp_path, monkeypatch,
+        self,
+        tmp_path,
+        monkeypatch,
     ):
         repo = tmp_path / "dh"
         make_git_repo(repo, initial={"a.txt": "1\n"})
@@ -1732,12 +1887,14 @@ class TestCommitBundle:
 
 # ---------- cmd_pr ----------
 
+
 class TestPrBundle:
     def test_missing_gh_errors(self, tmp_path, monkeypatch):
         repo = tmp_path / "p"
         make_git_repo(repo, initial={"a.txt": "1\n"})
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: None if name == "gh" else "/bin/git")
+        monkeypatch.setattr(
+            nomnom.shutil, "which", lambda name: None if name == "gh" else "/bin/git"
+        )
         monkeypatch.chdir(tmp_path)
         with pytest.raises(nomnom.NomnomError, match="requires gh"):
             nomnom.cmd_pr(str(repo), base=None)
@@ -1751,14 +1908,15 @@ class TestPrBundle:
         _git(["commit", "-q", "-m", "feature change"], repo)
 
         # Pretend gh exists.
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: f"/usr/bin/{name}")
+        monkeypatch.setattr(nomnom.shutil, "which", lambda name: f"/usr/bin/{name}")
         # Stub gh calls; let git calls fall through.
-        stub = _make_run_stub({
-            ("gh", "repo", "view"): (0, "main\n", ""),
-            ("gh", "pr", "view"): (1, "", "no pull requests found"),
-            ("gh", "pr", "list"): (0, "[]", ""),
-        })
+        stub = _make_run_stub(
+            {
+                ("gh", "repo", "view"): (0, "main\n", ""),
+                ("gh", "pr", "view"): (1, "", "no pull requests found"),
+                ("gh", "pr", "list"): (0, "[]", ""),
+            }
+        )
         monkeypatch.setattr(nomnom, "_run", stub)
 
         out_dir = tmp_path / "out"
@@ -1769,10 +1927,10 @@ class TestPrBundle:
         bundles = list(out_dir.glob("p-feature-pr-*.txt"))
         assert len(bundles) == 1
         text = bundles[0].read_text()
-        assert "<section name=\"existing_pr\">\nnone\n\n</section>" in text
-        assert "<section name=\"branch_info\">" in text
+        assert '<section name="existing_pr">\nnone\n\n</section>' in text
+        assert '<section name="branch_info">' in text
         assert "base:   main" in text
-        assert "<section name=\"diff\">" in text
+        assert '<section name="diff">' in text
 
     def test_existing_pr_renders_body(self, tmp_path, monkeypatch):
         repo = tmp_path / "p"
@@ -1782,21 +1940,24 @@ class TestPrBundle:
         _git(["add", "a.txt"], repo)
         _git(["commit", "-q", "-m", "feature change"], repo)
 
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: f"/usr/bin/{name}")
-        pr_payload = json.dumps({
-            "number": 42,
-            "url": "https://github.com/x/y/pull/42",
-            "title": "Add feature",
-            "body": "describe the feature here",
-            "headRefName": "feature",
-            "baseRefName": "main",
-        })
-        stub = _make_run_stub({
-            ("gh", "repo", "view"): (0, "main\n", ""),
-            ("gh", "pr", "view"): (0, pr_payload, ""),
-            ("gh", "pr", "list"): (0, "[]", ""),
-        })
+        monkeypatch.setattr(nomnom.shutil, "which", lambda name: f"/usr/bin/{name}")
+        pr_payload = json.dumps(
+            {
+                "number": 42,
+                "url": "https://github.com/x/y/pull/42",
+                "title": "Add feature",
+                "body": "describe the feature here",
+                "headRefName": "feature",
+                "baseRefName": "main",
+            }
+        )
+        stub = _make_run_stub(
+            {
+                ("gh", "repo", "view"): (0, "main\n", ""),
+                ("gh", "pr", "view"): (0, pr_payload, ""),
+                ("gh", "pr", "list"): (0, "[]", ""),
+            }
+        )
         monkeypatch.setattr(nomnom, "_run", stub)
 
         out_dir = tmp_path / "out"
@@ -1818,8 +1979,7 @@ class TestPrBundle:
         _git(["add", "a.txt"], repo)
         _git(["commit", "-q", "-m", "x"], repo)
 
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: f"/usr/bin/{name}")
+        monkeypatch.setattr(nomnom.shutil, "which", lambda name: f"/usr/bin/{name}")
         calls: list[list[str]] = []
         real_run = nomnom._run
 
@@ -1850,8 +2010,7 @@ class TestPrBundle:
         _git(["commit", "-q", "-m", "second"], repo)
         _git(["checkout", "-q", "--detach", "HEAD"], repo)
 
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: f"/usr/bin/{name}")
+        monkeypatch.setattr(nomnom.shutil, "which", lambda name: f"/usr/bin/{name}")
         monkeypatch.chdir(tmp_path)
         with pytest.raises(nomnom.NomnomError, match="detached"):
             nomnom.cmd_pr(str(repo), base="main")
@@ -1865,16 +2024,19 @@ class TestPrBundle:
         _git(["commit", "-q", "-m", "x"], repo)
 
         long_body = "x" * 800
-        merged_payload = json.dumps([
-            {"title": "Old PR", "body": long_body},
-        ])
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: f"/usr/bin/{name}")
-        stub = _make_run_stub({
-            ("gh", "repo", "view"): (0, "main\n", ""),
-            ("gh", "pr", "view"): (1, "", "no pr"),
-            ("gh", "pr", "list"): (0, merged_payload, ""),
-        })
+        merged_payload = json.dumps(
+            [
+                {"title": "Old PR", "body": long_body},
+            ]
+        )
+        monkeypatch.setattr(nomnom.shutil, "which", lambda name: f"/usr/bin/{name}")
+        stub = _make_run_stub(
+            {
+                ("gh", "repo", "view"): (0, "main\n", ""),
+                ("gh", "pr", "view"): (1, "", "no pr"),
+                ("gh", "pr", "list"): (0, merged_payload, ""),
+            }
+        )
         monkeypatch.setattr(nomnom, "_run", stub)
         out_dir = tmp_path / "out"
         out_dir.mkdir()
@@ -1889,6 +2051,7 @@ class TestPrBundle:
 
 # ---------- cmd_item_pr ----------
 
+
 def _review_stub(payloads: dict, original_run, diff_called: list | None = None):
     """Stub for nomnom._run that routes review-mode gh calls.
 
@@ -1897,6 +2060,7 @@ def _review_stub(payloads: dict, original_run, diff_called: list | None = None):
       "timeline", "checks", "diff" (optional).
     Anything else falls through to the captured original `_run`.
     """
+
     def stub(cmd, cwd):
         t = tuple(cmd)
         if t[:3] == ("gh", "repo", "view"):
@@ -1920,20 +2084,31 @@ def _review_stub(payloads: dict, original_run, diff_called: list | None = None):
             if url.endswith("/timeline"):
                 return payloads.get("timeline", (0, "[]", ""))
         return original_run(cmd, cwd)
+
     return stub
 
 
 def _minimal_pr_payload(number: int = 1) -> str:
-    return json.dumps({
-        "number": number, "url": f"https://github.com/owner/name/pull/{number}",
-        "title": "t", "body": "",
-        "author": {"login": "a"}, "state": "OPEN",
-        "headRefName": "f", "baseRefName": "main",
-        "labels": [], "milestone": None, "isDraft": False,
-        "createdAt": "2026-01-01T00:00:00Z",
-        "updatedAt": "2026-01-01T00:00:00Z",
-        "commits": [], "files": [], "closingIssuesReferences": [],
-    })
+    return json.dumps(
+        {
+            "number": number,
+            "url": f"https://github.com/owner/name/pull/{number}",
+            "title": "t",
+            "body": "",
+            "author": {"login": "a"},
+            "state": "OPEN",
+            "headRefName": "f",
+            "baseRefName": "main",
+            "labels": [],
+            "milestone": None,
+            "isDraft": False,
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z",
+            "commits": [],
+            "files": [],
+            "closingIssuesReferences": [],
+        }
+    )
 
 
 class TestItemPrBundle:
@@ -1941,31 +2116,34 @@ class TestItemPrBundle:
         repo = tmp_path / "p"
         make_git_repo(repo, initial={"a.txt": "1\n"})
         monkeypatch.setattr(
-            nomnom.shutil, "which",
+            nomnom.shutil,
+            "which",
             lambda name: None if name == "gh" else "/bin/git",
         )
         monkeypatch.chdir(tmp_path)
         with pytest.raises(nomnom.NomnomError, match="requires gh"):
             nomnom.cmd_item_pr(
-                str(repo), pr_number=1, include_diff=False,
+                str(repo),
+                pr_number=1,
+                include_diff=False,
             )
 
     def test_invalid_pr_number_errors(self, tmp_path, monkeypatch):
         repo = tmp_path / "p"
         make_git_repo(repo, initial={"a.txt": "1\n"})
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: f"/usr/bin/{name}")
+        monkeypatch.setattr(nomnom.shutil, "which", lambda name: f"/usr/bin/{name}")
         monkeypatch.chdir(tmp_path)
         with pytest.raises(nomnom.NomnomError, match="must be positive"):
             nomnom.cmd_item_pr(
-                str(repo), pr_number=0, include_diff=False,
+                str(repo),
+                pr_number=0,
+                include_diff=False,
             )
 
     def test_pr_not_found_surfaces_gh_stderr(self, tmp_path, monkeypatch):
         repo = tmp_path / "p"
         make_git_repo(repo, initial={"a.txt": "1\n"})
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: f"/usr/bin/{name}")
+        monkeypatch.setattr(nomnom.shutil, "which", lambda name: f"/usr/bin/{name}")
         original_run = nomnom._run
         stub = _review_stub(
             {
@@ -1978,7 +2156,9 @@ class TestItemPrBundle:
         monkeypatch.chdir(tmp_path)
         with pytest.raises(nomnom.NomnomError) as ei:
             nomnom.cmd_item_pr(
-                str(repo), pr_number=42, include_diff=False,
+                str(repo),
+                pr_number=42,
+                include_diff=False,
             )
         msg = str(ei.value)
         assert "no pull request" in msg
@@ -1987,8 +2167,7 @@ class TestItemPrBundle:
     def test_repo_view_failure_surfaces_error(self, tmp_path, monkeypatch):
         repo = tmp_path / "p"
         make_git_repo(repo, initial={"a.txt": "1\n"})
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: f"/usr/bin/{name}")
+        monkeypatch.setattr(nomnom.shutil, "which", lambda name: f"/usr/bin/{name}")
         original_run = nomnom._run
         stub = _review_stub(
             {
@@ -2001,14 +2180,15 @@ class TestItemPrBundle:
         monkeypatch.chdir(tmp_path)
         with pytest.raises(nomnom.NomnomError, match="no remote configured"):
             nomnom.cmd_item_pr(
-                str(repo), pr_number=1, include_diff=False,
+                str(repo),
+                pr_number=1,
+                include_diff=False,
             )
 
     def test_happy_path_minimal_pr(self, tmp_path, monkeypatch):
         repo = tmp_path / "p"
         make_git_repo(repo, initial={"a.txt": "1\n"})
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: f"/usr/bin/{name}")
+        monkeypatch.setattr(nomnom.shutil, "which", lambda name: f"/usr/bin/{name}")
         original_run = nomnom._run
         stub = _review_stub(
             {
@@ -2023,16 +2203,25 @@ class TestItemPrBundle:
         out_dir.mkdir()
         monkeypatch.chdir(out_dir)
         rc = nomnom.cmd_item_pr(
-            str(repo), pr_number=7, include_diff=False,
+            str(repo),
+            pr_number=7,
+            include_diff=False,
         )
         assert rc == 0
         bundles = list(out_dir.glob("p-pr-7-*.txt"))
         assert len(bundles) == 1
         text = bundles[0].read_text()
         for sec in (
-            "pr_meta", "pr_body", "linked_issues", "commits",
-            "diff_summary", "reviews", "issue_comments",
-            "review_comments", "timeline", "checks",
+            "pr_meta",
+            "pr_body",
+            "linked_issues",
+            "commits",
+            "diff_summary",
+            "reviews",
+            "issue_comments",
+            "review_comments",
+            "timeline",
+            "checks",
         ):
             assert f'<section name="{sec}">' in text
         # All optional sections fall back to (none).
@@ -2044,75 +2233,125 @@ class TestItemPrBundle:
     def test_full_pr_renders_all_sections(self, tmp_path, monkeypatch):
         repo = tmp_path / "p"
         make_git_repo(repo, initial={"a.txt": "1\n"})
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: f"/usr/bin/{name}")
-        pr_payload = json.dumps({
-            "number": 99,
-            "url": "https://github.com/owner/name/pull/99",
-            "title": "Big change", "body": "describe the change",
-            "author": {"login": "alice"}, "state": "OPEN",
-            "headRefName": "feat", "baseRefName": "main",
-            "labels": [{"name": "bug"}, {"name": "ui"}],
-            "milestone": {"title": "v1.0"},
-            "isDraft": False,
-            "createdAt": "2026-01-01T00:00:00Z",
-            "updatedAt": "2026-01-02T00:00:00Z",
-            "commits": [
-                {"oid": "abc1234deadbeef", "messageHeadline": "first commit"},
-                {"oid": "def5678cafebabe", "messageHeadline": "second commit"},
-            ],
-            "files": [
-                {"path": "src/a.py", "additions": 5, "deletions": 1},
-                {"path": "src/b.py", "additions": 3, "deletions": 0},
-            ],
-            "closingIssuesReferences": [
-                {"number": 12, "title": "old bug",
-                 "url": "https://github.com/owner/name/issues/12",
-                 "state": "OPEN"},
-            ],
-        })
-        comments_payload = json.dumps([
-            {"user": {"login": "bob"}, "body": "lgtm",
-             "created_at": "2026-01-01T01:00:00Z"},
-        ])
-        reviews_payload = json.dumps([
-            {"user": {"login": "carol"}, "state": "APPROVED",
-             "submitted_at": "2026-01-01T02:00:00Z", "body": "ship it"},
-        ])
-        threads_payload = json.dumps({
-            "data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [
+        monkeypatch.setattr(nomnom.shutil, "which", lambda name: f"/usr/bin/{name}")
+        pr_payload = json.dumps(
+            {
+                "number": 99,
+                "url": "https://github.com/owner/name/pull/99",
+                "title": "Big change",
+                "body": "describe the change",
+                "author": {"login": "alice"},
+                "state": "OPEN",
+                "headRefName": "feat",
+                "baseRefName": "main",
+                "labels": [{"name": "bug"}, {"name": "ui"}],
+                "milestone": {"title": "v1.0"},
+                "isDraft": False,
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-02T00:00:00Z",
+                "commits": [
+                    {"oid": "abc1234deadbeef", "messageHeadline": "first commit"},
+                    {"oid": "def5678cafebabe", "messageHeadline": "second commit"},
+                ],
+                "files": [
+                    {"path": "src/a.py", "additions": 5, "deletions": 1},
+                    {"path": "src/b.py", "additions": 3, "deletions": 0},
+                ],
+                "closingIssuesReferences": [
+                    {
+                        "number": 12,
+                        "title": "old bug",
+                        "url": "https://github.com/owner/name/issues/12",
+                        "state": "OPEN",
+                    },
+                ],
+            }
+        )
+        comments_payload = json.dumps(
+            [
+                {"user": {"login": "bob"}, "body": "lgtm", "created_at": "2026-01-01T01:00:00Z"},
+            ]
+        )
+        reviews_payload = json.dumps(
+            [
                 {
-                    "isResolved": True, "isOutdated": False,
-                    "path": "src/a.py", "line": 42,
-                    "comments": {"nodes": [
-                        {"author": {"login": "carol"},
-                         "body": "rename this",
-                         "createdAt": "2026-01-01T02:30:00Z"},
-                    ]},
+                    "user": {"login": "carol"},
+                    "state": "APPROVED",
+                    "submitted_at": "2026-01-01T02:00:00Z",
+                    "body": "ship it",
+                },
+            ]
+        )
+        threads_payload = json.dumps(
+            {
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "reviewThreads": {
+                                "nodes": [
+                                    {
+                                        "isResolved": True,
+                                        "isOutdated": False,
+                                        "path": "src/a.py",
+                                        "line": 42,
+                                        "comments": {
+                                            "nodes": [
+                                                {
+                                                    "author": {"login": "carol"},
+                                                    "body": "rename this",
+                                                    "createdAt": "2026-01-01T02:30:00Z",
+                                                },
+                                            ]
+                                        },
+                                    },
+                                    {
+                                        "isResolved": False,
+                                        "isOutdated": True,
+                                        "path": "src/b.py",
+                                        "line": 7,
+                                        "comments": {
+                                            "nodes": [
+                                                {
+                                                    "author": {"login": "dave"},
+                                                    "body": "old context",
+                                                    "createdAt": "2026-01-01T03:00:00Z",
+                                                },
+                                            ]
+                                        },
+                                    },
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        )
+        timeline_payload = json.dumps(
+            [
+                {
+                    "event": "labeled",
+                    "actor": {"login": "alice"},
+                    "created_at": "2026-01-01T00:30:00Z",
+                    "label": {"name": "ui"},
                 },
                 {
-                    "isResolved": False, "isOutdated": True,
-                    "path": "src/b.py", "line": 7,
-                    "comments": {"nodes": [
-                        {"author": {"login": "dave"},
-                         "body": "old context",
-                         "createdAt": "2026-01-01T03:00:00Z"},
-                    ]},
+                    "event": "review_requested",
+                    "actor": {"login": "alice"},
+                    "created_at": "2026-01-01T01:30:00Z",
+                    "requested_reviewer": {"login": "carol"},
                 },
-            ]}}}}
-        })
-        timeline_payload = json.dumps([
-            {"event": "labeled", "actor": {"login": "alice"},
-             "created_at": "2026-01-01T00:30:00Z",
-             "label": {"name": "ui"}},
-            {"event": "review_requested", "actor": {"login": "alice"},
-             "created_at": "2026-01-01T01:30:00Z",
-             "requested_reviewer": {"login": "carol"}},
-        ])
-        checks_payload = json.dumps([
-            {"name": "build", "state": "SUCCESS",
-             "workflow": "CI", "link": "https://ci.example/build"},
-        ])
+            ]
+        )
+        checks_payload = json.dumps(
+            [
+                {
+                    "name": "build",
+                    "state": "SUCCESS",
+                    "workflow": "CI",
+                    "link": "https://ci.example/build",
+                },
+            ]
+        )
         original_run = nomnom._run
         stub = _review_stub(
             {
@@ -2132,7 +2371,9 @@ class TestItemPrBundle:
         out_dir.mkdir()
         monkeypatch.chdir(out_dir)
         rc = nomnom.cmd_item_pr(
-            str(repo), pr_number=99, include_diff=False,
+            str(repo),
+            pr_number=99,
+            include_diff=False,
         )
         assert rc == 0
         text = next(out_dir.glob("p-pr-99-*.txt")).read_text()
@@ -2170,31 +2411,72 @@ class TestItemPrBundle:
         assert "src/" in text
 
     def test_review_comments_grouped_by_file_then_line(
-        self, tmp_path, monkeypatch,
+        self,
+        tmp_path,
+        monkeypatch,
     ):
         repo = tmp_path / "p"
         make_git_repo(repo, initial={"a.txt": "1\n"})
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: f"/usr/bin/{name}")
-        threads_payload = json.dumps({
-            "data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [
-                {"isResolved": False, "isOutdated": False,
-                 "path": "src/b.py", "line": 5,
-                 "comments": {"nodes": [
-                     {"author": {"login": "x"}, "body": "b5",
-                      "createdAt": "t"}]}},
-                {"isResolved": False, "isOutdated": False,
-                 "path": "src/a.py", "line": 20,
-                 "comments": {"nodes": [
-                     {"author": {"login": "x"}, "body": "a20",
-                      "createdAt": "t"}]}},
-                {"isResolved": False, "isOutdated": False,
-                 "path": "src/a.py", "line": 10,
-                 "comments": {"nodes": [
-                     {"author": {"login": "x"}, "body": "a10",
-                      "createdAt": "t"}]}},
-            ]}}}}
-        })
+        monkeypatch.setattr(nomnom.shutil, "which", lambda name: f"/usr/bin/{name}")
+        threads_payload = json.dumps(
+            {
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "reviewThreads": {
+                                "nodes": [
+                                    {
+                                        "isResolved": False,
+                                        "isOutdated": False,
+                                        "path": "src/b.py",
+                                        "line": 5,
+                                        "comments": {
+                                            "nodes": [
+                                                {
+                                                    "author": {"login": "x"},
+                                                    "body": "b5",
+                                                    "createdAt": "t",
+                                                }
+                                            ]
+                                        },
+                                    },
+                                    {
+                                        "isResolved": False,
+                                        "isOutdated": False,
+                                        "path": "src/a.py",
+                                        "line": 20,
+                                        "comments": {
+                                            "nodes": [
+                                                {
+                                                    "author": {"login": "x"},
+                                                    "body": "a20",
+                                                    "createdAt": "t",
+                                                }
+                                            ]
+                                        },
+                                    },
+                                    {
+                                        "isResolved": False,
+                                        "isOutdated": False,
+                                        "path": "src/a.py",
+                                        "line": 10,
+                                        "comments": {
+                                            "nodes": [
+                                                {
+                                                    "author": {"login": "x"},
+                                                    "body": "a10",
+                                                    "createdAt": "t",
+                                                }
+                                            ]
+                                        },
+                                    },
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        )
         original_run = nomnom._run
         stub = _review_stub(
             {
@@ -2210,7 +2492,9 @@ class TestItemPrBundle:
         out_dir.mkdir()
         monkeypatch.chdir(out_dir)
         nomnom.cmd_item_pr(
-            str(repo), pr_number=5, include_diff=False,
+            str(repo),
+            pr_number=5,
+            include_diff=False,
         )
         text = next(out_dir.glob("p-pr-5-*.txt")).read_text()
         i_a10 = text.index("## src/a.py:10")
@@ -2221,21 +2505,22 @@ class TestItemPrBundle:
     def test_timeline_filters_noise(self, tmp_path, monkeypatch):
         repo = tmp_path / "p"
         make_git_repo(repo, initial={"a.txt": "1\n"})
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: f"/usr/bin/{name}")
-        timeline_payload = json.dumps([
-            {"event": "labeled", "actor": {"login": "a"},
-             "created_at": "t1"},
-            {"event": "subscribed", "actor": {"login": "a"},
-             "created_at": "t2"},
-            {"event": "mentioned", "actor": {"login": "a"},
-             "created_at": "t3"},
-            {"event": "ready_for_review", "actor": {"login": "a"},
-             "created_at": "t4"},
-            {"event": "head_ref_force_pushed", "actor": {"login": "a"},
-             "created_at": "t5",
-             "before": "abcdef0aaaaaaaa", "after": "1234567bbbbbbbb"},
-        ])
+        monkeypatch.setattr(nomnom.shutil, "which", lambda name: f"/usr/bin/{name}")
+        timeline_payload = json.dumps(
+            [
+                {"event": "labeled", "actor": {"login": "a"}, "created_at": "t1"},
+                {"event": "subscribed", "actor": {"login": "a"}, "created_at": "t2"},
+                {"event": "mentioned", "actor": {"login": "a"}, "created_at": "t3"},
+                {"event": "ready_for_review", "actor": {"login": "a"}, "created_at": "t4"},
+                {
+                    "event": "head_ref_force_pushed",
+                    "actor": {"login": "a"},
+                    "created_at": "t5",
+                    "before": "abcdef0aaaaaaaa",
+                    "after": "1234567bbbbbbbb",
+                },
+            ]
+        )
         original_run = nomnom._run
         stub = _review_stub(
             {
@@ -2251,7 +2536,9 @@ class TestItemPrBundle:
         out_dir.mkdir()
         monkeypatch.chdir(out_dir)
         nomnom.cmd_item_pr(
-            str(repo), pr_number=8, include_diff=False,
+            str(repo),
+            pr_number=8,
+            include_diff=False,
         )
         text = next(out_dir.glob("p-pr-8-*.txt")).read_text()
         assert "ready_for_review" in text
@@ -2264,8 +2551,7 @@ class TestItemPrBundle:
     def test_diff_off_by_default(self, tmp_path, monkeypatch):
         repo = tmp_path / "p"
         make_git_repo(repo, initial={"a.txt": "1\n"})
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: f"/usr/bin/{name}")
+        monkeypatch.setattr(nomnom.shutil, "which", lambda name: f"/usr/bin/{name}")
         original_run = nomnom._run
         diff_called: list = []
         stub = _review_stub(
@@ -2283,7 +2569,9 @@ class TestItemPrBundle:
         out_dir.mkdir()
         monkeypatch.chdir(out_dir)
         nomnom.cmd_item_pr(
-            str(repo), pr_number=1, include_diff=False,
+            str(repo),
+            pr_number=1,
+            include_diff=False,
         )
         assert diff_called == []
         text = next(out_dir.glob("p-pr-1-*.txt")).read_text()
@@ -2292,8 +2580,7 @@ class TestItemPrBundle:
     def test_diff_flag_includes_diff(self, tmp_path, monkeypatch):
         repo = tmp_path / "p"
         make_git_repo(repo, initial={"a.txt": "1\n"})
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: f"/usr/bin/{name}")
+        monkeypatch.setattr(nomnom.shutil, "which", lambda name: f"/usr/bin/{name}")
         original_run = nomnom._run
         diff_called: list = []
         stub = _review_stub(
@@ -2311,7 +2598,9 @@ class TestItemPrBundle:
         out_dir.mkdir()
         monkeypatch.chdir(out_dir)
         nomnom.cmd_item_pr(
-            str(repo), pr_number=2, include_diff=True,
+            str(repo),
+            pr_number=2,
+            include_diff=True,
         )
         assert len(diff_called) == 1
         text = next(out_dir.glob("p-pr-2-*.txt")).read_text()
@@ -2321,8 +2610,7 @@ class TestItemPrBundle:
     def test_copy_flag_writes_to_clipboard(self, tmp_path, monkeypatch):
         repo = tmp_path / "p"
         make_git_repo(repo, initial={"a.txt": "1\n"})
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: f"/usr/bin/{name}")
+        monkeypatch.setattr(nomnom.shutil, "which", lambda name: f"/usr/bin/{name}")
         original_run = nomnom._run
         stub = _review_stub(
             {
@@ -2335,7 +2623,8 @@ class TestItemPrBundle:
 
         captured: list[str] = []
         monkeypatch.setattr(
-            nomnom, "copy_to_clipboard",
+            nomnom,
+            "copy_to_clipboard",
             lambda text: (captured.append(text), True)[1],
         )
 
@@ -2343,7 +2632,9 @@ class TestItemPrBundle:
         out_dir.mkdir()
         monkeypatch.chdir(out_dir)
         rc = nomnom.cmd_item_pr(
-            str(repo), pr_number=3, include_diff=False,
+            str(repo),
+            pr_number=3,
+            include_diff=False,
             destination=nomnom.Destination.CLIPBOARD,
         )
         assert rc == 0
@@ -2359,42 +2650,69 @@ class TestItemIssueBundle:
     def test_happy_path(self, tmp_path, monkeypatch):
         repo = tmp_path / "p"
         make_git_repo(repo, initial={"a.txt": "1\n"})
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: f"/usr/bin/{name}")
-        issue_payload = json.dumps({
-            "number": 42, "title": "broken thing",
-            "html_url": "https://github.com/owner/name/issues/42",
-            "body": "describe the issue",
-            "user": {"login": "alice"},
-            "state": "open",
-            "labels": [{"name": "bug"}],
-            "milestone": {"title": "v1.0"},
-            "assignees": [{"login": "bob"}],
-            "created_at": "2026-01-01T00:00:00Z",
-            "updated_at": "2026-01-02T00:00:00Z",
-        })
-        comments_payload = json.dumps([
-            {"user": {"login": "carol"}, "body": "+1",
-             "created_at": "2026-01-01T01:00:00Z"},
-        ])
-        timeline_payload = json.dumps([
-            {"event": "labeled", "actor": {"login": "alice"},
-             "created_at": "2026-01-01T00:30:00Z",
-             "label": {"name": "bug"}},
-            {"event": "cross-referenced", "actor": {"login": "bob"},
-             "created_at": "2026-01-01T02:00:00Z",
-             "source": {"issue": {"number": 100, "title": "related pr",
-                                  "html_url": "https://example.com/pr"}}},
-        ])
-        graphql_payload = json.dumps({
-            "data": {"repository": {"issue": {
-                "closedByPullRequestsReferences": {"nodes": [
-                    {"number": 50, "title": "fix it",
-                     "url": "https://github.com/owner/name/pull/50",
-                     "state": "OPEN"},
-                ]}
-            }}}
-        })
+        monkeypatch.setattr(nomnom.shutil, "which", lambda name: f"/usr/bin/{name}")
+        issue_payload = json.dumps(
+            {
+                "number": 42,
+                "title": "broken thing",
+                "html_url": "https://github.com/owner/name/issues/42",
+                "body": "describe the issue",
+                "user": {"login": "alice"},
+                "state": "open",
+                "labels": [{"name": "bug"}],
+                "milestone": {"title": "v1.0"},
+                "assignees": [{"login": "bob"}],
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-02T00:00:00Z",
+            }
+        )
+        comments_payload = json.dumps(
+            [
+                {"user": {"login": "carol"}, "body": "+1", "created_at": "2026-01-01T01:00:00Z"},
+            ]
+        )
+        timeline_payload = json.dumps(
+            [
+                {
+                    "event": "labeled",
+                    "actor": {"login": "alice"},
+                    "created_at": "2026-01-01T00:30:00Z",
+                    "label": {"name": "bug"},
+                },
+                {
+                    "event": "cross-referenced",
+                    "actor": {"login": "bob"},
+                    "created_at": "2026-01-01T02:00:00Z",
+                    "source": {
+                        "issue": {
+                            "number": 100,
+                            "title": "related pr",
+                            "html_url": "https://example.com/pr",
+                        }
+                    },
+                },
+            ]
+        )
+        graphql_payload = json.dumps(
+            {
+                "data": {
+                    "repository": {
+                        "issue": {
+                            "closedByPullRequestsReferences": {
+                                "nodes": [
+                                    {
+                                        "number": 50,
+                                        "title": "fix it",
+                                        "url": "https://github.com/owner/name/pull/50",
+                                        "state": "OPEN",
+                                    },
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        )
         original = nomnom._run
 
         def stub(cmd, cwd):
@@ -2421,8 +2739,7 @@ class TestItemIssueBundle:
         bundles = list(out_dir.glob("p-issue-42-*.txt"))
         assert len(bundles) == 1
         text = bundles[0].read_text()
-        for sec in ("issue_meta", "issue_body", "linked_prs",
-                    "issue_comments", "timeline"):
+        for sec in ("issue_meta", "issue_body", "linked_prs", "issue_comments", "timeline"):
             assert f'<section name="{sec}">' in text
         assert "broken thing" in text
         assert "@alice" in text
@@ -2436,12 +2753,14 @@ class TestItemIssueBundle:
     def test_rejects_pr_number(self, tmp_path, monkeypatch):
         repo = tmp_path / "p"
         make_git_repo(repo, initial={"a.txt": "1\n"})
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: f"/usr/bin/{name}")
-        pr_as_issue = json.dumps({
-            "number": 5, "title": "a pr",
-            "pull_request": {"url": "https://example.com"},
-        })
+        monkeypatch.setattr(nomnom.shutil, "which", lambda name: f"/usr/bin/{name}")
+        pr_as_issue = json.dumps(
+            {
+                "number": 5,
+                "title": "a pr",
+                "pull_request": {"url": "https://example.com"},
+            }
+        )
         original = nomnom._run
 
         def stub(cmd, cwd):
@@ -2465,39 +2784,51 @@ class TestItemDiscussionBundle:
     def test_happy_path(self, tmp_path, monkeypatch):
         repo = tmp_path / "p"
         make_git_repo(repo, initial={"a.txt": "1\n"})
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: f"/usr/bin/{name}")
-        graphql_payload = json.dumps({
-            "data": {"repository": {"discussion": {
-                "number": 7, "title": "best practices?",
-                "url": "https://github.com/owner/name/discussions/7",
-                "author": {"login": "alice"},
-                "createdAt": "2026-01-01T00:00:00Z",
-                "updatedAt": "2026-01-02T00:00:00Z",
-                "category": {"name": "Q&A"},
-                "labels": {"nodes": [{"name": "help"}]},
-                "body": "how do I do X?",
-                "answer": {
-                    "id": "C_abc",
-                    "author": {"login": "bob"},
-                    "body": "use the foo flag",
-                    "createdAt": "2026-01-01T01:00:00Z",
-                },
-                "comments": {"nodes": [
-                    {
-                        "id": "C_abc",
-                        "author": {"login": "bob"},
-                        "body": "use the foo flag",
-                        "createdAt": "2026-01-01T01:00:00Z",
-                        "replies": {"nodes": [
-                            {"author": {"login": "alice"},
-                             "body": "thanks",
-                             "createdAt": "2026-01-01T01:30:00Z"},
-                        ]},
-                    },
-                ]},
-            }}}
-        })
+        monkeypatch.setattr(nomnom.shutil, "which", lambda name: f"/usr/bin/{name}")
+        graphql_payload = json.dumps(
+            {
+                "data": {
+                    "repository": {
+                        "discussion": {
+                            "number": 7,
+                            "title": "best practices?",
+                            "url": "https://github.com/owner/name/discussions/7",
+                            "author": {"login": "alice"},
+                            "createdAt": "2026-01-01T00:00:00Z",
+                            "updatedAt": "2026-01-02T00:00:00Z",
+                            "category": {"name": "Q&A"},
+                            "labels": {"nodes": [{"name": "help"}]},
+                            "body": "how do I do X?",
+                            "answer": {
+                                "id": "C_abc",
+                                "author": {"login": "bob"},
+                                "body": "use the foo flag",
+                                "createdAt": "2026-01-01T01:00:00Z",
+                            },
+                            "comments": {
+                                "nodes": [
+                                    {
+                                        "id": "C_abc",
+                                        "author": {"login": "bob"},
+                                        "body": "use the foo flag",
+                                        "createdAt": "2026-01-01T01:00:00Z",
+                                        "replies": {
+                                            "nodes": [
+                                                {
+                                                    "author": {"login": "alice"},
+                                                    "body": "thanks",
+                                                    "createdAt": "2026-01-01T01:30:00Z",
+                                                },
+                                            ]
+                                        },
+                                    },
+                                ]
+                            },
+                        }
+                    }
+                }
+            }
+        )
         original = nomnom._run
 
         def stub(cmd, cwd):
@@ -2517,8 +2848,7 @@ class TestItemDiscussionBundle:
         bundles = list(out_dir.glob("p-discussion-7-*.txt"))
         assert len(bundles) == 1
         text = bundles[0].read_text()
-        for sec in ("discussion_meta", "discussion_body",
-                    "answer", "comments"):
+        for sec in ("discussion_meta", "discussion_body", "answer", "comments"):
             assert f'<section name="{sec}">' in text
         assert "best practices?" in text
         assert "Q&A" in text
@@ -2529,8 +2859,7 @@ class TestItemDiscussionBundle:
     def test_not_found_errors(self, tmp_path, monkeypatch):
         repo = tmp_path / "p"
         make_git_repo(repo, initial={"a.txt": "1\n"})
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: f"/usr/bin/{name}")
+        monkeypatch.setattr(nomnom.shutil, "which", lambda name: f"/usr/bin/{name}")
         original = nomnom._run
 
         def stub(cmd, cwd):
@@ -2554,30 +2883,43 @@ class TestItemCommitBundle:
     def test_happy_path(self, tmp_path, monkeypatch):
         repo = tmp_path / "p"
         make_git_repo(repo, initial={"a.txt": "1\n"})
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: f"/usr/bin/{name}")
-        commit_payload = json.dumps({
-            "sha": "abc1234deadbeef0000000000000000000000000",
-            "html_url": "https://github.com/owner/name/commit/abc1234",
-            "commit": {
-                "author": {"name": "Alice", "email": "a@example.com",
-                           "date": "2026-01-01T00:00:00Z"},
-                "committer": {"name": "Alice", "email": "a@example.com",
-                              "date": "2026-01-01T00:00:00Z"},
-                "message": "fix the thing",
-            },
-            "parents": [{"sha": "def5678aaaaaaaaaa"}],
-            "stats": {"additions": 10, "deletions": 2, "total": 12},
-            "files": [
-                {"filename": "src/a.py", "additions": 5, "deletions": 1},
-                {"filename": "src/b.py", "additions": 5, "deletions": 1},
-            ],
-        })
-        comments_payload = json.dumps([
-            {"user": {"login": "bob"}, "body": "nice fix",
-             "created_at": "2026-01-01T01:00:00Z",
-             "path": "src/a.py", "line": 10},
-        ])
+        monkeypatch.setattr(nomnom.shutil, "which", lambda name: f"/usr/bin/{name}")
+        commit_payload = json.dumps(
+            {
+                "sha": "abc1234deadbeef0000000000000000000000000",
+                "html_url": "https://github.com/owner/name/commit/abc1234",
+                "commit": {
+                    "author": {
+                        "name": "Alice",
+                        "email": "a@example.com",
+                        "date": "2026-01-01T00:00:00Z",
+                    },
+                    "committer": {
+                        "name": "Alice",
+                        "email": "a@example.com",
+                        "date": "2026-01-01T00:00:00Z",
+                    },
+                    "message": "fix the thing",
+                },
+                "parents": [{"sha": "def5678aaaaaaaaaa"}],
+                "stats": {"additions": 10, "deletions": 2, "total": 12},
+                "files": [
+                    {"filename": "src/a.py", "additions": 5, "deletions": 1},
+                    {"filename": "src/b.py", "additions": 5, "deletions": 1},
+                ],
+            }
+        )
+        comments_payload = json.dumps(
+            [
+                {
+                    "user": {"login": "bob"},
+                    "body": "nice fix",
+                    "created_at": "2026-01-01T01:00:00Z",
+                    "path": "src/a.py",
+                    "line": 10,
+                },
+            ]
+        )
         original = nomnom._run
 
         def stub(cmd, cwd):
@@ -2598,15 +2940,15 @@ class TestItemCommitBundle:
         out_dir.mkdir()
         monkeypatch.chdir(out_dir)
         rc = nomnom.cmd_item_commit(
-            str(repo), "abc1234deadbeef0000000000000000000000000",
+            str(repo),
+            "abc1234deadbeef0000000000000000000000000",
             include_diff=True,
         )
         assert rc == 0
         bundles = list(out_dir.glob("p-commit-abc1234-*.txt"))
         assert len(bundles) == 1
         text = bundles[0].read_text()
-        for sec in ("commit_meta", "commit_message", "diff_summary",
-                    "diff", "commit_comments"):
+        for sec in ("commit_meta", "commit_message", "diff_summary", "diff", "commit_comments"):
             assert f'<section name="{sec}">' in text
         assert "fix the thing" in text
         assert "Alice" in text
@@ -2617,8 +2959,7 @@ class TestItemCommitBundle:
     def test_invalid_sha_errors(self, tmp_path, monkeypatch):
         repo = tmp_path / "p"
         make_git_repo(repo, initial={"a.txt": "1\n"})
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: f"/usr/bin/{name}")
+        monkeypatch.setattr(nomnom.shutil, "which", lambda name: f"/usr/bin/{name}")
         monkeypatch.chdir(tmp_path)
         with pytest.raises(nomnom.NomnomError, match="7-40 hex"):
             nomnom.cmd_item_commit(str(repo), "xyz", include_diff=False)
@@ -2631,25 +2972,29 @@ class TestItemReleaseBundle:
     def test_happy_path(self, tmp_path, monkeypatch):
         repo = tmp_path / "p"
         make_git_repo(repo, initial={"a.txt": "1\n"})
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: f"/usr/bin/{name}")
-        release_payload = json.dumps({
-            "tag_name": "v1.2.3",
-            "name": "Version 1.2.3",
-            "html_url": "https://github.com/owner/name/releases/tag/v1.2.3",
-            "author": {"login": "alice"},
-            "target_commitish": "main",
-            "published_at": "2026-01-01T00:00:00Z",
-            "created_at": "2026-01-01T00:00:00Z",
-            "draft": False,
-            "prerelease": False,
-            "body": "release notes here",
-            "assets": [
-                {"name": "binary.tar.gz", "size": 1048576,
-                 "download_count": 42,
-                 "browser_download_url": "https://example.com/binary.tar.gz"},
-            ],
-        })
+        monkeypatch.setattr(nomnom.shutil, "which", lambda name: f"/usr/bin/{name}")
+        release_payload = json.dumps(
+            {
+                "tag_name": "v1.2.3",
+                "name": "Version 1.2.3",
+                "html_url": "https://github.com/owner/name/releases/tag/v1.2.3",
+                "author": {"login": "alice"},
+                "target_commitish": "main",
+                "published_at": "2026-01-01T00:00:00Z",
+                "created_at": "2026-01-01T00:00:00Z",
+                "draft": False,
+                "prerelease": False,
+                "body": "release notes here",
+                "assets": [
+                    {
+                        "name": "binary.tar.gz",
+                        "size": 1048576,
+                        "download_count": 42,
+                        "browser_download_url": "https://example.com/binary.tar.gz",
+                    },
+                ],
+            }
+        )
         original = nomnom._run
 
         def stub(cmd, cwd):
@@ -2680,8 +3025,7 @@ class TestItemReleaseBundle:
     def test_not_found_errors(self, tmp_path, monkeypatch):
         repo = tmp_path / "p"
         make_git_repo(repo, initial={"a.txt": "1\n"})
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: f"/usr/bin/{name}")
+        monkeypatch.setattr(nomnom.shutil, "which", lambda name: f"/usr/bin/{name}")
         original = nomnom._run
 
         def stub(cmd, cwd):
@@ -2702,15 +3046,19 @@ class TestItemReleaseBundle:
         the slash doesn't break out of the `/releases/tags/{tag}` path."""
         repo = tmp_path / "p"
         make_git_repo(repo, initial={"a.txt": "1\n"})
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: f"/usr/bin/{name}")
+        monkeypatch.setattr(nomnom.shutil, "which", lambda name: f"/usr/bin/{name}")
         observed: list[str] = []
-        release_payload = json.dumps({
-            "tag_name": "releases/v1.2.3", "name": "n",
-            "html_url": "u", "author": {"login": "a"},
-            "target_commitish": "main",
-            "body": "", "assets": [],
-        })
+        release_payload = json.dumps(
+            {
+                "tag_name": "releases/v1.2.3",
+                "name": "n",
+                "html_url": "u",
+                "author": {"login": "a"},
+                "target_commitish": "main",
+                "body": "",
+                "assets": [],
+            }
+        )
         original = nomnom._run
 
         def stub(cmd, cwd):
@@ -2737,30 +3085,37 @@ class TestItemRunBundle:
     def test_happy_path_failed_logs(self, tmp_path, monkeypatch):
         repo = tmp_path / "p"
         make_git_repo(repo, initial={"a.txt": "1\n"})
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: f"/usr/bin/{name}")
-        run_payload = json.dumps({
-            "databaseId": 555, "number": 12, "attempt": 1,
-            "status": "completed", "conclusion": "failure",
-            "event": "push", "workflowName": "CI",
-            "displayTitle": "Fix things",
-            "headBranch": "main",
-            "headSha": "abc1234deadbeef",
-            "jobs": [
-                {"name": "build", "status": "completed",
-                 "conclusion": "failure",
-                 "url": "https://ex/build",
-                 "startedAt": "2026-01-01T00:00:00Z",
-                 "completedAt": "2026-01-01T00:05:00Z"},
-            ],
-            "createdAt": "2026-01-01T00:00:00Z",
-            "updatedAt": "2026-01-01T00:05:00Z",
-            "url": "https://github.com/owner/name/actions/runs/555",
-        })
+        monkeypatch.setattr(nomnom.shutil, "which", lambda name: f"/usr/bin/{name}")
+        run_payload = json.dumps(
+            {
+                "databaseId": 555,
+                "number": 12,
+                "attempt": 1,
+                "status": "completed",
+                "conclusion": "failure",
+                "event": "push",
+                "workflowName": "CI",
+                "displayTitle": "Fix things",
+                "headBranch": "main",
+                "headSha": "abc1234deadbeef",
+                "jobs": [
+                    {
+                        "name": "build",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "url": "https://ex/build",
+                        "startedAt": "2026-01-01T00:00:00Z",
+                        "completedAt": "2026-01-01T00:05:00Z",
+                    },
+                ],
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:05:00Z",
+                "url": "https://github.com/owner/name/actions/runs/555",
+            }
+        )
         # Synthetic log lines with the job/step prefix format
         log_lines = "\n".join(
-            f"build\tcompile\t2026-01-01T00:00:{i:02d}Z line {i}"
-            for i in range(5)
+            f"build\tcompile\t2026-01-01T00:00:{i:02d}Z line {i}" for i in range(5)
         )
         original = nomnom._run
         log_flags: list = []
@@ -2795,18 +3150,26 @@ class TestItemRunBundle:
     def test_all_logs_flag(self, tmp_path, monkeypatch):
         repo = tmp_path / "p"
         make_git_repo(repo, initial={"a.txt": "1\n"})
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: f"/usr/bin/{name}")
+        monkeypatch.setattr(nomnom.shutil, "which", lambda name: f"/usr/bin/{name}")
         original = nomnom._run
         log_flags: list = []
 
         def stub(cmd, cwd):
             t = tuple(cmd)
             if t[:3] == ("gh", "run", "view") and "--json" in cmd:
-                return (0, json.dumps({
-                    "databaseId": 1, "number": 1, "status": "completed",
-                    "conclusion": "success", "jobs": [],
-                }), "")
+                return (
+                    0,
+                    json.dumps(
+                        {
+                            "databaseId": 1,
+                            "number": 1,
+                            "status": "completed",
+                            "conclusion": "success",
+                            "jobs": [],
+                        }
+                    ),
+                    "",
+                )
             if t[:3] == ("gh", "run", "view"):
                 log_flags.append([c for c in cmd if c.startswith("--log")])
                 return (0, "all the logs", "")
@@ -2826,26 +3189,26 @@ class TestItemJobBundle:
     def test_happy_path(self, tmp_path, monkeypatch):
         repo = tmp_path / "p"
         make_git_repo(repo, initial={"a.txt": "1\n"})
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: f"/usr/bin/{name}")
-        job_payload = json.dumps({
-            "id": 9876, "name": "build",
-            "run_id": 555,
-            "run_url": "https://example.com/runs/555",
-            "html_url": "https://example.com/jobs/9876",
-            "workflow_name": "CI",
-            "status": "completed",
-            "conclusion": "failure",
-            "started_at": "2026-01-01T00:00:00Z",
-            "completed_at": "2026-01-01T00:05:00Z",
-            "runner_name": "ubuntu-latest",
-            "steps": [
-                {"name": "checkout", "status": "completed",
-                 "conclusion": "success"},
-                {"name": "compile", "status": "completed",
-                 "conclusion": "failure"},
-            ],
-        })
+        monkeypatch.setattr(nomnom.shutil, "which", lambda name: f"/usr/bin/{name}")
+        job_payload = json.dumps(
+            {
+                "id": 9876,
+                "name": "build",
+                "run_id": 555,
+                "run_url": "https://example.com/runs/555",
+                "html_url": "https://example.com/jobs/9876",
+                "workflow_name": "CI",
+                "status": "completed",
+                "conclusion": "failure",
+                "started_at": "2026-01-01T00:00:00Z",
+                "completed_at": "2026-01-01T00:05:00Z",
+                "runner_name": "ubuntu-latest",
+                "steps": [
+                    {"name": "checkout", "status": "completed", "conclusion": "success"},
+                    {"name": "compile", "status": "completed", "conclusion": "failure"},
+                ],
+            }
+        )
         original = nomnom._run
 
         def stub(cmd, cwd):
@@ -2916,8 +3279,7 @@ class TestItemDispatcher:
         monkeypatch.setattr(nomnom, "cmd_item_run", stub_run)
         monkeypatch.setattr(nomnom, "cmd_item_job", stub_job)
         monkeypatch.setattr(nomnom, "cmd_item_discussion", stub_discussion)
-        monkeypatch.setattr(nomnom.shutil, "which",
-                            lambda name: f"/usr/bin/{name}")
+        monkeypatch.setattr(nomnom.shutil, "which", lambda name: f"/usr/bin/{name}")
         return called
 
     def test_explicit_kind_routes(self, monkeypatch):
@@ -2965,10 +3327,13 @@ class TestProbeNumericId:
     def test_solo_pr_match(self, tmp_path, monkeypatch):
         repo = tmp_path / "p"
         make_git_repo(repo, initial={"a.txt": "1\n"})
-        issue_as_pr = json.dumps({
-            "number": 7, "title": "fix",
-            "pull_request": {"url": "..."},
-        })
+        issue_as_pr = json.dumps(
+            {
+                "number": 7,
+                "title": "fix",
+                "pull_request": {"url": "..."},
+            }
+        )
 
         def stub(cmd, cwd):
             t = tuple(cmd)
@@ -3011,10 +3376,13 @@ class TestProbeNumericId:
         repo = tmp_path / "p"
         make_git_repo(repo, initial={"a.txt": "1\n"})
         issue = json.dumps({"number": 5, "title": "report"})
-        run = json.dumps({
-            "name": "Release", "display_title": "ship",
-            "workflow_name": "Release",
-        })
+        run = json.dumps(
+            {
+                "name": "Release",
+                "display_title": "ship",
+                "workflow_name": "Release",
+            }
+        )
 
         def stub(cmd, cwd):
             t = tuple(cmd)
@@ -3031,15 +3399,18 @@ class TestProbeNumericId:
 
 
 class TestClassifyItemId:
-    @pytest.mark.parametrize("value,expected", [
-        ("abc1234", "commit"),
-        ("abc1234deadbeef0000000000000000000000000", "commit"),
-        ("v1.2.3", "release"),
-        ("rel-2026", "release"),
-        ("123", None),  # ambiguous numeric
-        ("", None),
-        ("0123abc1234567", "commit"),  # 14-char hex still counts as commit
-    ])
+    @pytest.mark.parametrize(
+        "value,expected",
+        [
+            ("abc1234", "commit"),
+            ("abc1234deadbeef0000000000000000000000000", "commit"),
+            ("v1.2.3", "release"),
+            ("rel-2026", "release"),
+            ("123", None),  # ambiguous numeric
+            ("", None),
+            ("0123abc1234567", "commit"),  # 14-char hex still counts as commit
+        ],
+    )
     def test_classify(self, value, expected):
         assert nomnom._classify_item_id(value) == expected
 
@@ -3064,6 +3435,7 @@ class TestPickItemOutputPath:
 
 # ---------- pick_git_output_path ----------
 
+
 class TestPickGitOutputPath:
     def test_includes_branch_kind_and_ts(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
@@ -3085,11 +3457,15 @@ class TestPickGitOutputPath:
 
 # ---------- render_git_bundle ----------
 
+
 class TestRenderGitBundle:
     def test_preamble_and_sections(self):
         out = nomnom.render_git_bundle(
-            "repo", "commit", "main",
-            [("a", "alpha"), ("b", "beta\n")], tree=None,
+            "repo",
+            "commit",
+            "main",
+            [("a", "alpha"), ("b", "beta\n")],
+            tree=None,
         )
         assert "git context for repo (commit) on main" in out
         assert '<section name="a">\nalpha\n\n</section>' in out
@@ -3099,7 +3475,11 @@ class TestRenderGitBundle:
     def test_tree_inclusion(self):
         tree = nomnom.render_ascii_tree(["a.txt"], "repo")
         out = nomnom.render_git_bundle(
-            "repo", "pr", "feature", [("x", "y")], tree=tree,
+            "repo",
+            "pr",
+            "feature",
+            [("x", "y")],
+            tree=tree,
         )
         assert "<file_tree>" in out
         assert "</file_tree>" in out
@@ -3107,14 +3487,21 @@ class TestRenderGitBundle:
 
 # ---------- parse_bundle / pick_target_dir / cmd_rebuild ----------
 
+
 class TestParseBundle:
     def test_round_trip_simple(self, tmp_path):
-        make_repo(tmp_path, {
-            "README.md": "# hi\n",
-            "src": {"a.py": "print('a')\n"},
-        })
+        make_repo(
+            tmp_path,
+            {
+                "README.md": "# hi\n",
+                "src": {"a.py": "print('a')\n"},
+            },
+        )
         out = nomnom.render_output(
-            "myrepo", tmp_path, ["README.md", "src/a.py"], None,
+            "myrepo",
+            tmp_path,
+            ["README.md", "src/a.py"],
+            None,
         )
         repo_name, files = nomnom.parse_bundle(out)
         assert repo_name == "myrepo"
@@ -3148,14 +3535,21 @@ class TestParseBundle:
             zf.writestr("data.bin", bytes(range(256)))
         raw = (tmp_path / "assets.zip").read_bytes()
         out = nomnom.render_output(
-            "myrepo", tmp_path, ["a.py", "assets.zip"], None,
+            "myrepo",
+            tmp_path,
+            ["a.py", "assets.zip"],
+            None,
         )
         _, files = nomnom.parse_bundle(out)
         assert files == [("a.py", "x\n"), ("assets.zip", raw)]
 
     def test_rejects_git_bundle(self):
         out = nomnom.render_git_bundle(
-            "repo", "commit", "main", [("status", "clean")], tree=None,
+            "repo",
+            "commit",
+            "main",
+            [("status", "clean")],
+            tree=None,
         )
         with pytest.raises(ValueError, match="git-context"):
             nomnom.parse_bundle(out)
@@ -3251,10 +3645,13 @@ class TestCmdRebuild:
     def test_writes_files_under_named_folder(self, tmp_path, monkeypatch, capsys):
         src = tmp_path / "src"
         src.mkdir()
-        bundle = self._bundle(src, {
-            "README.md": "# hi\n",
-            "pkg/a.py": "print('a')\n",
-        })
+        bundle = self._bundle(
+            src,
+            {
+                "README.md": "# hi\n",
+                "pkg/a.py": "print('a')\n",
+            },
+        )
         bundle_file = tmp_path / "bundle.txt"
         bundle_file.write_text(bundle, encoding="utf-8")
 
@@ -3332,6 +3729,7 @@ class TestCmdRebuild:
         monkeypatch.chdir(out_dir)
 
         import io
+
         monkeypatch.setattr("sys.stdin", io.StringIO(bundle))
         rc = nomnom.cmd_rebuild(None, None)
         assert rc == 0
@@ -3339,7 +3737,11 @@ class TestCmdRebuild:
 
     def test_rejects_git_bundle(self, tmp_path, monkeypatch, capsys):
         git_out = nomnom.render_git_bundle(
-            "repo", "commit", "main", [("status", "clean")], tree=None,
+            "repo",
+            "commit",
+            "main",
+            [("status", "clean")],
+            tree=None,
         )
         bundle_file = tmp_path / "git.txt"
         bundle_file.write_text(git_out, encoding="utf-8")
@@ -3402,6 +3804,7 @@ class TestCmdRebuild:
 
 # ---------- encryption (wire format) ----------
 
+
 class TestPayloadPackUnpack:
     def test_round_trip_text(self):
         blob = nomnom._pack_payload("hi.txt", b"hello\n")
@@ -3431,6 +3834,7 @@ class TestPayloadPackUnpack:
     def test_missing_name_rejected(self):
         # Hand-craft a header without a "name" field.
         import json as _json
+
         header = _json.dumps({"v": 1}).encode()
         blob = len(header).to_bytes(2, "big") + header + b"body"
         with pytest.raises(ValueError, match="missing 'name'"):
@@ -3458,12 +3862,18 @@ class TestSealBytes:
 
     def test_deterministic_with_pinned_salt_and_nonce(self):
         a = nomnom.seal_bytes(
-            b"same", "n", "pw",
-            _salt=b"\x00" * 16, _nonce=b"\x01" * 12,
+            b"same",
+            "n",
+            "pw",
+            _salt=b"\x00" * 16,
+            _nonce=b"\x01" * 12,
         )
         b = nomnom.seal_bytes(
-            b"same", "n", "pw",
-            _salt=b"\x00" * 16, _nonce=b"\x01" * 12,
+            b"same",
+            "n",
+            "pw",
+            _salt=b"\x00" * 16,
+            _nonce=b"\x01" * 12,
         )
         assert a == b
 
@@ -3515,23 +3925,26 @@ class TestPickDecryptedPath:
 
 # ---------- LAN transfer (trust-on-first-use model) ----------
 
+
 def _mk_ident(device_id, name):
     """Build an identity dict with a real long-term DH keypair."""
     priv, pub = nomnom._dh_keypair()
-    return {"device_id": device_id, "name": name,
-            "ik_priv": format(priv, "x"), "ik_pub": format(pub, "x")}
+    return {
+        "device_id": device_id,
+        "name": name,
+        "ik_priv": format(priv, "x"),
+        "ik_pub": format(pub, "x"),
+    }
 
 
 class TestAtomicWrite:
     """`_atomic_write_text` survives a crash mid-write."""
 
-    def test_partial_write_does_not_clobber_existing(self, tmp_path,
-                                                     monkeypatch):
+    def test_partial_write_does_not_clobber_existing(self, tmp_path, monkeypatch):
         target = tmp_path / "stored.json"
         target.write_text('{"version":2,"peers":{"old":{"ik_pub":"ab"}}}')
 
         # Make the inner write raise after open but before rename.
-        real_fdopen = os.fdopen
 
         def boom_fdopen(fd, *args, **kwargs):
             # Close the descriptor to avoid leaks, then explode.
@@ -3576,7 +3989,8 @@ class TestBarePickerEntry:
         monkeypatch.setattr("sys.stdout.isatty", lambda: True)
         # The empty-guard must return BEFORE ever entering curses.
         monkeypatch.setattr(
-            nomnom.curses, "wrapper",
+            nomnom.curses,
+            "wrapper",
             lambda *a, **k: pytest.fail("entered curses on an empty dir"),
         )
         rc = nomnom.main()
@@ -3594,7 +4008,8 @@ class TestBarePickerEntry:
         monkeypatch.setattr(nomnom, "_scan_to_nodes", lambda root: ([], []))
         monkeypatch.setattr(nomnom, "_is_inside_git_repo", lambda root: True)
         monkeypatch.setattr(
-            nomnom.curses, "wrapper",
+            nomnom.curses,
+            "wrapper",
             lambda *a, **k: pytest.fail("entered curses on an empty dir"),
         )
         rc = nomnom.main()
@@ -3679,17 +4094,17 @@ class TestRunPickerLoop:
         monkeypatch.setattr(nomnom, "_picker_ui", fake_picker)
         monkeypatch.setattr(nomnom, "_is_inside_git_repo", lambda root: True)
         monkeypatch.setattr(
-            nomnom, "_emit_picker_result",
+            nomnom,
+            "_emit_picker_result",
             lambda s, r, root: (["wrote /x"], "", "wrote /x"),
         )
-        monkeypatch.setattr(nomnom, "_result_modal",
-                            lambda s, m, e: modals.append((m, e)))
+        monkeypatch.setattr(nomnom, "_result_modal", lambda s, m, e: modals.append((m, e)))
         monkeypatch.setattr(nomnom, "_more_menu", lambda s: "Extensions")
         monkeypatch.setattr(nomnom, "_open_more_verb", lambda name: f"screen:{name}")
-        monkeypatch.setattr(nomnom, "_drive_screens",
-                            lambda s, screen: drove.append(screen))
-        monkeypatch.setattr(nomnom, "_scan_to_nodes",
-                            lambda root: (scans.append(root) or (["NEW"], ["file"])))
+        monkeypatch.setattr(nomnom, "_drive_screens", lambda s, screen: drove.append(screen))
+        monkeypatch.setattr(
+            nomnom, "_scan_to_nodes", lambda root: scans.append(root) or (["NEW"], ["file"])
+        )
 
         nomnom._run_picker_loop(object(), Path("/repo"), ["OLD"])
 
@@ -3718,15 +4133,14 @@ class TestRunPickerLoop:
         )
         seq = [first, None]
         modals: list = []
-        monkeypatch.setattr(nomnom, "_picker_ui",
-                            lambda stdscr, nodes, **kw: seq.pop(0))
+        monkeypatch.setattr(nomnom, "_picker_ui", lambda stdscr, nodes, **kw: seq.pop(0))
         monkeypatch.setattr(nomnom, "_is_inside_git_repo", lambda root: False)
         monkeypatch.setattr(
-            nomnom, "_emit_picker_result",
+            nomnom,
+            "_emit_picker_result",
             lambda s, r, root: (["line1", "boom"], "boom", "boom"),
         )
-        monkeypatch.setattr(nomnom, "_result_modal",
-                            lambda s, m, e: modals.append((m, e)))
+        monkeypatch.setattr(nomnom, "_result_modal", lambda s, m, e: modals.append((m, e)))
 
         nomnom._run_picker_loop(object(), Path("/repo"), ["OLD"])
 
@@ -3778,30 +4192,42 @@ class TestRetiredVerbs:
 
 class TestV2MigrationNotice:
     def test_notice_fires_for_legacy_pin_and_no_feeds(
-        self, tmp_path, monkeypatch, capsys,
+        self,
+        tmp_path,
+        monkeypatch,
+        capsys,
     ):
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-        nomnom._save_known_peers({
-            "dev_legacy": {
-                "name": "alice-legacy", "ik_pub": "aa" * 32,
-                "first_seen": 0,
-            },
-        })
+        nomnom._save_known_peers(
+            {
+                "dev_legacy": {
+                    "name": "alice-legacy",
+                    "ik_pub": "aa" * 32,
+                    "first_seen": 0,
+                },
+            }
+        )
         nomnom._maybe_print_v2_migration_notice()
         err = capsys.readouterr().err
         assert "pair is retired" in err
         assert "legacy pin" in err
 
     def test_no_notice_when_feeds_exist(
-        self, tmp_path, monkeypatch, capsys,
+        self,
+        tmp_path,
+        monkeypatch,
+        capsys,
     ):
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-        nomnom._save_known_peers({
-            "dev_legacy": {
-                "name": "alice-legacy", "ik_pub": "aa" * 32,
-                "first_seen": 0,
-            },
-        })
+        nomnom._save_known_peers(
+            {
+                "dev_legacy": {
+                    "name": "alice-legacy",
+                    "ik_pub": "aa" * 32,
+                    "first_seen": 0,
+                },
+            }
+        )
         cfg = nomnom._empty_feeds_config()
         nomnom._add_or_replace_feed(cfg, _make_feed(name="home"))
         nomnom._save_feeds_config(cfg)
@@ -3892,7 +4318,8 @@ class TestDevicePins:
     def no_prompt(self, tmp_path, monkeypatch):
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
         monkeypatch.setattr(
-            "builtins.input", lambda *a, **k: pytest.fail("a trust prompt fired"),
+            "builtins.input",
+            lambda *a, **k: pytest.fail("a trust prompt fired"),
         )
 
     def test_new_device_is_pinned_silently(self):
@@ -3917,7 +4344,9 @@ class TestDevicePins:
             {"member_id": "b" * 32, "identity_pubkey": "bb" * 32, "name": "phone"},
         ]
         monkeypatch.setattr(
-            nomnom, "_relay_list_members", lambda *a, **k: {"members": roster},
+            nomnom,
+            "_relay_list_members",
+            lambda *a, **k: {"members": roster},
         )
         relay, auth_key, _ = nomnom._feed_ctx(feed)
         assert nomnom._refresh_roster(feed, relay, auth_key) == roster
@@ -3946,7 +4375,11 @@ class TestCmdSendFeed:
             joined_at=1_700_000_000,
             member_id=member_id,
             members_cache=[
-                {"member_id": member_id, "identity_pubkey": ident["sig_pub"], "name": ident["name"]},
+                {
+                    "member_id": member_id,
+                    "identity_pubkey": ident["sig_pub"],
+                    "name": ident["name"],
+                },
             ],
         )
         cfg = nomnom._empty_feeds_config()
@@ -4016,8 +4449,11 @@ class TestSendDestination:
             joined_at=1_700_000_000,
             member_id=member_id,
             members_cache=[
-                {"member_id": member_id, "identity_pubkey": ident["sig_pub"],
-                 "name": ident["name"]},
+                {
+                    "member_id": member_id,
+                    "identity_pubkey": ident["sig_pub"],
+                    "name": ident["name"],
+                },
             ],
         )
         cfg = nomnom._empty_feeds_config()
@@ -4025,11 +4461,13 @@ class TestSendDestination:
         nomnom._save_feeds_config(cfg)
         posts: list = []
         monkeypatch.setattr(
-            nomnom, "_relay_list_members",
+            nomnom,
+            "_relay_list_members",
             lambda *a, **k: {"members": feed.members_cache},
         )
         monkeypatch.setattr(
-            nomnom, "_relay_put_feed_slot",
+            nomnom,
+            "_relay_put_feed_slot",
             lambda host, fid, fkey, slot_id, body, rev=1: posts.append(
                 {"slot_id": slot_id, "body": body, "feed_id": fid},
             ),
@@ -4039,7 +4477,10 @@ class TestSendDestination:
 
     def test_label(self):
         footer = nomnom.format_footer(
-            nomnom.Destination.SEND, True, (0, 0, 0), 120,
+            nomnom.Destination.SEND,
+            True,
+            (0, 0, 0),
+            120,
         )
         assert "dest: send" in footer
 
@@ -4082,7 +4523,11 @@ class TestSendDestination:
         make_repo(repo, {"a.py": "print('a')\n"})
         monkeypatch.chdir(tmp_path)
         rc, lines = nomnom._emit_bundle(
-            repo.name, repo, ["a.py"], True, nomnom.Destination.SEND,
+            repo.name,
+            repo,
+            ["a.py"],
+            True,
+            nomnom.Destination.SEND,
         )
         assert rc == 0
         assert len(posts) == 1
@@ -4093,8 +4538,12 @@ class TestSendDestination:
     def test_emit_git_bundle_send_destination(self, env, capsys):
         _tmp, feed, posts = env
         rc = nomnom._emit_git_bundle(
-            "proj", "commit", "main",
-            [("status", "M a.py")], None, nomnom.Destination.SEND,
+            "proj",
+            "commit",
+            "main",
+            [("status", "M a.py")],
+            None,
+            nomnom.Destination.SEND,
         )
         assert rc == 0
         assert len(posts) == 1
@@ -4106,7 +4555,11 @@ class TestSendDestination:
         make_repo(repo, {"a.py": "x\n"})
         monkeypatch.chdir(tmp_path)
         rc, lines = nomnom._emit_bundle(
-            repo.name, repo, ["a.py"], False, nomnom.Destination.SEND,
+            repo.name,
+            repo,
+            ["a.py"],
+            False,
+            nomnom.Destination.SEND,
         )
         assert rc == 1
         assert any("no channel yet" in line for line in lines)
@@ -4119,24 +4572,31 @@ class TestReceiveOnePostSkipsOwn:
         token = nomnom.secrets.token_urlsafe(9)
         member_id = "a" * 32
         feed = nomnom.Feed(
-            name="home", feed_id=token, **_FEED_KW,
+            name="home",
+            feed_id=token,
+            **_FEED_KW,
             joined_at=1_700_000_000,
             member_id=member_id,
         )
         feed_key = _TEST_FEED_KEY
         blob = _file_post(
             slot_id="s1",
-            feed_key=feed_key, feed_id=feed.feed_id,
+            feed_key=feed_key,
+            feed_id=feed.feed_id,
             sender_member_id=member_id,
             sender_sig_priv_hex=ident["sig_priv"],
             sender_sig_pub_hex=ident["sig_pub"],
-            filename="mine.txt", body=b"loopback",
+            filename="mine.txt",
+            body=b"loopback",
         )
         monkeypatch.setattr(nomnom, "_relay_get_feed_slot", lambda *a, **k: blob)
         monkeypatch.chdir(tmp_path)
         res = nomnom._receive_one_post(
-            feed=feed, relay={"url": "https://relay.example.com"},
-            auth_key=b"a" * 32, feed_key=feed_key, slot_id="s1",
+            feed=feed,
+            relay={"url": "https://relay.example.com"},
+            auth_key=b"a" * 32,
+            feed_key=feed_key,
+            slot_id="s1",
         )
         assert res is None
         # Nothing written back to disk.
@@ -4160,7 +4620,11 @@ class TestCmdReceiveFeed:
             joined_at=1_700_000_000,
             member_id=alice_member,
             members_cache=[
-                {"member_id": alice_member, "identity_pubkey": alice_ident["sig_pub"], "name": "alice"},
+                {
+                    "member_id": alice_member,
+                    "identity_pubkey": alice_ident["sig_pub"],
+                    "name": "alice",
+                },
                 {"member_id": bob_member, "identity_pubkey": bob_pub.hex(), "name": "bob"},
             ],
         )
@@ -4184,7 +4648,8 @@ class TestCmdReceiveFeed:
 
         def fake_list_slots(host, fid, fkey, *, since_seq=0, wait_ms=0):
             fresh = sorted(
-                (s for s in slots if s["seq"] > since_seq), key=lambda s: s["seq"],
+                (s for s in slots if s["seq"] > since_seq),
+                key=lambda s: s["seq"],
             )
             if not fresh and wait_ms > 0:
                 # Simulate a 30s timeout returning empty (avoid actually sleeping).
@@ -4238,20 +4703,27 @@ class TestCmdReceiveFeed:
         assert (tmp_path / "from-bob.txt").exists()
 
     def test_receive_once_no_post_returns_failure(
-        self, tmp_path, monkeypatch, capsys,
+        self,
+        tmp_path,
+        monkeypatch,
+        capsys,
     ):
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
         token = nomnom.secrets.token_urlsafe(9)
         feed = nomnom.Feed(
-            name="home", feed_id=token, **_FEED_KW,
+            name="home",
+            feed_id=token,
+            **_FEED_KW,
             joined_at=1_700_000_000,
-            member_id="a" * 32, members_cache=[],
+            member_id="a" * 32,
+            members_cache=[],
         )
         cfg = nomnom._empty_feeds_config()
         nomnom._add_or_replace_feed(cfg, feed)
         nomnom._save_feeds_config(cfg)
         monkeypatch.setattr(
-            nomnom, "_relay_list_feed_slots",
+            nomnom,
+            "_relay_list_feed_slots",
             lambda *a, **k: [],
         )
         rc = nomnom.cmd_receive(once=True)
@@ -4260,7 +4732,9 @@ class TestCmdReceiveFeed:
 
     def test_relay_get_feed_slot_maps_5xx_to_transient(self, monkeypatch):
         monkeypatch.setattr(
-            nomnom, "_feed_request", lambda *a, **k: (503, b'{"error":"boom"}'),
+            nomnom,
+            "_feed_request",
+            lambda *a, **k: (503, b'{"error":"boom"}'),
         )
         with pytest.raises(nomnom.NomnomTransportError):
             nomnom._relay_get_feed_slot("h", "fid", b"k" * 32, "slot-1")
@@ -4283,13 +4757,20 @@ class TestCmdReceiveFeed:
 
         monkeypatch.setattr(nomnom, "_relay_get_feed_slot", boom)
         feed = nomnom.Feed(
-            name="home", feed_id="tok", **_FEED_KW,
+            name="home",
+            feed_id="tok",
+            **_FEED_KW,
             joined_at=1_700_000_000,
-            member_id="a" * 32, members_cache=[],
+            member_id="a" * 32,
+            members_cache=[],
         )
         with pytest.raises(nomnom.NomnomTransportError):
             nomnom._receive_and_report(
-                feed=feed, relay={"url": "https://h"}, auth_key=b"a" * 32, feed_key=b"k" * 32, slot_id="s",
+                feed=feed,
+                relay={"url": "https://h"},
+                auth_key=b"a" * 32,
+                feed_key=b"k" * 32,
+                slot_id="s",
             )
 
     def test_receive_and_report_swallows_permanent(self, monkeypatch, capsys):
@@ -4297,15 +4778,24 @@ class TestCmdReceiveFeed:
         # _receive_one_post — permanent, so it's warned and swallowed (False),
         # which the loops treat as advance-safe.
         monkeypatch.setattr(
-            nomnom, "_relay_get_feed_slot", lambda *a, **k: b"not-a-feed-blob",
+            nomnom,
+            "_relay_get_feed_slot",
+            lambda *a, **k: b"not-a-feed-blob",
         )
         feed = nomnom.Feed(
-            name="home", feed_id="tok", **_FEED_KW,
+            name="home",
+            feed_id="tok",
+            **_FEED_KW,
             joined_at=1_700_000_000,
-            member_id="a" * 32, members_cache=[],
+            member_id="a" * 32,
+            members_cache=[],
         )
         landed = nomnom._receive_and_report(
-            feed=feed, relay={"url": "https://h"}, auth_key=b"a" * 32, feed_key=b"k" * 32, slot_id="s",
+            feed=feed,
+            relay={"url": "https://h"},
+            auth_key=b"a" * 32,
+            feed_key=b"k" * 32,
+            slot_id="s",
         )
         assert landed is False
         assert "warning" in capsys.readouterr().err
@@ -4393,11 +4883,17 @@ class TestCmdReceiveContinuous:
         alice_member = "a" * 32
         token = nomnom.secrets.token_urlsafe(9)
         feed = nomnom.Feed(
-            name="home", feed_id=token, **_FEED_KW,
+            name="home",
+            feed_id=token,
+            **_FEED_KW,
             joined_at=1_700_000_000,
             member_id=alice_member,
             members_cache=[
-                {"member_id": alice_member, "identity_pubkey": alice_ident["sig_pub"], "name": "alice"},
+                {
+                    "member_id": alice_member,
+                    "identity_pubkey": alice_ident["sig_pub"],
+                    "name": "alice",
+                },
                 {"member_id": bob_member, "identity_pubkey": bob_pub.hex(), "name": "bob"},
             ],
         )
@@ -4416,10 +4912,14 @@ class TestCmdReceiveContinuous:
             body=b"hello alice",
         )
         monkeypatch.setattr(
-            nomnom, "_refresh_roster", lambda *a, **k: None,
+            nomnom,
+            "_refresh_roster",
+            lambda *a, **k: None,
         )
         monkeypatch.setattr(
-            nomnom, "_relay_get_feed_slot", lambda h, f, k, slot_id, rev=1: bob_post,
+            nomnom,
+            "_relay_get_feed_slot",
+            lambda h, f, k, slot_id, rev=1: bob_post,
         )
         return tmp_path, feed, bob_post
 
@@ -4471,7 +4971,8 @@ class TestCmdReceiveContinuous:
         monkeypatch.chdir(tmp_path)
         fetched: list[str] = []
         monkeypatch.setattr(
-            nomnom, "_relay_get_feed_slot",
+            nomnom,
+            "_relay_get_feed_slot",
             lambda h, f, k, slot_id, rev=1: fetched.append(slot_id),
         )
         batches = [[{"seq": 9, "slot_id": "gone", "created_at": 1, "deleted": 1}]]
@@ -4497,15 +4998,22 @@ class TestCmdReceiveContinuous:
         cfg["feeds"][0].members_cache = feed.members_cache
         nomnom._save_feeds_config(cfg)
         note = nomnom.feed_seal(
-            feed_key=_TEST_FEED_KEY, feed_id=feed.feed_id, slot_id="note-1",
-            sender_member_id="c" * 32, sender_sig_priv_hex=seed.hex(),
-            sender_sig_pub_hex=pub.hex(), text="# plan\n\nship it #todo",
+            feed_key=_TEST_FEED_KEY,
+            feed_id=feed.feed_id,
+            slot_id="note-1",
+            sender_member_id="c" * 32,
+            sender_sig_priv_hex=seed.hex(),
+            sender_sig_pub_hex=pub.hex(),
+            text="# plan\n\nship it #todo",
         )
         monkeypatch.setattr(
-            nomnom, "_relay_get_feed_slot", lambda h, f, k, slot_id, rev=1: note,
+            nomnom,
+            "_relay_get_feed_slot",
+            lambda h, f, k, slot_id, rev=1: note,
         )
         monkeypatch.setattr(
-            nomnom, "_relay_list_feed_slots",
+            nomnom,
+            "_relay_list_feed_slots",
             lambda *a, **k: [{"seq": 7, "slot_id": "note-1", "created_at": 1}],
         )
         assert nomnom.cmd_receive(once=True) == 0
@@ -4527,10 +5035,12 @@ class TestCmdReceiveContinuous:
             return b""
 
         monkeypatch.setattr(nomnom, "_relay_get_feed_slot", counting_get)
-        batches = [[
-            {"seq": 4, "slot_id": "old", "created_at": 1},
-            {"seq": 5, "slot_id": "cur", "created_at": 1},
-        ]]
+        batches = [
+            [
+                {"seq": 4, "slot_id": "old", "created_at": 1},
+                {"seq": 5, "slot_id": "cur", "created_at": 1},
+            ]
+        ]
 
         def fake_list(host, fid, fkey, *, since_seq=0, wait_ms=0):
             if batches:
@@ -4608,7 +5118,8 @@ class TestRelayConfig:
         # write a bad URL by hand (bypassing _save_relay_config)
         (tmp_path / "nomnom").mkdir()
         (tmp_path / "nomnom" / "relay.json").write_text(
-            '{"url": "ftp://nope", "secret": "x"}', encoding="utf-8",
+            '{"url": "ftp://nope", "secret": "x"}',
+            encoding="utf-8",
         )
         assert nomnom._load_relay_config() is None
 
@@ -4620,13 +5131,14 @@ class TestRelayConfig:
         # second call is a no-op (does not raise)
         nomnom._relay_clear_config()
 
+
 class TestRelayHmac:
     def test_headers_have_expected_shape(self):
         h = nomnom._relay_hmac_headers("secret-xyz", "PUT", "/slots/abc")
         assert h["User-Agent"].startswith("nomnom-relay-client/")
         auth = h["Authorization"]
         assert auth.startswith("NMNM-HMAC-SHA256 ")
-        rest = auth[len("NMNM-HMAC-SHA256 "):]
+        rest = auth[len("NMNM-HMAC-SHA256 ") :]
         ts, mac = rest.split(":", 1)
         assert ts.isdigit() and int(ts) > 0
         # 64 hex chars = 32 byte HMAC-SHA256
@@ -4638,8 +5150,9 @@ class TestRelayHmac:
         monkeypatch.setattr(nomnom.time, "time", lambda: 1_700_000_000)
         h = nomnom._relay_hmac_headers("topsecret", "GET", "/slots/foo")
         msg = b"GET\n/slots/foo\n1700000000"
-        import hmac as _hmac
         import hashlib as _h
+        import hmac as _hmac
+
         expected = _hmac.new(b"topsecret", msg, _h.sha256).hexdigest()
         assert h["Authorization"].endswith(":" + expected)
 
@@ -4680,19 +5193,23 @@ class _MockRelay:
         def _check_mac(handler, key: bytes, prefix: str) -> bool:
             auth = handler.headers.get("Authorization", "")
             if not auth.startswith(prefix):
-                handler.send_error(401, "missing-mac"); return False
-            rest = auth[len(prefix):]
+                handler.send_error(401, "missing-mac")
+                return False
+            rest = auth[len(prefix) :]
             if ":" not in rest:
-                handler.send_error(401, "bad-mac"); return False
+                handler.send_error(401, "bad-mac")
+                return False
             ts, mac = rest.split(":", 1)
             try:
                 ts_int = int(ts)
             except ValueError:
-                handler.send_error(401, "bad-mac"); return False
+                handler.send_error(401, "bad-mac")
+                return False
             if abs(int(_time.time()) - ts_int) > 300:
-                handler.send_error(401, "clock-skew"); return False
+                handler.send_error(401, "clock-skew")
+                return False
             path_only = handler.path.split("?", 1)[0]
-            msg = f"{handler.command}\n{path_only}\n{ts}".encode("utf-8")
+            msg = f"{handler.command}\n{path_only}\n{ts}".encode()
             expected = _hm.new(key, msg, _h.sha256).hexdigest()
             if not _hm.compare_digest(expected, mac.lower()):
                 body = b'{"error":"unauthorized"}'
@@ -4738,7 +5255,8 @@ class _MockRelay:
                 path = self.path.split("?", 1)[0]
                 m = re.match(r"^/feeds/([A-Za-z0-9_-]{8,32})(/.*)?$", path)
                 if not m:
-                    self.send_error(404, "not-found"); return None
+                    self.send_error(404, "not-found")
+                    return None
                 feed_id = m.group(1)
                 with relay.lock:
                     feed = relay.feeds.get(feed_id)
@@ -4767,7 +5285,9 @@ class _MockRelay:
                     return
                 feed_id, feed, sub = got
                 if sub == "/meta":
-                    self._json(200, {"created_at": feed["created_at"], "last_used_at": feed["created_at"]})
+                    self._json(
+                        200, {"created_at": feed["created_at"], "last_used_at": feed["created_at"]}
+                    )
                     return
                 if sub == "/members":
                     with relay.lock:
@@ -4785,11 +5305,13 @@ class _MockRelay:
                                 key=lambda r: r["seq"],
                             )
                         if fresh or _time.time() >= deadline:
-                            self._json(200, {"slots": fresh}); return
+                            self._json(200, {"slots": fresh})
+                            return
                         relay.post_event.wait(0.1)
                         relay.post_event.clear()
-                m = (re.match(r"^/slots/([A-Za-z0-9_-]{1,128})()$", sub)
-                     or re.match(r"^/slots/([A-Za-z0-9_-]{1,128})/rev/(\d+)$", sub))
+                m = re.match(r"^/slots/([A-Za-z0-9_-]{1,128})()$", sub) or re.match(
+                    r"^/slots/([A-Za-z0-9_-]{1,128})/rev/(\d+)$", sub
+                )
                 mb = re.match(r"^/slots/([A-Za-z0-9_-]{1,128})/blobs/([A-Za-z0-9_-]{1,64})$", sub)
                 if m or mb:
                     with relay.lock:
@@ -4798,7 +5320,8 @@ class _MockRelay:
                         else:
                             val = feed["bodies"].get((m.group(1), int(m.group(2) or 1)))
                     if val is None:
-                        self._json(404, {"error": "not-found"}); return
+                        self._json(404, {"error": "not-found"})
+                        return
                     self.send_response(200)
                     self.send_header("Content-Type", "application/octet-stream")
                     self.send_header("Content-Length", str(len(val)))
@@ -4810,7 +5333,8 @@ class _MockRelay:
             def do_POST(self):
                 path = self.path.split("?", 1)[0]
                 if path != "/feeds":
-                    self.send_error(404, "not-found"); return
+                    self.send_error(404, "not-found")
+                    return
                 if not _check_mac(self, relay.secret.encode(), "NMNM-HMAC-SHA256 "):
                     return
                 clen = int(self.headers.get("Content-Length", "0"))
@@ -4821,13 +5345,16 @@ class _MockRelay:
                     feed_id = body["feed_id"]
                     auth_key = bytes.fromhex(body["auth_key"])
                 except (ValueError, KeyError, TypeError):
-                    self._json(400, {"error": "bad-member-card"}); return
+                    self._json(400, {"error": "bad-member-card"})
+                    return
                 if not re.match(r"^[A-Za-z0-9_-]{22}$", feed_id) or len(auth_key) != 32:
-                    self._json(400, {"error": "bad-feed-id"}); return
+                    self._json(400, {"error": "bad-feed-id"})
+                    return
                 now = int(_time.time())
                 with relay.lock:
                     if feed_id in relay.feeds:
-                        self._json(409, {"error": "feed-exists"}); return
+                        self._json(409, {"error": "feed-exists"})
+                        return
                     relay.feeds[feed_id] = {
                         "auth_key": auth_key,
                         "created_at": now,
@@ -4851,62 +5378,79 @@ class _MockRelay:
                     try:
                         card = _json.loads(body)
                     except ValueError:
-                        self._json(400, {"error": "bad-json"}); return
+                        self._json(400, {"error": "bad-json"})
+                        return
                     with relay.lock:
                         feed["members"][m.group(1)] = dict(card, joined_at=int(_time.time()))
-                    self._empty(204); return
+                    self._empty(204)
+                    return
                 m = re.match(r"^/slots/([A-Za-z0-9_-]{1,128})$", sub)
                 if m:
                     if clen > 256 * 1024 * 1024:
-                        self._json(413, {"error": "payload-too-large"}); return
+                        self._json(413, {"error": "payload-too-large"})
+                        return
                     sid = m.group(1)
                     with relay.lock:
                         if sid in feed["rows"]:
-                            self._json(409, {"error": "slot-occupied"}); return
+                            self._json(409, {"error": "slot-occupied"})
+                            return
                         feed["bodies"][(sid, 1)] = body
                         feed["seq"] += 1
                         feed["rows"][sid] = {
-                            "seq": feed["seq"], "slot_id": sid,
-                            "created_at": int(_time.time()), "size": len(body),
-                            "rev": 1, "pinned": 0, "deleted": 0,
+                            "seq": feed["seq"],
+                            "slot_id": sid,
+                            "created_at": int(_time.time()),
+                            "size": len(body),
+                            "rev": 1,
+                            "pinned": 0,
+                            "deleted": 0,
                         }
                     relay.post_event.set()
-                    self._empty(204); return
+                    self._empty(204)
+                    return
                 m = re.match(r"^/slots/([A-Za-z0-9_-]{1,128})/rev/(\d+)$", sub)
                 if m:
                     sid, rev = m.group(1), int(m.group(2))
                     with relay.lock:
                         row = feed["rows"].get(sid)
                         if row is None or row["deleted"]:
-                            self._json(404, {"error": "not-found"}); return
+                            self._json(404, {"error": "not-found"})
+                            return
                         if rev != row["rev"] + 1:
-                            self._json(409, {"error": "rev-conflict"}); return
+                            self._json(409, {"error": "rev-conflict"})
+                            return
                         feed["bodies"].pop((sid, row["rev"]), None)
                         feed["bodies"][(sid, rev)] = body
                         feed["seq"] += 1
                         row.update(seq=feed["seq"], rev=rev, size=len(body))
                     relay.post_event.set()
-                    self._empty(204); return
+                    self._empty(204)
+                    return
                 m = re.match(r"^/slots/([A-Za-z0-9_-]{1,128})/pin$", sub)
                 if m:
-                    self._pin(feed, m.group(1), 1); return
+                    self._pin(feed, m.group(1), 1)
+                    return
                 m = re.match(r"^/slots/([A-Za-z0-9_-]{1,128})/blobs/([A-Za-z0-9_-]{1,64})$", sub)
                 if m:
                     key = (m.group(1), m.group(2))
                     with relay.lock:
                         if key in feed["blobs"]:
-                            self._json(409, {"error": "blob-exists"}); return
+                            self._json(409, {"error": "blob-exists"})
+                            return
                         if relay.quota is not None and len(body) > relay.quota:
-                            self._json(507, {"error": "quota-exceeded"}); return
+                            self._json(507, {"error": "quota-exceeded"})
+                            return
                         feed["blobs"][key] = body
-                    self._empty(204); return
+                    self._empty(204)
+                    return
                 self.send_error(404, "not-found")
 
             def _pin(self, feed, sid: str, want: int) -> None:
                 with relay.lock:
                     row = feed["rows"].get(sid)
                     if row is None or row["deleted"]:
-                        self._json(404, {"error": "not-found"}); return
+                        self._json(404, {"error": "not-found"})
+                        return
                     if row["pinned"] != want:
                         feed["seq"] += 1
                         row.update(seq=feed["seq"], pinned=want)
@@ -4921,40 +5465,43 @@ class _MockRelay:
                 if sub in ("", "/"):
                     with relay.lock:
                         relay.feeds.pop(feed_id, None)
-                    self._empty(204); return
+                    self._empty(204)
+                    return
                 m = re.match(r"^/members/([A-Za-z0-9_-]{8,64})$", sub)
                 if m:
                     with relay.lock:
                         feed["members"].pop(m.group(1), None)
-                    self._empty(204); return
+                    self._empty(204)
+                    return
                 m = re.match(r"^/slots/([A-Za-z0-9_-]{1,128})/pin$", sub)
                 if m:
-                    self._pin(feed, m.group(1), 0); return
+                    self._pin(feed, m.group(1), 0)
+                    return
                 m = re.match(r"^/slots/([A-Za-z0-9_-]{1,128})$", sub)
                 if m:
                     sid = m.group(1)
                     with relay.lock:
                         row = feed["rows"].get(sid)
                         if row is None or row["deleted"]:
-                            self._json(404, {"error": "not-found"}); return
+                            self._json(404, {"error": "not-found"})
+                            return
                         feed["bodies"].pop((sid, row["rev"]), None)
                         for key in [k for k in feed["blobs"] if k[0] == sid]:
                             del feed["blobs"][key]
                         feed["seq"] += 1
                         row.update(seq=feed["seq"], size=0, pinned=0, deleted=1)
                     relay.post_event.set()
-                    self._empty(204); return
+                    self._empty(204)
+                    return
                 self.send_error(404, "not-found")
 
         # ThreadingTCPServer so concurrent requests don't serialize: a
         # long-poll GET must not block a subsequent PUT.
-        class _ThreadingTCPServer(socketserver.ThreadingMixIn,
-                                  socketserver.TCPServer):
+        class _ThreadingTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
             allow_reuse_address = True
             daemon_threads = True
 
-        server = _ThreadingTCPServer(("127.0.0.1", 0), Handler,
-                                     bind_and_activate=True)
+        server = _ThreadingTCPServer(("127.0.0.1", 0), Handler, bind_and_activate=True)
         self.server = server
         self.port = server.server_address[1]
         self.thread = _t.Thread(target=server.serve_forever, daemon=True)
@@ -4994,7 +5541,10 @@ def _mint(cfg: dict) -> tuple[str, bytes]:
     fid = nomnom.secrets.token_urlsafe(16)
     key = nomnom.secrets.token_bytes(32)
     nomnom._relay_mint_feed(
-        cfg, feed_id=fid, auth_key=key, member_card=_selftest_card(),
+        cfg,
+        feed_id=fid,
+        auth_key=key,
+        member_card=_selftest_card(),
     )
     return fid, key
 
@@ -5006,7 +5556,9 @@ class TestRelayHttp:
     def test_mint_then_post_round_trip(self, mock_relay):
         cfg = mock_relay.cfg()
         fid, key = _mint(cfg)
-        st, _ = nomnom._feed_request(cfg, key, "PUT", f"/feeds/{fid}/slots/abc-xyz", body=b"hello world")
+        st, _ = nomnom._feed_request(
+            cfg, key, "PUT", f"/feeds/{fid}/slots/abc-xyz", body=b"hello world"
+        )
         assert st == 204
         st, got = nomnom._feed_request(cfg, key, "GET", f"/feeds/{fid}/slots/abc-xyz")
         assert (st, got) == (200, b"hello world")
@@ -5017,14 +5569,18 @@ class TestRelayHttp:
     def test_put_conflict_is_409(self, mock_relay):
         cfg = mock_relay.cfg()
         fid, key = _mint(cfg)
-        assert nomnom._feed_request(cfg, key, "PUT", f"/feeds/{fid}/slots/dupe", body=b"first")[0] == 204
+        assert (
+            nomnom._feed_request(cfg, key, "PUT", f"/feeds/{fid}/slots/dupe", body=b"first")[0]
+            == 204
+        )
         st, body = nomnom._feed_request(cfg, key, "PUT", f"/feeds/{fid}/slots/dupe", body=b"second")
         assert st == 409
         with pytest.raises(nomnom.NomnomError):
             nomnom._raise_feed_error(st, body)
 
     def test_bad_secret_is_401(self, mock_relay):
-        cfg = dict(mock_relay.cfg()); cfg["secret"] = "wrong"
+        cfg = dict(mock_relay.cfg())
+        cfg["secret"] = "wrong"
         with pytest.raises(nomnom.NomnomError) as exc:
             _mint(cfg)
         assert "auth" in str(exc.value).lower() or "secret" in str(exc.value).lower()
@@ -5034,7 +5590,10 @@ class TestRelayHttp:
         fid, key = _mint(cfg)
         with pytest.raises(nomnom.NomnomError, match="nomnom join"):
             nomnom._relay_mint_feed(
-                cfg, feed_id=fid, auth_key=key, member_card=_selftest_card(),
+                cfg,
+                feed_id=fid,
+                auth_key=key,
+                member_card=_selftest_card(),
             )
 
     def test_unknown_feed_and_wrong_key_are_the_same_auth_error(self, mock_relay):
@@ -5044,14 +5603,19 @@ class TestRelayHttp:
             nomnom._relay_get_feed_meta(cfg, fid, b"\x07" * 32)
         with pytest.raises(nomnom.NomnomAuthError) as unknown:
             nomnom._relay_get_feed_meta(
-                cfg, nomnom.secrets.token_urlsafe(16), b"\x07" * 32,
+                cfg,
+                nomnom.secrets.token_urlsafe(16),
+                b"\x07" * 32,
             )
         assert str(wrong_key.value) == str(unknown.value)
 
     def test_oversized_body_rejected_client_side(self, mock_relay):
         with pytest.raises(nomnom.NomnomError) as exc:
             nomnom._relay_put_feed_slot(
-                {"url": "http://127.0.0.1"}, "feedfeedfeed", b"k" * 32, "abc",
+                {"url": "http://127.0.0.1"},
+                "feedfeedfeed",
+                b"k" * 32,
+                "abc",
                 b"\x00" * (nomnom._RELAY_MAX_BODY + 1),
             )
         assert "too large" in str(exc.value).lower()
@@ -5066,7 +5630,8 @@ class TestRelayHttp:
         assert mock_relay.feeds == {}
 
     def test_self_test_reports_wrong_secret(self, mock_relay):
-        cfg = dict(mock_relay.cfg()); cfg["secret"] = "wrong"
+        cfg = dict(mock_relay.cfg())
+        cfg["secret"] = "wrong"
         rc, msg = nomnom._relay_self_test(cfg)
         assert rc == 1
         assert "secret" in msg.lower() or "auth" in msg.lower()
@@ -5078,7 +5643,9 @@ class TestRelayHttp:
         result_q: list = []
 
         def receiver():
-            st, body = nomnom._feed_request(cfg, key, "GET", f"/feeds/{fid}/slots?since=0&wait=3000")
+            st, body = nomnom._feed_request(
+                cfg, key, "GET", f"/feeds/{fid}/slots?since=0&wait=3000"
+            )
             result_q.append((st, json.loads(body)["slots"]))
 
         t = threading.Thread(target=receiver, daemon=True)
@@ -5121,19 +5688,33 @@ class TestFeedOverHttp:
         key = nomnom.secrets.token_bytes(32)
         alice_id, bob_id = "a" * 32, "b" * 32
         nomnom._relay_mint_feed(
-            cfg, feed_id=fid, auth_key=key,
-            member_card={"member_id": alice_id, "identity_pubkey": ident["sig_pub"], "name": "alice"},
+            cfg,
+            feed_id=fid,
+            auth_key=key,
+            member_card={
+                "member_id": alice_id,
+                "identity_pubkey": ident["sig_pub"],
+                "name": "alice",
+            },
         )
         nomnom._relay_put_member(
-            cfg, fid, key, bob_id,
+            cfg,
+            fid,
+            key,
+            bob_id,
             {"member_id": bob_id, "identity_pubkey": "11" * 32, "name": "bob"},
         )
 
         def device(member_id: str) -> nomnom.Feed:
             return nomnom.Feed(
-                name="channel", feed_id=fid, relay_url=cfg["url"],
-                auth_key=key.hex(), feed_key=_TEST_FEED_KEY.hex(),
-                joined_at=1, member_id=member_id, allow_private=True,
+                name="channel",
+                feed_id=fid,
+                relay_url=cfg["url"],
+                auth_key=key.hex(),
+                feed_key=_TEST_FEED_KEY.hex(),
+                joined_at=1,
+                member_id=member_id,
+                allow_private=True,
             )
 
         alice, bob = device(alice_id), device(bob_id)
@@ -5146,10 +5727,13 @@ class TestFeedOverHttp:
     def _ctx(self, cfg, key, feed) -> dict:
         return dict(feed=feed, relay=cfg, auth_key=key, feed_key=_TEST_FEED_KEY)
 
-    def test_post_with_text_and_two_files_reaches_the_other_device(self, pair, tmp_path, monkeypatch):
+    def test_post_with_text_and_two_files_reaches_the_other_device(
+        self, pair, tmp_path, monkeypatch
+    ):
         cfg, key, alice, bob, _ = pair
         slot, others = nomnom._feed_post(
-            alice, "see attached #work",
+            alice,
+            "see attached #work",
             [("a.txt", b"alpha"), ("photo.png", b"\x89PNG....")],
         )
         assert others == 1
@@ -5177,11 +5761,17 @@ class TestFeedOverHttp:
         cursor = nomnom._relay_list_feed_slots(cfg, alice.feed_id, key)[-1]["seq"]
 
         edited = nomnom.feed_seal(
-            feed_key=_TEST_FEED_KEY, feed_id=alice.feed_id, slot_id=slot,
+            feed_key=_TEST_FEED_KEY,
+            feed_id=alice.feed_id,
+            slot_id=slot,
             sender_member_id=alice.member_id,
-            sender_sig_priv_hex=ident["sig_priv"], sender_sig_pub_hex=ident["sig_pub"],
-            text="final", attachments=post["att"], rev=2,
-            posted_at=post["pa"], edited_at=post["pa"] + 60,
+            sender_sig_priv_hex=ident["sig_priv"],
+            sender_sig_pub_hex=ident["sig_pub"],
+            text="final",
+            attachments=post["att"],
+            rev=2,
+            posted_at=post["pa"],
+            edited_at=post["pa"] + 60,
         )
         nomnom._relay_put_feed_slot(cfg, alice.feed_id, key, slot, edited, rev=2)
         (row,) = nomnom._relay_list_feed_slots(cfg, alice.feed_id, key, since_seq=cursor)
@@ -5189,9 +5779,14 @@ class TestFeedOverHttp:
         again = nomnom._fetch_post(**self._ctx(cfg, key, bob), slot_id=slot, rev=2)
         assert (again["text"], again["pa"], again["ea"]) == ("final", post["pa"], post["pa"] + 60)
         # The attachment is untouched by a text edit.
-        assert nomnom._fetch_attachment(
-            **self._ctx(cfg, key, bob), slot_id=slot, attachment=again["att"][0],
-        ) == b"alpha"
+        assert (
+            nomnom._fetch_attachment(
+                **self._ctx(cfg, key, bob),
+                slot_id=slot,
+                attachment=again["att"][0],
+            )
+            == b"alpha"
+        )
         # The old revision is gone, and asking for it is not an error.
         assert nomnom._fetch_post(**self._ctx(cfg, key, bob), slot_id=slot, rev=1) is None
 
@@ -5238,7 +5833,9 @@ class TestFeedOverHttp:
         feed["blobs"][bkey] = nomnom.blob_seal(feed_key=_TEST_FEED_KEY, data=b"omega")
         with pytest.raises(nomnom.NomnomError, match="attachment rejected"):
             nomnom._fetch_attachment(
-                **self._ctx(cfg, key, bob), slot_id=slot, attachment=post["att"][0],
+                **self._ctx(cfg, key, bob),
+                slot_id=slot,
+                attachment=post["att"][0],
             )
 
 
@@ -5268,27 +5865,46 @@ class TestSharedFixtures:
         for v in vectors["posts"]:
             post = v["post"]
             blob = bytes.fromhex(v["blobHex"])
-            assert nomnom.feed_open(
-                feed_key=key, feed_id=vectors["feedId"], blob=blob,
-                expect_slot_id=post["sid"], expect_rev=post["rev"],
-            ) == post, v["name"]
-            assert nomnom.feed_seal(
-                feed_key=key, feed_id=vectors["feedId"], slot_id=post["sid"],
-                sender_member_id=post["smid"],
-                sender_sig_priv_hex=vectors["senderSigPrivHex"],
-                sender_sig_pub_hex=post["sik"],
-                text=post["text"], attachments=post["att"], rev=post["rev"],
-                posted_at=post["pa"], edited_at=post["ea"],
-                _nonce=bytes.fromhex(vectors["nonceHex"]),
-            ) == blob, v["name"]
+            assert (
+                nomnom.feed_open(
+                    feed_key=key,
+                    feed_id=vectors["feedId"],
+                    blob=blob,
+                    expect_slot_id=post["sid"],
+                    expect_rev=post["rev"],
+                )
+                == post
+            ), v["name"]
+            assert (
+                nomnom.feed_seal(
+                    feed_key=key,
+                    feed_id=vectors["feedId"],
+                    slot_id=post["sid"],
+                    sender_member_id=post["smid"],
+                    sender_sig_priv_hex=vectors["senderSigPrivHex"],
+                    sender_sig_pub_hex=post["sik"],
+                    text=post["text"],
+                    attachments=post["att"],
+                    rev=post["rev"],
+                    posted_at=post["pa"],
+                    edited_at=post["ea"],
+                    _nonce=bytes.fromhex(vectors["nonceHex"]),
+                )
+                == blob
+            ), v["name"]
 
     def test_blobs_open(self, vectors):
         key = bytes.fromhex(vectors["feedKeyHex"])
         assert vectors["blobs"]
         for v in vectors["blobs"]:
-            assert nomnom.blob_open(
-                feed_key=key, blob=bytes.fromhex(v["blobHex"]), attachment=v["attachment"],
-            ).hex() == v["dataHex"]
+            assert (
+                nomnom.blob_open(
+                    feed_key=key,
+                    blob=bytes.fromhex(v["blobHex"]),
+                    attachment=v["attachment"],
+                ).hex()
+                == v["dataHex"]
+            )
 
     def test_tags(self, vectors):
         assert vectors["tags"]
@@ -5306,31 +5922,41 @@ class TestDefenseInDepth:
     tmp-file permission race, poll-worker error surfacing."""
 
     def test_save_relay_config_refuses_loopback_by_default(
-        self, tmp_path, monkeypatch,
+        self,
+        tmp_path,
+        monkeypatch,
     ):
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
         with pytest.raises(nomnom.NomnomError, match="private/loopback"):
             nomnom._save_relay_config("http://127.0.0.1:8787", "secret")
 
     def test_save_relay_config_refuses_metadata_address(
-        self, tmp_path, monkeypatch,
+        self,
+        tmp_path,
+        monkeypatch,
     ):
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
         with pytest.raises(nomnom.NomnomError, match="private/loopback"):
             nomnom._save_relay_config("http://169.254.169.254/", "secret")
 
     def test_save_relay_config_accepts_loopback_with_allow_private(
-        self, tmp_path, monkeypatch,
+        self,
+        tmp_path,
+        monkeypatch,
     ):
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
         nomnom._save_relay_config(
-            "http://127.0.0.1:8787", "secret", allow_private=True,
+            "http://127.0.0.1:8787",
+            "secret",
+            allow_private=True,
         )
         cfg = nomnom._load_relay_config()
         assert cfg["url"] == "http://127.0.0.1:8787"
 
     def test_save_relay_config_unresolvable_host_is_allowed(
-        self, tmp_path, monkeypatch,
+        self,
+        tmp_path,
+        monkeypatch,
     ):
         """DNS failure should not block save — self-test catches genuinely
         broken Workers, and a hostname that doesn't resolve isn't an SSRF
@@ -5341,7 +5967,9 @@ class TestDefenseInDepth:
         assert cfg["secret"] == "secret"
 
     def test_save_relay_config_tmp_file_never_world_readable(
-        self, tmp_path, monkeypatch,
+        self,
+        tmp_path,
+        monkeypatch,
     ):
         """The tmp file must be mode 0o600 before any content lands, never
         the default umask 0o644. _atomic_write_text calls fchmod immediately
@@ -5356,33 +5984,45 @@ class TestDefenseInDepth:
 
         monkeypatch.setattr(nomnom.os, "fchmod", watched_fchmod)
         nomnom._save_relay_config(
-            "http://127.0.0.1:8787", "secret", allow_private=True,
+            "http://127.0.0.1:8787",
+            "secret",
+            allow_private=True,
         )
         assert captured_modes == [0o600]
 
     def test_relay_request_rejects_oversized_content_length(
-        self, mock_relay, monkeypatch,
+        self,
+        mock_relay,
+        monkeypatch,
     ):
         """Hostile relay declaring a huge body must be refused before read()."""
         cfg = mock_relay.cfg()
 
         class _BadResp:
             status = 200
+
             def getheader(self, name, default=None):
                 if name.lower() == "content-length":
                     return str(nomnom._RELAY_MAX_BODY + 1024)
                 return default
+
             def read(self, *_a, **_kw):
                 raise AssertionError("should not be called")
 
         class _BadConn:
-            def request(self, *_a, **_kw): pass
-            def getresponse(self): return _BadResp()
-            def close(self): pass
+            def request(self, *_a, **_kw):
+                pass
+
+            def getresponse(self):
+                return _BadResp()
+
+            def close(self):
+                pass
 
         monkeypatch.setattr(nomnom, "_relay_open", lambda _r: _BadConn())
         with pytest.raises(nomnom.NomnomError, match="oversized body"):
             nomnom._relay_request(cfg, "GET", "/slots/x")
+
 
 class TestCmdReset:
     """`nomnom reset` wipes ~/.config/nomnom/ after y/N, refuses on non-tty."""
@@ -5460,9 +6100,7 @@ class TestHkdf:
         info = bytes.fromhex("f0f1f2f3f4f5f6f7f8f9")
         out = nomnom._hkdf(salt=salt, ikm=ikm, info=info, length=42)
         assert out.hex() == (
-            "3cb25f25faacd57a90434f64d0362f2a"
-            "2d2d0a90cf1a5a4c5db02d56ecc4c5bf"
-            "34007208d5b887185865"
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
         )
 
     def test_deterministic(self):
@@ -5484,13 +6122,9 @@ class TestHkdf:
 class TestEd25519:
     def test_rfc8032_test_vector_1(self):
         # RFC 8032 §7.1 test 1: empty message.
-        seed = bytes.fromhex(
-            "9d61b19deffd5a60ba844af492ec2cc4"
-            "4449c5697b326919703bac031cae7f60"
-        )
+        seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
         expected_pub = bytes.fromhex(
-            "d75a980182b10ab7d54bfed3c964073a"
-            "0ee172f3daa62325af021a68f707511a"
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
         )
         expected_sig = bytes.fromhex(
             "e5564300c360ac729086e2cc806e828a"
@@ -5543,7 +6177,10 @@ class TestEd25519AdversarialVectors:
 
     _FIXTURE = (
         Path(__file__).resolve().parents[1]
-        / "nomnom-web" / "test" / "fixtures" / "feeds-vectors.json"
+        / "nomnom-web"
+        / "test"
+        / "fixtures"
+        / "feeds-vectors.json"
     )
 
     def test_verify_matches_recorded_verdicts(self):
@@ -5574,28 +6211,22 @@ class TestChannelKdf:
 
     def test_known_vector(self):
         fid, auth, key = nomnom._derive_channel(
-            "correct horse battery", "https://relay.spencerjireh.com",
+            "correct horse battery",
+            "https://relay.spencerjireh.com",
         )
         assert fid == "HKHv7m8WL3aTxrqfmcE4dg"
-        assert auth.hex() == (
-            "fece99141b1fcdd63119014548f33a21822b8e346d280e0084d650a80217f516"
-        )
-        assert key.hex() == (
-            "afc721ebb64bb03d545fcbe8c22fa4cce5df9b66a71080975aeaf4a7a3d2a895"
-        )
+        assert auth.hex() == ("fece99141b1fcdd63119014548f33a21822b8e346d280e0084d650a80217f516")
+        assert key.hex() == ("afc721ebb64bb03d545fcbe8c22fa4cce5df9b66a71080975aeaf4a7a3d2a895")
 
     def test_known_vector_non_ascii_and_dev_relay(self):
         # Fullwidth letters fold under NFKC; host is lowercased, port kept.
         fid, auth, key = nomnom._derive_channel(
-            "pässwörd-ｆｕｌｌ", "http://LocalHost:8787/",
+            "pässwörd-ｆｕｌｌ",
+            "http://LocalHost:8787/",
         )
         assert fid == "56QnY6fAJcbQJa2XSgW31A"
-        assert auth.hex() == (
-            "150d9490e980d7ae5fc85bd320b3266b4cc7a0f0005a753e51077275b46101f9"
-        )
-        assert key.hex() == (
-            "3243f6f4d1c60091fe350a41c651f9f0b030c9ad9306b25cc993d0e3f9b2836a"
-        )
+        assert auth.hex() == ("150d9490e980d7ae5fc85bd320b3266b4cc7a0f0005a753e51077275b46101f9")
+        assert key.hex() == ("3243f6f4d1c60091fe350a41c651f9f0b030c9ad9306b25cc993d0e3f9b2836a")
 
     def test_nfkc_equivalent_passwords_agree(self, fast_kdf):
         a = nomnom._derive_channel("pässwörd-ｆｕｌｌ", "https://r.example")
@@ -5660,7 +6291,8 @@ class TestChannelKdf:
 
     def test_slot_fetch_does_not_retry_auth_failure(self, monkeypatch):
         monkeypatch.setattr(
-            nomnom, "_feed_request",
+            nomnom,
+            "_feed_request",
             lambda *a, **k: (401, b'{"error":"unauthorized"}'),
         )
         with pytest.raises(nomnom.NomnomAuthError):
@@ -5676,8 +6308,11 @@ class TestFeedSeal:
 
     def _seal(self, keys=None, **over) -> bytes:
         kw = dict(
-            feed_key=_TEST_FEED_KEY, feed_id=self.FID, slot_id="slot-1",
-            sender_member_id="m" * 32, text="hello *world*",
+            feed_key=_TEST_FEED_KEY,
+            feed_id=self.FID,
+            slot_id="slot-1",
+            sender_member_id="m" * 32,
+            text="hello *world*",
             **(keys or self._keys()),
         )
         kw.update(over)
@@ -5693,24 +6328,42 @@ class TestFeedSeal:
         blob = self._seal(keys, attachments=[self._att()], posted_at=1_700_000_000)
         post = nomnom.feed_open(feed_key=_TEST_FEED_KEY, feed_id=self.FID, blob=blob)
         assert post == {
-            "sid": "slot-1", "rev": 1, "smid": "m" * 32,
-            "sik": keys["sender_sig_pub_hex"], "pa": 1_700_000_000, "ea": 0,
-            "text": "hello *world*", "att": [self._att()],
+            "sid": "slot-1",
+            "rev": 1,
+            "smid": "m" * 32,
+            "sik": keys["sender_sig_pub_hex"],
+            "pa": 1_700_000_000,
+            "ea": 0,
+            "text": "hello *world*",
+            "att": [self._att()],
         }
 
     def test_text_may_be_empty_and_unicode_survives(self):
-        assert nomnom.feed_open(
-            feed_key=_TEST_FEED_KEY, feed_id=self.FID, blob=self._seal(text=""),
-        )["text"] == ""
+        assert (
+            nomnom.feed_open(
+                feed_key=_TEST_FEED_KEY,
+                feed_id=self.FID,
+                blob=self._seal(text=""),
+            )["text"]
+            == ""
+        )
         text = "naïve — café ☕ #日本"
-        assert nomnom.feed_open(
-            feed_key=_TEST_FEED_KEY, feed_id=self.FID, blob=self._seal(text=text),
-        )["text"] == text
+        assert (
+            nomnom.feed_open(
+                feed_key=_TEST_FEED_KEY,
+                feed_id=self.FID,
+                blob=self._seal(text=text),
+            )["text"]
+            == text
+        )
 
     def test_an_edit_keeps_posted_at_and_carries_its_revision(self):
         blob = self._seal(rev=3, posted_at=100, edited_at=250)
         post = nomnom.feed_open(
-            feed_key=_TEST_FEED_KEY, feed_id=self.FID, blob=blob, expect_rev=3,
+            feed_key=_TEST_FEED_KEY,
+            feed_id=self.FID,
+            blob=blob,
+            expect_rev=3,
         )
         assert (post["rev"], post["pa"], post["ea"]) == (3, 100, 250)
 
@@ -5742,12 +6395,17 @@ class TestFeedSeal:
         blob = self._seal(rev=2)
         with pytest.raises(ValueError, match="slot mismatch"):
             nomnom.feed_open(
-                feed_key=_TEST_FEED_KEY, feed_id=self.FID, blob=blob,
+                feed_key=_TEST_FEED_KEY,
+                feed_id=self.FID,
+                blob=blob,
                 expect_slot_id="slot-2",
             )
         with pytest.raises(ValueError, match="revision"):
             nomnom.feed_open(
-                feed_key=_TEST_FEED_KEY, feed_id=self.FID, blob=blob, expect_rev=3,
+                feed_key=_TEST_FEED_KEY,
+                feed_id=self.FID,
+                blob=blob,
+                expect_rev=3,
             )
 
     def _reseal(self, blob: bytes, mutate) -> bytes:
@@ -5755,33 +6413,52 @@ class TestFeedSeal:
         MAC, as someone holding the feed key but not the sender's signing key
         could."""
         nonce, plain = nomnom._feed_aead_open(
-            nomnom._FEED_MAGIC, _TEST_FEED_KEY, blob, "feed post",
+            nomnom._FEED_MAGIC,
+            _TEST_FEED_KEY,
+            blob,
+            "feed post",
         )
         header, body = nomnom._feed_unpack_header(plain)
         out = mutate(header, body)
         if isinstance(out, bytes):
             body = out
         return nomnom._feed_aead_seal(
-            nomnom._FEED_MAGIC, _TEST_FEED_KEY,
-            nomnom._feed_pack_header(header) + body, nonce,
+            nomnom._FEED_MAGIC,
+            _TEST_FEED_KEY,
+            nomnom._feed_pack_header(header) + body,
+            nonce,
         )
 
-    @pytest.mark.parametrize("field,value", [
-        ("sid", "slot-9"), ("rev", 2), ("pa", 5), ("ea", 5), ("smid", "x" * 32),
-    ])
+    @pytest.mark.parametrize(
+        "field,value",
+        [
+            ("sid", "slot-9"),
+            ("rev", 2),
+            ("pa", 5),
+            ("ea", 5),
+            ("smid", "x" * 32),
+        ],
+    )
     def test_signature_covers_every_header_field(self, field, value):
         forged = self._reseal(self._seal(), lambda h, b: h.__setitem__(field, value))
         with pytest.raises(ValueError, match="signature failed"):
             nomnom.feed_open(feed_key=_TEST_FEED_KEY, feed_id=self.FID, blob=forged)
 
-    @pytest.mark.parametrize("field,value", [
-        ("fn", "evil.sh"), ("fs", 4), ("ch", "cd" * 32), ("mime", "text/html"),
-        ("bid", "b2"),
-    ])
+    @pytest.mark.parametrize(
+        "field,value",
+        [
+            ("fn", "evil.sh"),
+            ("fs", 4),
+            ("ch", "cd" * 32),
+            ("mime", "text/html"),
+            ("bid", "b2"),
+        ],
+    )
     def test_signature_covers_every_attachment_field(self, field, value):
         blob = self._seal(attachments=[self._att()])
         forged = self._reseal(
-            blob, lambda h, b: h["att"][0].__setitem__(field, value),
+            blob,
+            lambda h, b: h["att"][0].__setitem__(field, value),
         )
         with pytest.raises(ValueError, match="signature failed"):
             nomnom.feed_open(feed_key=_TEST_FEED_KEY, feed_id=self.FID, blob=forged)
@@ -5795,7 +6472,8 @@ class TestFeedSeal:
         ):
             with pytest.raises(ValueError, match="signature failed"):
                 nomnom.feed_open(
-                    feed_key=_TEST_FEED_KEY, feed_id=self.FID,
+                    feed_key=_TEST_FEED_KEY,
+                    feed_id=self.FID,
                     blob=self._reseal(blob, mutate),
                 )
 
@@ -5808,17 +6486,32 @@ class TestFeedSeal:
 
         with pytest.raises(ValueError, match="signature failed"):
             nomnom.feed_open(
-                feed_key=_TEST_FEED_KEY, feed_id=self.FID,
+                feed_key=_TEST_FEED_KEY,
+                feed_id=self.FID,
                 blob=self._reseal(self._seal(), swap),
             )
 
-    @pytest.mark.parametrize("bad", [
-        {"fn": "../escape.txt"}, {"fn": "a/b.txt"}, {"fn": "a\\b.txt"},
-        {"fn": ".."}, {"fn": ""}, {"fn": "x" * 256}, {"fn": "nul\x00.txt"},
-        {"bid": "has space"}, {"bid": "a/b"}, {"bid": ""},
-        {"fs": -1}, {"fs": "3"}, {"fs": True},
-        {"ch": "zz" * 32}, {"ch": "ab"}, {"mime": 7},
-    ])
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            {"fn": "../escape.txt"},
+            {"fn": "a/b.txt"},
+            {"fn": "a\\b.txt"},
+            {"fn": ".."},
+            {"fn": ""},
+            {"fn": "x" * 256},
+            {"fn": "nul\x00.txt"},
+            {"bid": "has space"},
+            {"bid": "a/b"},
+            {"bid": ""},
+            {"fs": -1},
+            {"fs": "3"},
+            {"fs": True},
+            {"ch": "zz" * 32},
+            {"ch": "ab"},
+            {"mime": 7},
+        ],
+    )
     def test_unsafe_attachment_entries_are_refused_on_both_ends(self, bad):
         with pytest.raises(ValueError):
             self._seal(attachments=[self._att(**bad)])
@@ -5836,9 +6529,16 @@ class TestFeedSeal:
         with pytest.raises(ValueError, match="duplicate"):
             self._seal(attachments=[self._att(), self._att()])
         ok = self._seal(attachments=many[:-1])
-        assert len(nomnom.feed_open(
-            feed_key=_TEST_FEED_KEY, feed_id=self.FID, blob=ok,
-        )["att"]) == nomnom._POST_MAX_ATTACHMENTS
+        assert (
+            len(
+                nomnom.feed_open(
+                    feed_key=_TEST_FEED_KEY,
+                    feed_id=self.FID,
+                    blob=ok,
+                )["att"]
+            )
+            == nomnom._POST_MAX_ATTACHMENTS
+        )
 
     def test_an_older_format_post_is_refused_cleanly(self):
         forged = self._reseal(self._seal(), lambda h, b: h.__setitem__("v", 1))
@@ -5854,7 +6554,8 @@ class TestFeedSeal:
 
         with pytest.raises(ValueError):
             nomnom.feed_open(
-                feed_key=_TEST_FEED_KEY, feed_id=self.FID,
+                feed_key=_TEST_FEED_KEY,
+                feed_id=self.FID,
                 blob=self._reseal(self._seal(), swap),
             )
 
@@ -5862,17 +6563,25 @@ class TestFeedSeal:
 class TestBlobSeal:
     def _att(self, data: bytes) -> dict:
         return {
-            "bid": "b1", "fn": "f.bin", "fs": len(data),
-            "ch": nomnom.hashlib.sha256(data).hexdigest(), "mime": "",
+            "bid": "b1",
+            "fn": "f.bin",
+            "fs": len(data),
+            "ch": nomnom.hashlib.sha256(data).hexdigest(),
+            "mime": "",
         }
 
     def test_roundtrip_including_empty(self):
         for data in (b"", b"x", bytes(range(256)) * 9):
             blob = nomnom.blob_seal(feed_key=_TEST_FEED_KEY, data=data)
             assert blob[:5] == b"NMNB\x01"
-            assert nomnom.blob_open(
-                feed_key=_TEST_FEED_KEY, blob=blob, attachment=self._att(data),
-            ) == data
+            assert (
+                nomnom.blob_open(
+                    feed_key=_TEST_FEED_KEY,
+                    blob=blob,
+                    attachment=self._att(data),
+                )
+                == data
+            )
 
     def test_wrong_key_and_tamper_fail(self):
         data = b"secret file"
@@ -5890,19 +6599,22 @@ class TestBlobSeal:
         other = nomnom.blob_seal(feed_key=_TEST_FEED_KEY, data=b"another file")
         with pytest.raises(ValueError, match="size mismatch"):
             nomnom.blob_open(
-                feed_key=_TEST_FEED_KEY, blob=other, attachment=self._att(b"mine"),
+                feed_key=_TEST_FEED_KEY,
+                blob=other,
+                attachment=self._att(b"mine"),
             )
         same_len = nomnom.blob_seal(feed_key=_TEST_FEED_KEY, data=b"mind")
         with pytest.raises(ValueError, match="hash mismatch"):
             nomnom.blob_open(
-                feed_key=_TEST_FEED_KEY, blob=same_len, attachment=self._att(b"mine"),
+                feed_key=_TEST_FEED_KEY,
+                blob=same_len,
+                attachment=self._att(b"mine"),
             )
 
     def test_a_post_is_not_a_blob_and_vice_versa(self):
         blob = nomnom.blob_seal(feed_key=_TEST_FEED_KEY, data=b"x")
         with pytest.raises(ValueError, match="bad magic"):
             nomnom.feed_open(feed_key=_TEST_FEED_KEY, feed_id="f", blob=blob)
-
 
 
 _TEST_FEED_KEY = bytes(range(32))
@@ -5917,7 +6629,7 @@ _FEED_KW = {
 @pytest.fixture
 def fast_kdf(monkeypatch):
     """Cheap scrypt for tests that derive keys but don't pin their values."""
-    monkeypatch.setattr(nomnom, "_CHANNEL_SCRYPT_N", 2 ** 4)
+    monkeypatch.setattr(nomnom, "_CHANNEL_SCRYPT_N", 2**4)
 
 
 def _make_feed(name: str = "home", feed_id: str = "k4n2pX9qLm3T") -> nomnom.Feed:
@@ -6004,7 +6716,8 @@ class TestFeedsConfig:
         cfg = nomnom._empty_feeds_config()
         nomnom._add_or_replace_feed(cfg, _make_feed(name="home"))
         nomnom._add_or_replace_feed(
-            cfg, _make_feed(name="work", feed_id="abcDEFghi123"),
+            cfg,
+            _make_feed(name="work", feed_id="abcDEFghi123"),
         )
         assert cfg["default"] == "home"
 
@@ -6020,11 +6733,15 @@ class TestFeedsConfig:
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
         path = nomnom._feeds_config_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({
-            "version": nomnom._FEEDS_CONFIG_SCHEMA,
-            "default": "nonexistent",
-            "feeds": [_make_feed(name="home").to_dict()],
-        }))
+        path.write_text(
+            json.dumps(
+                {
+                    "version": nomnom._FEEDS_CONFIG_SCHEMA,
+                    "default": "nonexistent",
+                    "feeds": [_make_feed(name="home").to_dict()],
+                }
+            )
+        )
         cfg = nomnom._load_feeds_config()
         assert cfg["default"] is None
 
@@ -6044,7 +6761,9 @@ class TestFeedsConfig:
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
         path = nomnom._feeds_config_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        old = dict(_make_feed(name="channel").to_dict(), expires_at=2_000_000_000, last_post_ts=12345)
+        old = dict(
+            _make_feed(name="channel").to_dict(), expires_at=2_000_000_000, last_post_ts=12345
+        )
         old.pop("last_seq", None)
         path.write_text(json.dumps({"version": 1, "default": "channel", "feeds": [old]}))
         cfg = nomnom._load_feeds_config()
@@ -6057,28 +6776,42 @@ class TestFeedsConfig:
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
         path = nomnom._feeds_config_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({
-            "version": 2, "default": "channel",
-            "feeds": [{
-                "name": "channel", "feed_id": "abc12345", "feed_token": "abc12345",
-                "url": "https://relay.example.com/f/abc12345",
-                "joined_at": 1, "member_id": "a" * 32,
-            }],
-        }))
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "default": "channel",
+                    "feeds": [
+                        {
+                            "name": "channel",
+                            "feed_id": "abc12345",
+                            "feed_token": "abc12345",
+                            "url": "https://relay.example.com/f/abc12345",
+                            "joined_at": 1,
+                            "member_id": "a" * 32,
+                        }
+                    ],
+                }
+            )
+        )
         assert nomnom._the_channel() is None
 
     def test_load_skips_corrupt_entries(self, tmp_path, monkeypatch):
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
         path = nomnom._feeds_config_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({
-            "version": nomnom._FEEDS_CONFIG_SCHEMA,
-            "default": None,
-            "feeds": [
-                {"name": "broken"},
-                _make_feed(name="ok").to_dict(),
-            ],
-        }))
+        path.write_text(
+            json.dumps(
+                {
+                    "version": nomnom._FEEDS_CONFIG_SCHEMA,
+                    "default": None,
+                    "feeds": [
+                        {"name": "broken"},
+                        _make_feed(name="ok").to_dict(),
+                    ],
+                }
+            )
+        )
         cfg = nomnom._load_feeds_config()
         assert len(cfg["feeds"]) == 1
         assert cfg["feeds"][0].name == "ok"
@@ -6109,13 +6842,18 @@ class TestCmdInit:
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
         monkeypatch.setenv("NOMNOM_PASSWORD", "hunter2hunter2")
         nomnom._save_relay_config(
-            "https://relay.example.com", "test-secret", allow_private=True,
+            "https://relay.example.com",
+            "test-secret",
+            allow_private=True,
         )
         captured: dict = {}
 
         def fake_mint(relay, *, feed_id, auth_key, member_card):
             captured.update(
-                relay=relay, feed_id=feed_id, auth_key=auth_key, card=member_card,
+                relay=relay,
+                feed_id=feed_id,
+                auth_key=auth_key,
+                card=member_card,
             )
             return {"feed_id": feed_id, "created_at": 1_700_000_000}
 
@@ -6123,12 +6861,15 @@ class TestCmdInit:
         yield captured
 
     def test_init_creates_permanent_channel(
-        self, fake_relay_and_identity, capsys,
+        self,
+        fake_relay_and_identity,
+        capsys,
     ):
         rc = nomnom.cmd_init(argparse.Namespace(allow_private=True))
         assert rc == 0
         want_id, want_auth, want_key = nomnom._derive_channel(
-            "hunter2hunter2", "https://relay.example.com",
+            "hunter2hunter2",
+            "https://relay.example.com",
         )
         assert fake_relay_and_identity["feed_id"] == want_id
         assert fake_relay_and_identity["auth_key"] == want_auth
@@ -6150,7 +6891,9 @@ class TestCmdInit:
         assert "nomnom join --relay https://relay.example.com" in out.err
 
     def test_password_is_never_written_to_disk(
-        self, fake_relay_and_identity, tmp_path,
+        self,
+        fake_relay_and_identity,
+        tmp_path,
     ):
         assert nomnom.cmd_init(argparse.Namespace(allow_private=True)) == 0
         for f in tmp_path.rglob("*"):
@@ -6158,9 +6901,12 @@ class TestCmdInit:
                 assert b"hunter2hunter2" not in f.read_bytes(), f
 
     def test_init_reads_password_from_stdin_flag(
-        self, fake_relay_and_identity, monkeypatch,
+        self,
+        fake_relay_and_identity,
+        monkeypatch,
     ):
         import io
+
         monkeypatch.delenv("NOMNOM_PASSWORD")
         monkeypatch.setattr("sys.stdin", io.StringIO("from stdin pw\nignored\n"))
         rc = nomnom.cmd_init(
@@ -6168,12 +6914,15 @@ class TestCmdInit:
         )
         assert rc == 0
         want_id, _, _ = nomnom._derive_channel(
-            "from stdin pw", "https://relay.example.com",
+            "from stdin pw",
+            "https://relay.example.com",
         )
         assert nomnom._the_channel().feed_id == want_id
 
     def test_init_prompts_twice_and_rejects_mismatch(
-        self, fake_relay_and_identity, monkeypatch,
+        self,
+        fake_relay_and_identity,
+        monkeypatch,
     ):
         monkeypatch.delenv("NOMNOM_PASSWORD")
         monkeypatch.setattr("sys.stdin.isatty", lambda: True)
@@ -6184,7 +6933,9 @@ class TestCmdInit:
         assert nomnom._the_channel() is None
 
     def test_init_rejects_short_password(
-        self, fake_relay_and_identity, monkeypatch,
+        self,
+        fake_relay_and_identity,
+        monkeypatch,
     ):
         monkeypatch.setenv("NOMNOM_PASSWORD", "short")
         with pytest.raises(nomnom.NomnomError, match="at least 8"):
@@ -6192,7 +6943,9 @@ class TestCmdInit:
         assert "feed_id" not in fake_relay_and_identity
 
     def test_init_refuses_when_channel_exists(
-        self, fake_relay_and_identity, capsys,
+        self,
+        fake_relay_and_identity,
+        capsys,
     ):
         assert nomnom.cmd_init(argparse.Namespace(allow_private=True)) == 0
         rc = nomnom.cmd_init(argparse.Namespace(allow_private=True))
@@ -6235,7 +6988,8 @@ class TestCmdJoin:
         rc = nomnom.cmd_join(argparse.Namespace())
         assert rc == 0
         want_id, want_auth, want_key = nomnom._derive_channel(
-            "hunter2hunter2", nomnom._DEFAULT_RELAY_URL,
+            "hunter2hunter2",
+            nomnom._DEFAULT_RELAY_URL,
         )
         cfg = nomnom._load_feeds_config()
         assert len(cfg["feeds"]) == 1
@@ -6243,7 +6997,9 @@ class TestCmdJoin:
         assert feed.name == nomnom._CHANNEL_NAME
         assert feed.relay_url == nomnom._DEFAULT_RELAY_URL
         assert (feed.feed_id, feed.auth_key, feed.feed_key) == (
-            want_id, want_auth.hex(), want_key.hex(),
+            want_id,
+            want_auth.hex(),
+            want_key.hex(),
         )
         assert feed.member_id  # was published
         assert cfg["default"] == nomnom._CHANNEL_NAME
@@ -6252,21 +7008,27 @@ class TestCmdJoin:
         assert (feed_id, auth_key) == (want_id, want_auth)
 
     def test_join_relay_flag_and_private_opt_in(self, fake_feed_endpoints):
-        rc = nomnom.cmd_join(argparse.Namespace(
-            relay="http://localhost:8787/", allow_private=True,
-        ))
+        rc = nomnom.cmd_join(
+            argparse.Namespace(
+                relay="http://localhost:8787/",
+                allow_private=True,
+            )
+        )
         assert rc == 0
         feed = nomnom._the_channel()
         assert feed.relay_url == "http://localhost:8787"
         assert feed.allow_private is True
         want_id, _, _ = nomnom._derive_channel(
-            "hunter2hunter2", "http://localhost:8787",
+            "hunter2hunter2",
+            "http://localhost:8787",
         )
         assert feed.feed_id == want_id
 
     def test_join_uses_configured_relay(self, fake_feed_endpoints):
         nomnom._save_relay_config(
-            "https://relay.example.com", "test-secret", allow_private=True,
+            "https://relay.example.com",
+            "test-secret",
+            allow_private=True,
         )
         assert nomnom.cmd_join(argparse.Namespace()) == 0
         assert nomnom._the_channel().relay_url == "https://relay.example.com"
@@ -6282,7 +7044,10 @@ class TestCmdJoin:
         assert cfg["feeds"][0].feed_id != first
 
     def test_wrong_password_stores_nothing(
-        self, fake_feed_endpoints, monkeypatch, capsys,
+        self,
+        fake_feed_endpoints,
+        monkeypatch,
+        capsys,
     ):
         def no_such_channel(relay, feed_id, auth_key):
             raise nomnom.NomnomAuthError("the relay has no channel for that password.")
@@ -6296,7 +7061,10 @@ class TestCmdJoin:
         assert fake_feed_endpoints["roster"] == []  # no member card published
 
     def test_join_without_password_source_errors(
-        self, fake_feed_endpoints, monkeypatch, capsys,
+        self,
+        fake_feed_endpoints,
+        monkeypatch,
+        capsys,
     ):
         monkeypatch.delenv("NOMNOM_PASSWORD")
         monkeypatch.setattr("sys.stdin.isatty", lambda: False)
@@ -6321,10 +7089,13 @@ class TestCmdChannel:
 
     def test_channel_prints_relay_and_devices(self, channel, monkeypatch, capsys):
         monkeypatch.setattr(
-            nomnom, "_relay_list_members",
-            lambda *a, **k: {"members": [
-                {"member_id": "m1", "identity_pubkey": "aa" * 32, "name": "laptop"},
-            ]},
+            nomnom,
+            "_relay_list_members",
+            lambda *a, **k: {
+                "members": [
+                    {"member_id": "m1", "identity_pubkey": "aa" * 32, "name": "laptop"},
+                ]
+            },
         )
         rc = nomnom.cmd_channel(argparse.Namespace())
         assert rc == 0
@@ -6348,9 +7119,18 @@ class TestCmdChannel:
 def _cached(sid: str, **over) -> dict:
     """A post in the cache's form."""
     return {
-        "sid": sid, "seq": 1, "rev": 1, "pinned": False, "pa": 1_800_000_000,
-        "ea": 0, "smid": "m", "sik": "ab" * 32, "sender": "bob",
-        "text": f"text of {sid}", "att": [], **over,
+        "sid": sid,
+        "seq": 1,
+        "rev": 1,
+        "pinned": False,
+        "pa": 1_800_000_000,
+        "ea": 0,
+        "smid": "m",
+        "sik": "ab" * 32,
+        "sender": "bob",
+        "text": f"text of {sid}",
+        "att": [],
+        **over,
     }
 
 
@@ -6366,19 +7146,29 @@ def feed_pair(mock_relay, tmp_path, monkeypatch):
     key = nomnom.secrets.token_bytes(32)
     alice_id, bob_id = "a" * 32, "b" * 32
     nomnom._relay_mint_feed(
-        cfg, feed_id=fid, auth_key=key,
+        cfg,
+        feed_id=fid,
+        auth_key=key,
         member_card={"member_id": alice_id, "identity_pubkey": ident["sig_pub"], "name": "alice"},
     )
     nomnom._relay_put_member(
-        cfg, fid, key, bob_id,
+        cfg,
+        fid,
+        key,
+        bob_id,
         {"member_id": bob_id, "identity_pubkey": "11" * 32, "name": "bob"},
     )
 
     def device(member_id: str, name: str) -> nomnom.Feed:
         return nomnom.Feed(
-            name=name, feed_id=fid, relay_url=cfg["url"],
-            auth_key=key.hex(), feed_key=_TEST_FEED_KEY.hex(),
-            joined_at=1, member_id=member_id, allow_private=True,
+            name=name,
+            feed_id=fid,
+            relay_url=cfg["url"],
+            auth_key=key.hex(),
+            feed_key=_TEST_FEED_KEY.hex(),
+            joined_at=1,
+            member_id=member_id,
+            allow_private=True,
         )
 
     alice = device(alice_id, nomnom._CHANNEL_NAME)
@@ -6402,10 +7192,16 @@ class TestFeedCache:
 
     def test_put_replace_remove_and_channels_stay_apart(self, db):
         att = [{"bid": "b1", "fn": "写真.png", "fs": 3, "ch": "aa" * 32, "mime": "image/png"}]
-        nomnom._cache_apply(db, "feed-a", put=[_cached("s1"), _cached("s2", att=att, pinned=True)], cursor=2)
+        nomnom._cache_apply(
+            db, "feed-a", put=[_cached("s1"), _cached("s2", att=att, pinned=True)], cursor=2
+        )
         nomnom._cache_apply(db, "feed-b", put=[_cached("s1", text="other channel")], cursor=9)
         nomnom._cache_apply(
-            db, "feed-a", put=[_cached("s1", rev=2, text="edited")], remove=["s2"], cursor=4,
+            db,
+            "feed-a",
+            put=[_cached("s1", rev=2, text="edited")],
+            remove=["s2"],
+            cursor=4,
         )
         posts, cursor = nomnom._cache_load(db, "feed-a")
         assert cursor == 4
@@ -6450,7 +7246,9 @@ class TestFeedCache:
     def test_a_failed_step_changes_nothing(self, db):
         nomnom._cache_apply(db, "f", put=[_cached("s1")], cursor=1)
         with pytest.raises(KeyError):
-            nomnom._cache_apply(db, "f", put=[_cached("s2"), {"sid": "broken"}], remove=["s1"], cursor=9)
+            nomnom._cache_apply(
+                db, "f", put=[_cached("s2"), {"sid": "broken"}], remove=["s1"], cursor=9
+            )
         assert nomnom._cache_load(db, "f") == ({"s1": _cached("s1")}, 1)
 
     def test_drop_removes_the_file(self, tmp_path, monkeypatch):
@@ -6553,7 +7351,9 @@ class TestFeedSync:
         with pytest.raises(nomnom.NomnomError, match="needs text or a file"):
             nomnom._feed_edit(alice, _cached("s1"), "")
 
-    def test_a_failed_download_stops_the_step_before_that_post(self, feed_pair, bob_db, monkeypatch):
+    def test_a_failed_download_stops_the_step_before_that_post(
+        self, feed_pair, bob_db, monkeypatch
+    ):
         _, _, alice, bob = feed_pair
         s1, _ = nomnom._feed_post(alice, "one", [])
         s2, _ = nomnom._feed_post(alice, "two", [])
@@ -6577,7 +7377,9 @@ class TestFeedSync:
         cursor, complete = self._sync(bob, bob_db, posts, cursor)
         assert complete and set(posts) == {s1, s2, s3}
 
-    def test_a_post_that_fails_verification_is_skipped_for_good(self, feed_pair, bob_db, monkeypatch):
+    def test_a_post_that_fails_verification_is_skipped_for_good(
+        self, feed_pair, bob_db, monkeypatch
+    ):
         _, _, alice, bob = feed_pair
         s1, _ = nomnom._feed_post(alice, "bad", [])
         s2, _ = nomnom._feed_post(alice, "good", [])
@@ -6620,12 +7422,20 @@ class TestFeedSync:
             {"seq": 6, "slot_id": "s1", "rev": 2, "pinned": 1, "deleted": 0},
         ]
         put, remove, cursor, complete = nomnom._sync_rows(
-            bob, cfg, key, _TEST_FEED_KEY, rows, 5, held,
+            bob,
+            cfg,
+            key,
+            _TEST_FEED_KEY,
+            rows,
+            5,
+            held,
         )
         assert (remove, cursor, complete) == ([], 6, True)
         assert put == [_cached("s1", rev=2, seq=6, pinned=True)]
 
-    def test_save_attachments_writes_verified_files_without_overwriting(self, feed_pair, bob_db, tmp_path):
+    def test_save_attachments_writes_verified_files_without_overwriting(
+        self, feed_pair, bob_db, tmp_path
+    ):
         _, _, alice, bob = feed_pair
         s1, _ = nomnom._feed_post(alice, "", [("a.txt", b"alpha"), ("b.bin", b"\x00\x01")])
         posts: dict = {}
@@ -6646,20 +7456,31 @@ class TestFeedSync:
 class TestFeedViewHelpers:
     def test_sorted_puts_pinned_first_then_newest(self):
         posts = [
-            _cached("old", pa=10), _cached("new", pa=30),
-            _cached("pinned-old", pa=5, pinned=True), _cached("mid", pa=20, seq=99),
+            _cached("old", pa=10),
+            _cached("new", pa=30),
+            _cached("pinned-old", pa=5, pinned=True),
+            _cached("mid", pa=20, seq=99),
             _cached("pinned-new", pa=6, pinned=True),
         ]
         assert [p["sid"] for p in nomnom._feed_sorted(posts)] == [
-            "pinned-new", "pinned-old", "new", "mid", "old",
+            "pinned-new",
+            "pinned-old",
+            "new",
+            "mid",
+            "old",
         ]
 
     def test_filter_needs_every_word_and_understands_tags(self):
         p = _cached(
-            "s", text="Dentist on Tuesday #health/teeth and #Todo", sender="macmini",
+            "s",
+            text="Dentist on Tuesday #health/teeth and #Todo",
+            sender="macmini",
             att=[{"bid": "b", "fn": "Invoice-March.pdf", "fs": 1, "ch": "aa" * 32, "mime": ""}],
         )
-        hit = lambda q: nomnom._feed_filter([p], q) == [p]
+
+        def hit(q):
+            return nomnom._feed_filter([p], q) == [p]
+
         assert hit("") and hit("   ")
         assert hit("tuesday DENTIST") and not hit("dentist friday")
         assert hit("invoice") and hit("macmini")
@@ -6669,8 +7490,10 @@ class TestFeedViewHelpers:
         assert hit("#")  # a lone # is just a character to look for
 
     def test_summary_is_the_first_line_or_the_file_names(self):
-        att = [{"bid": "b", "fn": "a.txt", "fs": 1, "ch": "", "mime": ""},
-               {"bid": "c", "fn": "b.png", "fs": 1, "ch": "", "mime": ""}]
+        att = [
+            {"bid": "b", "fn": "a.txt", "fs": 1, "ch": "", "mime": ""},
+            {"bid": "c", "fn": "b.png", "fs": 1, "ch": "", "mime": ""},
+        ]
         assert nomnom._post_summary(_cached("s", text="\n\n  hello there  \nmore")) == "hello there"
         assert nomnom._post_summary(_cached("s", text="note", att=att)) == "note  [2 files]"
         assert nomnom._post_summary(_cached("s", text="note", att=att[:1])) == "note  [1 file]"
@@ -6680,14 +7503,20 @@ class TestFeedViewHelpers:
     def test_when_shows_the_year_only_for_other_years(self):
         now = datetime(2026, 12, 10, 12, 0).timestamp()
         assert nomnom._fmt_when(int(datetime(2026, 3, 4, 9, 5).timestamp()), now) == "03-04 09:05"
-        assert nomnom._fmt_when(int(datetime(2025, 3, 4, 9, 5).timestamp()), now) == "2025-03-04 09:05"
+        assert (
+            nomnom._fmt_when(int(datetime(2025, 3, 4, 9, 5).timestamp()), now) == "2025-03-04 09:05"
+        )
 
     def test_post_lines(self):
         feed = _make_feed()
         now = datetime(2026, 12, 10, 12, 0).timestamp()
         post = _cached(
-            "s", pa=int(datetime(2026, 12, 9, 8, 30).timestamp()), ea=5, pinned=True,
-            smid=feed.member_id, text="line one\nline two",
+            "s",
+            pa=int(datetime(2026, 12, 9, 8, 30).timestamp()),
+            ea=5,
+            pinned=True,
+            smid=feed.member_id,
+            text="line one\nline two",
             att=[{"bid": "b", "fn": "a.txt", "fs": 2048, "ch": "", "mime": ""}],
         )
         lines = nomnom._post_lines(post, feed, now=now)
@@ -6752,13 +7581,16 @@ class TestCmdFeedAndPost:
 
         # With the relay unreachable the cached feed still prints.
         monkeypatch.setattr(
-            nomnom, "_relay_list_feed_slots",
+            nomnom,
+            "_relay_list_feed_slots",
             lambda *a, **k: (_ for _ in ()).throw(nomnom.NomnomError("relay down")),
         )
         assert self._feed("--all") == 0
         cap = capsys.readouterr()
         assert cap.out.count("note ") == 3 and "as last synced" in cap.err
-        monkeypatch.setattr(nomnom, "_relay_list_feed_slots", lambda *a, **k: pytest.fail("contacted"))
+        monkeypatch.setattr(
+            nomnom, "_relay_list_feed_slots", lambda *a, **k: pytest.fail("contacted")
+        )
         monkeypatch.setattr(nomnom, "_relay_list_members", lambda *a, **k: pytest.fail("contacted"))
         assert self._feed("--offline") == 0
         assert capsys.readouterr().out.count("note ") == 3
@@ -6795,7 +7627,9 @@ class TestFeedScreen:
         posts = dict(screen.posts)
         db = nomnom._cache_open(nomnom._cache_path().with_name("scratch.db"))
         try:
-            nomnom._cache_apply(db, screen.feed.feed_id, put=list(before.values()), cursor=screen.cursor)
+            nomnom._cache_apply(
+                db, screen.feed.feed_id, put=list(before.values()), cursor=screen.cursor
+            )
             cursor, _ = nomnom._feed_sync(screen.feed, db, posts, screen.cursor)
         finally:
             db.close()
@@ -6876,14 +7710,17 @@ class TestFeedScreen:
         screen.handle_key(127)
         assert screen.buf == "half a though"
 
-    def test_publishing_nothing_is_refused_and_a_relay_error_keeps_the_text(self, feed_pair, monkeypatch):
+    def test_publishing_nothing_is_refused_and_a_relay_error_keeps_the_text(
+        self, feed_pair, monkeypatch
+    ):
         screen = nomnom.FeedScreen()
         screen.handle_key(ord("n"))
         screen.handle_key(self.CTRL_D)
         assert screen.mode == "compose" and "nothing to post" in screen.error
         self.keys(screen, "important")
         monkeypatch.setattr(
-            nomnom, "_feed_post",
+            nomnom,
+            "_feed_post",
             lambda *a, **k: (_ for _ in ()).throw(nomnom.NomnomError("your channel is full")),
         )
         screen.handle_key(self.CTRL_D)
@@ -7032,7 +7869,9 @@ class TestFeedScreen:
         screen = nomnom.FeedScreen()
         self.sync(screen)
         assert screen.current()["sid"] == a
-        screen.apply_changes([_cached("newer", pa=screen.posts[a]["pa"] + 100)], [], screen.cursor + 1)
+        screen.apply_changes(
+            [_cached("newer", pa=screen.posts[a]["pa"] + 100)], [], screen.cursor + 1
+        )
         assert screen.current()["sid"] == a and screen.sel == 1
 
     def test_a_post_deleted_elsewhere_closes_its_detail_view(self, feed_pair):
