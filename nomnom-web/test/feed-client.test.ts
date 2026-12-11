@@ -4,8 +4,8 @@
 // because the request MAC covers method + path + time and nothing else.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { FeedClient } from "../src/relay/feed-client";
-import { RelayError, friendlyRelayMessage } from "../src/relay/errors";
+import { FeedClient, throttleWaitMs } from "../src/relay/feed-client";
+import { RelayError, friendlyRelayMessage, isTransient } from "../src/relay/errors";
 
 const FEED = "feedtoken01";
 const KEY = new Uint8Array(32).fill(7);
@@ -84,6 +84,27 @@ describe("FeedClient posts", () => {
     const err = await client().putBlob(FEED, KEY, "s1", "b1", BODY).catch((e) => e);
     expect(err).toMatchObject({ status: 507, reason: "quota-exceeded" });
     expect(friendlyRelayMessage(err)).toContain("channel is full");
+  });
+
+  it("a throttle carries how long the relay asked us to wait", async () => {
+    fetchMock.mockResolvedValueOnce(answer(429, { error: "rate-limited", retry_after: 420 }));
+    const err = await client().getMeta(FEED, KEY).catch((e) => e);
+    expect(err).toMatchObject({ status: 429, reason: "rate-limited", retryAfter: 420 });
+    expect(throttleWaitMs(err)).toBe(420_000);
+    expect(friendlyRelayMessage(err)).toContain("about 7 minutes");
+    expect(isTransient(err)).toBe(true);
+    // Without a number, a minute.
+    expect(throttleWaitMs(new RelayError(429, "rate-limited"))).toBe(60_000);
+  });
+
+  it("tells errors worth retrying unchanged from ones that need the user", () => {
+    expect(isTransient(new TypeError("Failed to fetch"))).toBe(true);
+    expect(isTransient(new RelayError(503, "storage-unavailable"))).toBe(true);
+    expect(isTransient(new RelayError(507, "quota-exceeded"))).toBe(false);
+    expect(isTransient(new RelayError(413, "too-large"))).toBe(false);
+    expect(isTransient(new RelayError(401, "unauthorized"))).toBe(false);
+    expect(isTransient(new Error("a.txt changed or could not be read"))).toBe(false);
+    expect(friendlyRelayMessage(new TypeError("Failed to fetch"))).toContain("Could not reach the relay");
   });
 
   it("pins with PUT and unpins with DELETE on /pin", async () => {

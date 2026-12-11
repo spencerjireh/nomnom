@@ -5,7 +5,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../src/worker/cryptoClient", () => ({
-  cryptoClient: { feedSeal: vi.fn(), blobSeal: vi.fn() },
+  cryptoClient: { feedSeal: vi.fn(), blobSeal: vi.fn(), feedOpen: vi.fn() },
 }));
 vi.mock("../src/orchestration/feed-actions", async (orig) => ({
   ...(await orig<typeof import("../src/orchestration/feed-actions")>()),
@@ -40,14 +40,29 @@ function file(name: string, size: number, mime = ""): PostFile {
 
 function harness() {
   const order: string[] = [];
-  const putBlob = vi.fn(async (_f: string, _k: Uint8Array, _s: string, bid: string) => void order.push(`blob:${bid}`));
+  const putBlob = vi.fn(
+    async (
+      _f: string,
+      _k: Uint8Array,
+      _s: string,
+      bid: string,
+      _body: Uint8Array,
+      _signal?: AbortSignal,
+      onProgress?: (fraction: number) => void,
+    ) => {
+      onProgress?.(0.5);
+      onProgress?.(1);
+      order.push(`blob:${bid}`);
+    },
+  );
   const putPost = vi.fn(async () => void order.push("post"));
+  const getPostBody = vi.fn(async (): Promise<ArrayBuffer | null> => null);
   const ctx: FeedContext = {
     feed,
     identity,
     authKey: new Uint8Array(32),
     feedKeyHex: "00".repeat(32),
-    client: { putBlob, putPost } as unknown as FeedContext["client"],
+    client: { putBlob, putPost, getPostBody } as unknown as FeedContext["client"],
   };
   const progress: number[] = [];
   const base = {
@@ -58,7 +73,7 @@ function harness() {
     signal: new AbortController().signal,
     ctx,
   };
-  return { order, putBlob, putPost, progress, base };
+  return { order, putBlob, putPost, getPostBody, progress, base };
 }
 
 beforeEach(() => {
@@ -90,7 +105,9 @@ describe("runPost", () => {
     const [a, b] = req.attachments;
     expect(a.bid).not.toBe(b.bid);
     expect(h.order).toEqual([`blob:${a.bid}`, `blob:${b.bid}`, "post"]);
-    expect(h.putBlob).toHaveBeenCalledWith("feedtoken01", expect.anything(), post.sid, a.bid, expect.anything(), expect.anything());
+    expect(h.putBlob).toHaveBeenCalledWith(
+      "feedtoken01", expect.anything(), post.sid, a.bid, expect.anything(), expect.anything(), expect.any(Function),
+    );
 
     // What the device should now hold, before the relay echoes it back.
     expect(post).toMatchObject({
@@ -109,6 +126,41 @@ describe("runPost", () => {
     }
     expect(h.progress.at(-1)).toBe(1);
     expect(Math.max(...h.progress.slice(0, -1))).toBeLessThan(1);
+  });
+
+  it("publishes under the id it is given, without asking the relay first", async () => {
+    const h = harness();
+    const post = await runPost({ ...h.base, text: "x", files: [], postId: "chosen-id" });
+    expect(post.sid).toBe("chosen-id");
+    expect(feedSeal.mock.calls[0][0].postId).toBe("chosen-id");
+    expect(h.getPostBody).not.toHaveBeenCalled();
+  });
+
+  it("a resumed send that already got through publishes nothing again", async () => {
+    const h = harness();
+    h.getPostBody.mockResolvedValueOnce(new ArrayBuffer(8));
+    vi.mocked(cryptoClient.feedOpen).mockResolvedValueOnce({
+      v: 1, sid: "chosen-id", rev: 1, smid: "me", sik: "aa", pa: 777, ea: 0, text: "x",
+      att: [{ bid: "b1", fn: "a.txt", fs: 1, ch: "ab".repeat(32), mime: "" }],
+    } as never);
+    const post = await runPost({
+      ...h.base, text: "x", files: [file("a.txt", 1)], postId: "chosen-id", resume: true,
+    });
+    expect(h.order).toEqual([]); // no upload, no second post
+    expect(post).toMatchObject({ sid: "chosen-id", rev: 1, pa: 777, text: "x", senderName: "laptop" });
+    expect(post.att).toHaveLength(1);
+    expect(vi.mocked(cryptoClient.feedOpen).mock.calls[0][0]).toMatchObject({
+      expectPostId: "chosen-id", expectRev: 1,
+    });
+    expect(h.progress.at(-1)).toBe(1);
+  });
+
+  it("a resumed send that never got through publishes normally", async () => {
+    const h = harness();
+    const post = await runPost({ ...h.base, text: "x", files: [], postId: "chosen-id", resume: true });
+    expect(h.getPostBody).toHaveBeenCalledTimes(1);
+    expect(h.order).toEqual(["post"]);
+    expect(post.sid).toBe("chosen-id");
   });
 
   it("a text-only post uploads no blobs", async () => {

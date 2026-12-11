@@ -1,12 +1,16 @@
 # Cloudflare Pages serves these headers. Strict CSP keeps the origin script-clean,
 # which is the mitigation for the accepted "secret + key live in localStorage"
 # tradeoff (no third-party scripts can read them). connect-src must allow the
-# relay; worker-src allows the crypto Web Worker; style-src 'unsafe-inline' covers
+# relay; worker-src allows the crypto Web Worker and the service worker that keeps
+# the app openable offline (dist/sw.js; it must not be cached by HTTP, or a new
+# version would go unnoticed); manifest-src allows the install manifest; style-src 'unsafe-inline' covers
 # React inline style attributes (e.g. the progress-bar width). img-src blob: lets
 # the feed show an attached image it has just decrypted (a same-origin object URL;
 # nothing remote).
 /*
-  Content-Security-Policy: default-src 'self'; connect-src 'self' https://relay.spencerjireh.com wss://relay.spencerjireh.com; worker-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'
+  Content-Security-Policy: default-src 'self'; connect-src 'self' https://relay.spencerjireh.com wss://relay.spencerjireh.com; worker-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
   X-Content-Type-Options: nosniff
   Referrer-Policy: no-referrer
   Permissions-Policy: clipboard-read=(), geolocation=(), microphone=(), camera=()
+/sw.js
+  Cache-Control: no-cache

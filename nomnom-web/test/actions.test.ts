@@ -28,13 +28,16 @@ import {
   createChannel,
   createPost,
   deletePost,
-  dismissPending,
+  discardPending,
+  drainOutbox,
   editPost,
   leaveChannel,
+  outboxIdle,
   pinPost,
   removeDevice,
   renameDevice,
   resetDevice,
+  retryPending,
   startSync,
   storageUsage,
 } from "../src/state/actions";
@@ -81,11 +84,15 @@ const cached = async () => (await postStore.load(FEED_ID)).posts.map((p) => p.si
 const onScreen = () => Object.keys(useStore.getState().posts).sort();
 
 beforeEach(async () => {
+  // The outbox is module state: empty it, and let a send in flight finish.
+  for (const row of useStore.getState().pending) discardPending(row.id);
+  await outboxIdle();
+  vi.useRealTimers();
   vi.clearAllMocks();
   await postStore.clear();
   useStore.setState({
     identity, channel: feed, posts: {}, pending: [], postsLoaded: false, channelError: null,
-    posting: { sending: false, abort: null },
+    posting: { sending: null, abort: null }, link: "connecting",
   });
   vi.mocked(feedContext).mockReturnValue({
     feed, identity, authKey: new Uint8Array(32), feedKeyHex: "00".repeat(32),
@@ -149,8 +156,11 @@ describe("startSync", () => {
   });
 });
 
-describe("createPost", () => {
-  it("shows a pending row while publishing, then the post, in store and cache", async () => {
+describe("createPost and the outbox", () => {
+  const onDisk = async () => (await postStore.outboxList(FEED_ID)).map((e) => e.text);
+  const rows = () => useStore.getState().pending.map((p) => [p.text, p.state]);
+
+  it("shows a row while publishing, then the post, in store and cache; the outbox ends empty", async () => {
     let release!: (p: FeedPost) => void;
     vi.mocked(runPost).mockImplementation(
       (p) =>
@@ -159,19 +169,24 @@ describe("createPost", () => {
           release = resolve;
         }),
     );
-    const done = createPost("hello", [{ name: "a.txt", size: 3, read: async () => new ArrayBuffer(3) }]);
-    await Promise.resolve();
+    // The composer is not kept waiting for the relay.
+    expect(await createPost("hello", [{ name: "a.txt", size: 3, mime: "text/plain", data: new Blob(["abc"]) }])).toBe(true);
+    await vi.waitFor(() => expect(runPost).toHaveBeenCalled());
     expect(useStore.getState().pending).toMatchObject([
-      { text: "hello", files: [{ name: "a.txt", size: 3 }], progress: 0.4 },
+      { text: "hello", files: [{ name: "a.txt", size: 3 }], state: "sending", progress: 0.4 },
     ]);
-    expect(useStore.getState().posting.sending).toBe(true);
+    expect(await onDisk()).toEqual(["hello"]);
+    const sent = vi.mocked(runPost).mock.calls[0][0];
+    expect(sent.resume).toBe(false);
+    expect(new TextDecoder().decode(await sent.files[0].read())).toBe("abc");
 
     release(post("fresh", { seq: 0 }));
-    expect(await done).toBe(true);
+    await outboxIdle();
     expect(useStore.getState().pending).toEqual([]);
-    expect(useStore.getState().posting.sending).toBe(false);
+    expect(useStore.getState().posting.sending).toBeNull();
     expect(onScreen()).toEqual(["fresh"]);
     expect(await cached()).toEqual(["fresh"]);
+    expect(await onDisk()).toEqual([]);
   });
 
   it("keeps the relay's copy if sync delivered our post first", async () => {
@@ -180,18 +195,152 @@ describe("createPost", () => {
       return post("fresh", { seq: 0 });
     });
     await createPost("hello", []);
+    await outboxIdle();
     expect(useStore.getState().posts.fresh).toMatchObject({ seq: 12, pinned: true });
   });
 
-  it("on failure keeps a dismissable row with a readable message, and no post", async () => {
-    vi.mocked(runPost).mockRejectedValue(new RelayError(507, "quota-exceeded"));
-    expect(await createPost("hello", [])).toBe(false);
+  it("sends one at a time, oldest first", async () => {
+    const order: string[] = [];
+    let active = 0;
+    vi.mocked(runPost).mockImplementation(async (p) => {
+      expect(++active).toBe(1);
+      await Promise.resolve();
+      order.push(p.text);
+      active--;
+      return post(`sid-${p.text}`);
+    });
+    await createPost("one", []);
+    await createPost("two", []);
+    await createPost("three", []);
+    await outboxIdle();
+    expect(order).toEqual(["one", "two", "three"]);
+    expect(onScreen()).toEqual(["sid-one", "sid-three", "sid-two"]);
+  });
+
+  it("offline: the post waits on disk and goes out by itself, under the same id", async () => {
+    vi.useFakeTimers();
+    vi.mocked(runPost).mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await createPost("written offline", []);
+    await outboxIdle();
+    expect(rows()).toEqual([["written offline", "waiting"]]);
+    expect(useStore.getState().pending[0].error).toContain("Could not reach the relay");
+    expect(await onDisk()).toEqual(["written offline"]);
+    // A later post queues behind it rather than jumping ahead.
+    vi.mocked(runPost).mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await createPost("second", []);
+    await outboxIdle();
+    expect(vi.mocked(runPost).mock.calls.map((c) => c[0].text)).toEqual(["written offline", "written offline"]);
+
+    vi.mocked(runPost).mockImplementation(async (p) => post(`sid-${p.text}`));
+    await vi.advanceTimersByTimeAsync(60_000);
+    await outboxIdle();
+    expect(rows()).toEqual([]);
+    expect(await onDisk()).toEqual([]);
+    const calls = vi.mocked(runPost).mock.calls.map((c) => c[0]);
+    // Every retry of a post reuses its id and asks the relay if it got through.
+    expect(new Set(calls.filter((c) => c.text === "written offline").map((c) => c.postId)).size).toBe(1);
+    expect(calls[2]).toMatchObject({ text: "written offline", resume: true });
+    expect(calls[3]).toMatchObject({ text: "second", resume: false });
+  });
+
+  it("a throttled or struggling relay is waited out too", async () => {
+    vi.mocked(runPost).mockRejectedValueOnce(new RelayError(503, "storage-unavailable"));
+    await createPost("a", []);
+    await outboxIdle();
+    expect(rows()).toEqual([["a", "waiting"]]);
+    discardPending(useStore.getState().pending[0].id);
+  });
+
+  it("a refusal stays as a failed row; later posts go past it; it can be retried or discarded", async () => {
+    vi.mocked(runPost).mockRejectedValueOnce(new RelayError(507, "quota-exceeded"));
+    await createPost("too much", []);
+    await outboxIdle();
     const [row] = useStore.getState().pending;
+    expect(row).toMatchObject({ state: "failed" });
     expect(row.error).toContain("channel is full");
     expect(onScreen()).toEqual([]);
-    expect(useStore.getState().posting.sending).toBe(false);
-    dismissPending(row.id);
-    expect(useStore.getState().pending).toEqual([]);
+    expect(await onDisk()).toEqual(["too much"]);
+
+    vi.mocked(runPost).mockImplementation(async (p) => post(`sid-${p.text}`));
+    await createPost("small", []);
+    await outboxIdle();
+    expect(onScreen()).toEqual(["sid-small"]);
+    expect(rows()).toEqual([["too much", "failed"]]);
+
+    retryPending(row.id);
+    await outboxIdle();
+    expect(onScreen()).toEqual(["sid-small", "sid-too much"]);
+
+    vi.mocked(runPost).mockRejectedValueOnce(new RelayError(413, "too-large"));
+    await createPost("huge", []);
+    await outboxIdle();
+    discardPending(useStore.getState().pending[0].id);
+    expect(rows()).toEqual([]);
+    await vi.waitFor(async () => expect(await onDisk()).toEqual([]));
+  });
+
+  it("canceling a post that is going out stops it and removes it", async () => {
+    vi.mocked(runPost).mockImplementation(
+      (p) => new Promise((_, reject) => p.signal.addEventListener("abort", () => reject(new Error("aborted")))),
+    );
+    await createPost("never mind", []);
+    await vi.waitFor(() => expect(runPost).toHaveBeenCalled());
+    discardPending(useStore.getState().pending[0].id);
+    await outboxIdle();
+    expect(rows()).toEqual([]);
+    expect(onScreen()).toEqual([]);
+    expect(await onDisk()).toEqual([]);
+  });
+
+  it("discarding a post in the instant before it is sent sends nothing", async () => {
+    vi.mocked(runPost).mockImplementation(async (p) => post(`sid-${p.text}`));
+    await createPost("changed my mind", []);
+    // The drain has started but is still recording the attempt on disk.
+    discardPending(useStore.getState().pending[0].id);
+    await outboxIdle();
+    expect(runPost).not.toHaveBeenCalled();
+    expect(onScreen()).toEqual([]);
+    expect(await onDisk()).toEqual([]);
+  });
+
+  it("after a reload, what was waiting is shown again and sent", async () => {
+    await postStore.outboxPut(FEED_ID, {
+      id: "e1", postId: "pid-1", text: "from before the reload", files: [], at: 5, tries: 1,
+    });
+    let seen: unknown;
+    vi.mocked(runSync).mockImplementation(async () => {
+      seen = rows();
+    });
+    vi.mocked(runPost).mockImplementation(async (p) => post(p.postId!));
+    await startSync(feed, new AbortController().signal);
+    await outboxIdle();
+    expect(seen).not.toEqual([]); // on screen before the network answered
+    expect(vi.mocked(runPost).mock.calls[0][0]).toMatchObject({ postId: "pid-1", resume: true });
+    expect(onScreen()).toEqual(["pid-1"]);
+    expect(await onDisk()).toEqual([]);
+  });
+
+  it("the live connection coming back sends what is waiting", async () => {
+    vi.mocked(runPost).mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await createPost("held", []);
+    await outboxIdle();
+    vi.mocked(runPost).mockImplementation(async (p) => post(`sid-${p.text}`));
+    vi.mocked(runSync).mockImplementation(async (p) => p.onLink?.("live"));
+    await startSync(feed, new AbortController().signal);
+    await outboxIdle();
+    expect(useStore.getState().link).toBe("live");
+    expect(onScreen()).toEqual(["sid-held"]);
+  });
+
+  it("leaving the channel drops its outbox", async () => {
+    vi.mocked(runPost).mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await createPost("left behind", []);
+    await outboxIdle();
+    await leaveChannel();
+    expect(await onDisk()).toEqual([]);
+    drainOutbox();
+    await outboxIdle();
+    expect(runPost).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -18,6 +18,7 @@ const K = {
   peers: "nomnom:peers",
   schema: "nomnom:schema",
   theme: "nomnom:theme",
+  draft: "nomnom:draft",
   // No longer written. Listed so `reset` still clears what older versions
   // left behind: the relay secret used to be kept after creating a channel.
   relay: "nomnom:relay",
@@ -139,6 +140,22 @@ export const persistence = {
     return t === "light" || t === "dark" ? t : "system";
   },
   saveTheme: (theme: ThemePref): void => write(K.theme, theme),
+
+  /** The text in the composer, kept so a reload or a closed tab does not lose
+   * a half-written note. Plain text, like the post cache; cleared on post,
+   * leave and reset. */
+  loadDraft: (): string => {
+    const d = read<unknown>(K.draft);
+    return typeof d === "string" ? d : "";
+  },
+  saveDraft: (text: string): void => {
+    if (text !== "") return write(K.draft, text);
+    try {
+      localStorage.removeItem(K.draft);
+    } catch {
+      // ignore
+    }
+  },
 
   reset: (): void => {
     for (const key of Object.values(K)) {

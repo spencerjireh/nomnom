@@ -23,7 +23,7 @@ import {
 } from "../config";
 import { sleep } from "../util/sleep";
 import type { Member, RelayConfig } from "../types";
-import { RelayError, isAuthFailure, isThrottled } from "./errors";
+import { RelayError, isAuthFailure, isThrottled, relayError } from "./errors";
 
 export interface MintResult {
   feed_id: string;
@@ -122,6 +122,15 @@ export function parseFrame(data: unknown): FeedFrame | null {
   }
 }
 
+/** Where the live connection stands, for the status shown to the user. */
+export type LinkState = "connecting" | "live" | "reconnecting" | "throttled";
+
+/** How long to stay quiet after a 429: what the relay asked for, else a minute. */
+export function throttleWaitMs(e: unknown): number {
+  const asked = e instanceof RelayError ? e.retryAfter : undefined;
+  return asked ? asked * 1000 : RELAY_THROTTLED_WAIT_MS;
+}
+
 function stripTrailingSlash(u: string): string {
   return u.replace(/\/+$/, "");
 }
@@ -147,7 +156,7 @@ export async function mintFeed(
     signal,
   });
   if (res.status === 201) return (await res.json()) as MintResult;
-  throw new RelayError(res.status, (await safeReason(res)) || "mint-failed");
+  throw await relayError(res, "mint-failed");
 }
 
 /** Auth-key-signed client for a single relay host. */
@@ -173,10 +182,48 @@ export class FeedClient {
     return fetch(this.url(path), { method, headers, body: opts.body as BodyInit, signal: opts.signal });
   }
 
+  /** PUT with upload progress. `fetch` cannot report how much of a body has
+   * been sent, so this one request goes through XMLHttpRequest. Failures look
+   * the same as fetch's: a TypeError for the network, AbortError for a cancel. */
+  private async upload(
+    authKey: Uint8Array,
+    path: string,
+    body: Uint8Array,
+    onProgress: (fraction: number) => void,
+    signal?: AbortSignal,
+  ): Promise<Response> {
+    const headers = await feedHeaders(authKey, "PUT", path, body);
+    headers["Content-Type"] = "application/octet-stream";
+    return new Promise<Response>((resolve, reject) => {
+      const canceled = () => new DOMException("The upload was canceled.", "AbortError");
+      if (signal?.aborted) return reject(canceled());
+      const xhr = new XMLHttpRequest();
+      xhr.open("PUT", this.url(path));
+      for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v);
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0) onProgress(ev.loaded / ev.total);
+      };
+      const stop = () => xhr.abort();
+      signal?.addEventListener("abort", stop, { once: true });
+      const settle = (fn: () => void) => {
+        signal?.removeEventListener("abort", stop);
+        fn();
+      };
+      xhr.onload = () =>
+        settle(() => {
+          const empty = xhr.status === 204 || xhr.status === 205 || xhr.status === 304;
+          resolve(new Response(empty ? null : xhr.responseText, { status: xhr.status }));
+        });
+      xhr.onerror = () => settle(() => reject(new TypeError("Failed to reach the relay")));
+      xhr.onabort = () => settle(() => reject(canceled()));
+      xhr.send(body as XMLHttpRequestBodyInit);
+    });
+  }
+
   async getMeta(feedId: string, authKey: Uint8Array, signal?: AbortSignal): Promise<FeedMeta> {
     const res = await this.send(authKey, "GET", `/feeds/${feedId}/meta`, { signal });
     if (res.status === 200) return (await res.json()) as FeedMeta;
-    throw new RelayError(res.status, (await safeReason(res)) || "meta-failed");
+    throw await relayError(res, "meta-failed");
   }
 
   async putMember(
@@ -192,7 +239,7 @@ export class FeedClient {
       signal,
     });
     if (res.status === 204) return;
-    throw new RelayError(res.status, (await safeReason(res)) || "put-member-failed");
+    throw await relayError(res, "put-member-failed");
   }
 
   /** Take a device off the roster. Leaving is best-effort and never throws
@@ -208,7 +255,7 @@ export class FeedClient {
     try {
       const res = await this.send(authKey, "DELETE", `/feeds/${feedId}/members/${memberId}`, { signal });
       if (strict && res.status !== 204 && res.status !== 404) {
-        throw new RelayError(res.status, (await safeReason(res)) || "delete-member-failed");
+        throw await relayError(res, "delete-member-failed");
       }
     } catch (e) {
       if (strict) throw e;
@@ -225,7 +272,7 @@ export class FeedClient {
       const parsed = (await res.json()) as { members?: Member[] };
       return parsed.members ?? [];
     }
-    throw new RelayError(res.status, (await safeReason(res)) || "list-members-failed");
+    throw await relayError(res, "list-members-failed");
   }
 
   /** Revision 1 lives at the bare post path; later ones under /rev/<n>. */
@@ -252,7 +299,7 @@ export class FeedClient {
       signal: opts.signal,
     });
     if (res.status === 204) return;
-    throw new RelayError(res.status, (await safeReason(res)) || "put-post-failed");
+    throw await relayError(res, "put-post-failed");
   }
 
   /** Fetch a post body at a revision. Returns null on 404 (never posted,
@@ -268,7 +315,7 @@ export class FeedClient {
     });
     if (res.status === 200) return await res.arrayBuffer();
     if (res.status === 404) return null;
-    throw new RelayError(res.status, (await safeReason(res)) || "get-post-failed");
+    throw await relayError(res, "get-post-failed");
   }
 
   /** Upload one sealed attachment for a post. Upload attachments first, then
@@ -281,13 +328,16 @@ export class FeedClient {
     blobId: string,
     body: Uint8Array,
     signal?: AbortSignal,
+    /** Called with 0..1 as the bytes go out (browsers only). */
+    onProgress?: (fraction: number) => void,
   ): Promise<void> {
-    const res = await this.send(authKey, "PUT", `/feeds/${feedId}/posts/${postId}/blobs/${blobId}`, {
-      body,
-      signal,
-    });
+    const path = `/feeds/${feedId}/posts/${postId}/blobs/${blobId}`;
+    const res =
+      onProgress && typeof XMLHttpRequest !== "undefined"
+        ? await this.upload(authKey, path, body, onProgress, signal)
+        : await this.send(authKey, "PUT", path, { body, signal });
     if (res.status === 204) return;
-    throw new RelayError(res.status, (await safeReason(res)) || "put-blob-failed");
+    throw await relayError(res, "put-blob-failed");
   }
 
   /** Fetch one sealed attachment. Returns null on 404 (its post was deleted). */
@@ -303,7 +353,7 @@ export class FeedClient {
     });
     if (res.status === 200) return await res.arrayBuffer();
     if (res.status === 404) return null;
-    throw new RelayError(res.status, (await safeReason(res)) || "get-blob-failed");
+    throw await relayError(res, "get-blob-failed");
   }
 
   /** Pin or unpin a post for every device. Setting the state it already has
@@ -319,7 +369,7 @@ export class FeedClient {
       signal,
     });
     if (res.status === 204) return;
-    throw new RelayError(res.status, (await safeReason(res)) || "pin-failed");
+    throw await relayError(res, "pin-failed");
   }
 
   /**
@@ -330,7 +380,7 @@ export class FeedClient {
   async deletePost(feedId: string, authKey: Uint8Array, postId: string, signal?: AbortSignal): Promise<void> {
     const res = await this.send(authKey, "DELETE", `/feeds/${feedId}/posts/${postId}`, { signal });
     if (res.status === 204 || res.status === 404) return;
-    throw new RelayError(res.status, (await safeReason(res)) || "delete-post-failed");
+    throw await relayError(res, "delete-post-failed");
   }
 
   /** Every row that changed after `since`, ascending by seq, tombstones
@@ -348,7 +398,7 @@ export class FeedClient {
       const path = `/feeds/${feedId}/posts?since=${since}`;
       const res = await this.send(authKey, "GET", path, { signal: opts.signal });
       if (res.status !== 200) {
-        throw new RelayError(res.status, (await safeReason(res)) || "list-posts-failed");
+        throw await relayError(res, "list-posts-failed");
       }
       const parsed = (await res.json()) as { posts?: unknown[]; more?: boolean };
       const page = (parsed.posts ?? [])
@@ -381,9 +431,9 @@ export class FeedClient {
   async *watch(
     feedId: string,
     authKey: Uint8Array,
-    opts: { getSince: () => number; signal: AbortSignal },
+    opts: { getSince: () => number; signal: AbortSignal; onState?: (state: LinkState) => void },
   ): AsyncGenerator<FeedFrame> {
-    const { getSince, signal } = opts;
+    const { getSince, signal, onState } = opts;
     const barePath = `/feeds/${feedId}/ws`;
     let backoff = WS_RECONNECT_MIN_MS;
 
@@ -407,6 +457,7 @@ export class FeedClient {
       ws.onopen = () => {
         opened = true;
         backoff = WS_RECONNECT_MIN_MS;
+        onState?.("live");
         pingTimer = setInterval(() => {
           if (ws.readyState === ws.OPEN) ws.send("ping");
         }, WS_PING_INTERVAL_MS);
@@ -450,6 +501,7 @@ export class FeedClient {
       }
 
       if (signal.aborted) break;
+      onState?.("reconnecting");
       let wait = backoff;
       if (!opened) {
         try {
@@ -457,7 +509,10 @@ export class FeedClient {
         } catch (e) {
           if (signal.aborted) break;
           if (isAuthFailure(e)) throw e;
-          if (isThrottled(e)) wait = Math.max(wait, RELAY_THROTTLED_WAIT_MS);
+          if (isThrottled(e)) {
+            onState?.("throttled");
+            wait = Math.max(wait, throttleWaitMs(e));
+          }
           // anything else (offline, 5xx): plain backoff
         }
       }
@@ -465,22 +520,4 @@ export class FeedClient {
       backoff = Math.min(backoff * 2, WS_RECONNECT_MAX_MS);
     }
   }
-}
-
-async function safeReason(res: Response): Promise<string> {
-  let text: string;
-  try {
-    text = (await res.text()).trim();
-  } catch {
-    return "";
-  }
-  if (text.startsWith("{")) {
-    try {
-      const obj = JSON.parse(text);
-      if (obj && typeof obj.error === "string") return obj.error;
-    } catch {
-      // fall through to raw text
-    }
-  }
-  return text;
 }

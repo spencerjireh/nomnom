@@ -12,13 +12,17 @@ import {
   ResilientPostStore,
   type PostStore,
 } from "../src/state/postStore";
-import type { FeedPost } from "../src/types";
+import type { FeedPost, OutboxEntry } from "../src/types";
 
 function post(sid: string, over: Partial<FeedPost> = {}): FeedPost {
   return {
     sid, rev: 1, seq: 1, smid: "m", sik: "ab".repeat(32), senderName: "bob",
     pa: 100, ea: 0, text: `text of ${sid}`, att: [], pinned: false, ...over,
   };
+}
+
+function queued(id: string, at: number, over: Partial<OutboxEntry> = {}): OutboxEntry {
+  return { id, postId: `pid-${id}`, text: `text of ${id}`, files: [], at, tries: 0, ...over };
 }
 
 const bytes = (n: number, fill = 7) => new Uint8Array(n).fill(fill).buffer;
@@ -102,6 +106,39 @@ for (const [name, make] of implementations) {
       expect(await store.getBlob("feed-ab", "s1", "b1")).not.toBeNull();
     });
 
+    it("keeps the outbox oldest first, per channel, and replaces an entry by id", async () => {
+      await store.outboxPut("feed-a", queued("late", 30));
+      await store.outboxPut("feed-a", queued("early", 10));
+      await store.outboxPut("feed-b", queued("other", 20));
+      await store.outboxPut("feed-a", queued("early", 10, { tries: 2 }));
+      expect((await store.outboxList("feed-a")).map((e) => [e.id, e.tries])).toEqual([
+        ["early", 2],
+        ["late", 0],
+      ]);
+      await store.outboxRemove("feed-a", "early");
+      await store.outboxRemove("feed-a", "never existed");
+      expect((await store.outboxList("feed-a")).map((e) => e.id)).toEqual(["late"]);
+      expect((await store.outboxList("feed-b")).map((e) => e.id)).toEqual(["other"]);
+    });
+
+    it("an outbox entry keeps its files", async () => {
+      const data = new Blob(["hello"], { type: "text/plain" });
+      await store.outboxPut("feed-a", queued("f", 1, { files: [{ name: "a.txt", size: 5, mime: "text/plain", data }] }));
+      const [entry] = await store.outboxList("feed-a");
+      expect(entry.files[0]).toMatchObject({ name: "a.txt", size: 5, mime: "text/plain" });
+      expect(await entry.files[0].data.text()).toBe("hello");
+    });
+
+    it("clearing a channel clears its outbox and no other", async () => {
+      await store.outboxPut("feed-a", queued("a", 1));
+      await store.outboxPut("feed-ab", queued("b", 1));
+      await store.clear("feed-a");
+      expect(await store.outboxList("feed-a")).toEqual([]);
+      expect((await store.outboxList("feed-ab")).map((e) => e.id)).toEqual(["b"]);
+      await store.clear();
+      expect(await store.outboxList("feed-ab")).toEqual([]);
+    });
+
     it("clears everything", async () => {
       await store.apply("feed-a", { put: [post("s1")], cursor: 5 });
       await store.apply("feed-b", { put: [post("s2")], cursor: 5 });
@@ -138,6 +175,9 @@ describe("ResilientPostStore", () => {
       apply: vi.fn(async () => {}),
       getBlob: vi.fn(async () => null),
       putBlob: vi.fn(async () => {}),
+      outboxList: vi.fn(async () => []),
+      outboxPut: vi.fn(async () => {}),
+      outboxRemove: vi.fn(async () => {}),
       clear: vi.fn(async () => {}),
     };
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});

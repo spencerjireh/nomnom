@@ -261,6 +261,41 @@ describe("FeedClient.watch", () => {
     await expect(pending).resolves.toMatchObject({ done: true });
   });
 
+  it("waits as long as the relay asks, and reports each change of state", async () => {
+    vi.useFakeTimers();
+    probe.mockImplementation(
+      async () => new Response('{"error":"rate-limited","retry_after":300}', { status: 429 }),
+    );
+    const states: string[] = [];
+    const client = new FeedClient("https://relay.test");
+    const ac = new AbortController();
+    const gen = client.watch(FEED, KEY, {
+      getSince: () => 0,
+      signal: ac.signal,
+      onState: (s) => states.push(s),
+    });
+    const pending = gen.next();
+    await vi.advanceTimersByTimeAsync(0);
+
+    FakeWebSocket.last().drop(); // never opened: the relay is asked why
+    await vi.advanceTimersByTimeAsync(0);
+    expect(states).toEqual(["reconnecting", "throttled"]);
+    await vi.advanceTimersByTimeAsync(300_000 - 1);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+
+    FakeWebSocket.last().open();
+    expect(states.at(-1)).toBe("live");
+    FakeWebSocket.last().drop();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(states.at(-1)).toBe("reconnecting");
+
+    ac.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(pending).resolves.toMatchObject({ done: true });
+  });
+
   it("sends a ping every WS_PING_INTERVAL_MS while open", async () => {
     vi.useFakeTimers();
     const client = new FeedClient("https://relay.test");

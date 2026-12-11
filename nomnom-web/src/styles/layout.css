@@ -95,3 +95,51 @@
     padding: var(--space-3) var(--space-3) var(--space-6);
   }
 }
+
+.side-head {
+  display: grid;
+  gap: var(--space-1);
+}
+
+/* Connection status: a dot and a few words. */
+.link-status {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  margin: 0;
+  font-size: var(--text-s);
+  color: var(--text-2);
+}
+
+.link-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-2);
+  transform: translateY(-1px);
+}
+
+.link-status.ok .link-dot {
+  background: var(--accent);
+}
+
+.link-status.off .link-dot {
+  background: var(--danger);
+}
+
+.link-status.busy .link-dot {
+  animation: link-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes link-pulse {
+  50% {
+    opacity: 0.3;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .link-status.busy .link-dot {
+    animation: none;
+  }
+}

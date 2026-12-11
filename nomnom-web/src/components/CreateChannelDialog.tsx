@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { createChannel } from "../state/actions";
+import { useStore } from "../state/store";
 import { friendlyRelayMessage } from "../relay/errors";
 import { CHANNEL_MIN_PASSWORD } from "../crypto/constants";
 import { DEFAULT_RELAY_URL } from "../config";
@@ -9,7 +10,15 @@ import { longEnough } from "./JoinScreen";
 /** Create a channel: done once, by whoever runs the relay. It takes the
  * relay's secret (used for this one request and not kept) and a new password
  * typed twice. Every other device then only needs the password. */
-export function CreateChannelDialog({ onClose }: { onClose: () => void }) {
+export function CreateChannelDialog({
+  deviceName,
+  onClose,
+}: {
+  /** The name typed on the join screen: what this device is called on the
+   * new channel. */
+  deviceName: string;
+  onClose: () => void;
+}) {
   const [url, setUrl] = useState(DEFAULT_RELAY_URL);
   const [secret, setSecret] = useState("");
   const [password, setPassword] = useState("");
@@ -26,6 +35,7 @@ export function CreateChannelDialog({ onClose }: { onClose: () => void }) {
     setError(null);
     setWorking(true);
     try {
+      if (deviceName.trim() !== "") useStore.getState().setName(deviceName.trim());
       await createChannel({ url, secret }, password);
       // The app switches to the feed; this dialog unmounts with the join screen.
     } catch (e) {
