@@ -1,0 +1,153 @@
+/* The feed and its cards. */
+
+.feed {
+  display: grid;
+  gap: var(--space-5);
+}
+
+.feed-section {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.feed-day {
+  font-size: var(--text-s);
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.feed-empty {
+  padding: var(--space-6) var(--space-4);
+  text-align: center;
+  color: var(--text-2);
+}
+
+.post {
+  position: relative;
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.post.pinned {
+  border-color: var(--accent);
+}
+
+.post.failed {
+  border-color: var(--danger);
+}
+
+.post-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-2);
+  min-height: 36px;
+  padding-right: var(--tap); /* room for the menu button */
+  font-size: var(--text-s);
+  color: var(--text-2);
+}
+
+.post-author {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.badge {
+  padding: 1px var(--space-2);
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.post-menu {
+  position: absolute;
+  top: var(--space-1);
+  right: var(--space-1);
+}
+
+.menu {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  z-index: 3;
+  min-width: 160px;
+  display: grid;
+  padding: var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.menu button {
+  min-height: var(--tap);
+  padding: 0 var(--space-3);
+  border: 0;
+  border-radius: var(--radius-s);
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.menu button:hover,
+.menu button:focus-visible {
+  background: var(--surface-2);
+}
+
+.menu button.danger {
+  color: var(--danger);
+}
+
+.post-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.post-text.folded {
+  max-height: 14em;
+  overflow: hidden;
+  mask-image: linear-gradient(to bottom, #000 70%, transparent);
+}
+
+.post-text.plain {
+  white-space: pre-wrap;
+}
+
+.post-files {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.post-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.post-row .spacer {
+  flex: 1;
+}
+
+.thumb {
+  display: block;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  background: var(--surface-2);
+  overflow: hidden;
+  cursor: zoom-in;
+}
+
+.thumb img {
+  display: block;
+  max-width: 100%;
+  max-height: 320px;
+}

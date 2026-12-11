@@ -3,10 +3,15 @@ import type { Attachment } from "./crypto/feeds";
 
 export type { Identity };
 
+/** A relay and its secret. The secret gates creating a channel and nothing
+ * else; it is typed once for that and never stored. */
 export interface RelayConfig {
   url: string;
   secret: string;
 }
+
+/** Light, dark, or whatever the system is set to. */
+export type ThemePref = "system" | "light" | "dark";
 
 /** A member of a feed, as carried in a member card / roster entry. */
 export interface Member {
@@ -22,7 +27,7 @@ export interface Member {
  * opens posts; they are not interchangeable. How far this device has read is
  * not here: it lives with the post cache (state/postStore), so the two can
  * never disagree. */
-export interface Feed {
+export interface Channel {
   name: string; // local nickname
   feed_id: string;
   relay_url: string; // origin, e.g. https://relay.example.com

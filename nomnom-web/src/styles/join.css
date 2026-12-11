@@ -1,0 +1,35 @@
+/* The screen a device with no channel sees. */
+
+.join {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: var(--space-4);
+}
+
+.join-card {
+  width: 100%;
+  max-width: 400px;
+  display: grid;
+  gap: var(--space-4);
+  padding: var(--space-5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.join-card h1 {
+  font-size: var(--text-xl);
+  letter-spacing: -0.01em;
+}
+
+.join-form {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.join-foot {
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border);
+}

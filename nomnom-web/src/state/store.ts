@@ -10,37 +10,38 @@
 
 import { create } from "zustand";
 import { persistence } from "./persistence";
+import { applyTheme } from "../theme";
 import { generateIdentity } from "../crypto/identity";
 import { cryptoClient } from "../worker/cryptoClient";
 import type { PostChanges } from "./postStore";
 import {
   feedPeerId,
-  type Feed,
+  type Channel,
   type FeedPost,
   type Identity,
   type PeerStore,
   type PendingPost,
-  type RelayConfig,
+  type ThemePref,
 } from "../types";
 
 /** A post being published right now. Its progress and errors live on its
  * pending row; this slice only gates the composer and owns the abort. */
-interface TransferSlice {
+interface PostingSlice {
   sending: boolean;
   abort: AbortController | null;
 }
 
-const IDLE_TRANSFER: TransferSlice = {
+const NOT_POSTING: PostingSlice = {
   sending: false,
   abort: null,
 };
 
 interface Store {
   identity: Identity | null;
-  relay: RelayConfig | null;
-  channel: Feed | null;
+  channel: Channel | null;
   peers: PeerStore;
-  transfer: TransferSlice;
+  theme: ThemePref;
+  posting: PostingSlice;
   /** The channel's posts, by id. */
   posts: Record<string, FeedPost>;
   /** Posts on their way out, newest first. Session only. */
@@ -54,11 +55,11 @@ interface Store {
 
   hydrate: () => void;
   setName: (name: string) => void;
-  setRelay: (cfg: RelayConfig) => void;
+  setTheme: (theme: ThemePref) => void;
 
   // channel
-  setChannel: (feed: Feed) => void;
-  patchChannel: (patch: Partial<Feed>) => void;
+  setChannel: (feed: Channel) => void;
+  patchChannel: (patch: Partial<Channel>) => void;
   setChannelError: (message: string | null) => void;
   leaveChannel: () => void;
 
@@ -85,17 +86,17 @@ interface Store {
 
 /** True while a post is being published. The ambient sync never sets this:
  * it must not lock the composer. */
-export const useSending = (): boolean => useStore((s) => s.transfer.sending);
+export const useSending = (): boolean => useStore((s) => s.posting.sending);
 
 export const useStore = create<Store>((set, get) => {
   const persistChannel = () => persistence.saveChannel(get().channel);
 
   return {
     identity: null,
-    relay: null,
     channel: null,
     peers: {},
-    transfer: IDLE_TRANSFER,
+    theme: "system",
+    posting: NOT_POSTING,
     posts: {},
     pending: [],
     postsLoaded: false,
@@ -109,9 +110,9 @@ export const useStore = create<Store>((set, get) => {
       }
       set({
         identity,
-        relay: persistence.loadRelay(),
         channel: persistence.loadChannel(),
         peers: persistence.loadPeers(),
+        theme: persistence.loadTheme(),
       });
     },
 
@@ -123,9 +124,10 @@ export const useStore = create<Store>((set, get) => {
       set({ identity: next });
     },
 
-    setRelay: (cfg) => {
-      persistence.saveRelay(cfg);
-      set({ relay: cfg });
+    setTheme: (theme) => {
+      persistence.saveTheme(theme);
+      applyTheme(theme);
+      set({ theme });
     },
 
     // --- channel ---
@@ -194,11 +196,11 @@ export const useStore = create<Store>((set, get) => {
       set({ peers });
     },
 
-    // --- transfer ---
+    // --- posting ---
 
-    beginSend: (abort) => set({ transfer: { sending: true, abort } }),
+    beginSend: (abort) => set({ posting: { sending: true, abort } }),
 
-    endSend: () => set({ transfer: IDLE_TRANSFER }),
+    endSend: () => set({ posting: NOT_POSTING }),
 
     // --- posts ---
 
@@ -223,19 +225,20 @@ export const useStore = create<Store>((set, get) => {
     removePending: (id) => set((s) => ({ pending: s.pending.filter((p) => p.id !== id) })),
 
     factoryReset: () => {
-      // Tear down any in-flight transfer first so its abort controller and
+      // Stop a post that is on its way out first, so its abort controller and
       // worker thread don't leak past the reset.
-      get().transfer.abort?.abort();
+      get().posting.abort?.abort();
       cryptoClient.cancel();
       persistence.reset();
       const identity = generateIdentity();
       persistence.saveIdentity(identity);
+      applyTheme("system");
       set({
         identity,
-        relay: null,
         channel: null,
         peers: {},
-        transfer: IDLE_TRANSFER,
+        theme: "system",
+        posting: NOT_POSTING,
         posts: {},
         pending: [],
         postsLoaded: false,

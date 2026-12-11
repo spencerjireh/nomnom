@@ -195,12 +195,23 @@ export class FeedClient {
     throw new RelayError(res.status, (await safeReason(res)) || "put-member-failed");
   }
 
-  /** Leave a feed. Best-effort: never throws (mirrors _relay_delete_member). */
-  async deleteMember(feedId: string, authKey: Uint8Array, memberId: string, signal?: AbortSignal): Promise<void> {
+  /** Take a device off the roster. Leaving is best-effort and never throws
+   * (mirrors _relay_delete_member); pass `strict` when the caller needs to
+   * know it happened, as removing another device does. */
+  async deleteMember(
+    feedId: string,
+    authKey: Uint8Array,
+    memberId: string,
+    signal?: AbortSignal,
+    strict = false,
+  ): Promise<void> {
     try {
-      await this.send(authKey, "DELETE", `/feeds/${feedId}/members/${memberId}`, { signal });
-    } catch {
-      // leave is opportunistic
+      const res = await this.send(authKey, "DELETE", `/feeds/${feedId}/members/${memberId}`, { signal });
+      if (strict && res.status !== 204 && res.status !== 404) {
+        throw new RelayError(res.status, (await safeReason(res)) || "delete-member-failed");
+      }
+    } catch (e) {
+      if (strict) throw e;
     }
   }
 

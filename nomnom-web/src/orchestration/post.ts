@@ -18,7 +18,7 @@ import { randomToken } from "../util/ids";
 import { MAX_PAYLOAD_BYTES } from "../config";
 import { POST_MAX_ATTACHMENTS } from "../crypto/constants";
 import type { Attachment } from "../crypto/feeds";
-import type { Feed, FeedPost, Identity, Member, OnProgress } from "../types";
+import type { Channel, FeedPost, Identity, Member, OnProgress } from "../types";
 
 /** A file to attach: metadata now, bytes read when its turn comes (so a post
  * with several large files holds one of them in memory at a time). */
@@ -30,7 +30,7 @@ export interface PostFile {
 }
 
 export interface PostParams {
-  feed: Feed;
+  feed: Channel;
   identity: Identity;
   text: string;
   files: PostFile[];
@@ -131,7 +131,7 @@ export async function runPost(p: PostParams): Promise<FeedPost> {
 }
 
 export interface EditParams {
-  feed: Feed;
+  feed: Channel;
   identity: Identity;
   post: FeedPost;
   text: string;

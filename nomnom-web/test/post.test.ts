@@ -16,13 +16,13 @@ import { runEdit, runPost, type PostFile } from "../src/orchestration/post";
 import { cryptoClient } from "../src/worker/cryptoClient";
 import { refreshRoster, type FeedContext } from "../src/orchestration/feed-actions";
 import { RelayError } from "../src/relay/errors";
-import type { Feed, FeedPost, Identity } from "../src/types";
+import type { Channel, FeedPost, Identity } from "../src/types";
 
 const feedSeal = vi.mocked(cryptoClient.feedSeal);
 const blobSeal = vi.mocked(cryptoClient.blobSeal);
 const mockedRefresh = vi.mocked(refreshRoster);
 
-const feed: Feed = {
+const feed: Channel = {
   name: "channel",
   feed_id: "feedtoken01",
   relay_url: "https://relay.test",

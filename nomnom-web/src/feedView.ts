@@ -25,12 +25,12 @@ function startOfDay(ms: number): number {
   return d.getTime();
 }
 
-/** "today", "yesterday", else a date (with the year only when it is not this
+/** "Today", "Yesterday", else a date (with the year only when it is not this
  * year). Local time. */
 export function dayLabel(ms: number, now: number = Date.now()): string {
   const days = Math.round((startOfDay(now) - startOfDay(ms)) / 86_400_000);
-  if (days === 0) return "today";
-  if (days === 1) return "yesterday";
+  if (days === 0) return "Today";
+  if (days === 1) return "Yesterday";
   const d = new Date(ms);
   const sameYear = d.getFullYear() === new Date(now).getFullYear();
   return d.toLocaleDateString(undefined, {
@@ -56,11 +56,11 @@ export function groupByDay(
   return groups;
 }
 
-/** "just now", "5 min ago", "3 h ago", else the clock time (the day comes
+/** "Just now", "5 min ago", "3 h ago", else the clock time (the day comes
  * from the group header). */
 export function timeLabel(ms: number, now: number = Date.now()): string {
   const age = now - ms;
-  if (age < 60_000) return "just now"; // also covers a sender's clock running ahead
+  if (age < 60_000) return "Just now"; // also covers a sender's clock running ahead
   if (age < 3_600_000) return `${Math.floor(age / 60_000)} min ago`;
   if (age < 6 * 3_600_000) return `${Math.floor(age / 3_600_000)} h ago`;
   const d = new Date(ms);

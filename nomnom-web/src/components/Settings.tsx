@@ -1,190 +1,217 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useStore } from "../state/store";
-import { RelayClient, type AuthCheck } from "../relay/client";
+import { leaveChannel, removeDevice, renameDevice, resetDevice } from "../state/actions";
+import { friendlyRelayMessage } from "../relay/errors";
+import { useStorageUsage } from "../hooks";
+import { Dialog } from "./Dialog";
 import { Fingerprint } from "./Fingerprint";
-import { DEFAULT_RELAY_URL } from "../config";
-import { resetDevice, storageUsage } from "../state/actions";
-import { fmtSize } from "../util/format";
+import { StorageMeter } from "./StorageMeter";
+import type { ThemePref } from "../types";
 
+const THEMES: { value: ThemePref; label: string }[] = [
+  { value: "system", label: "System" },
+  { value: "light", label: "Light" },
+  { value: "dark", label: "Dark" },
+];
+
+/** Settings: this device's name, light or dark, how full the channel is, its
+ * devices, and the two ways out (leave the channel, wipe this browser). */
 export function Settings({ onClose }: { onClose: () => void }) {
   const identity = useStore((s) => s.identity);
-  const relay = useStore((s) => s.relay);
-  const setName = useStore((s) => s.setName);
-  const setRelay = useStore((s) => s.setRelay);
-  const hasChannel = useStore((s) => s.channel !== null);
-  const [usage, setUsage] = useState<{ used: number; quota: number } | null>(null);
+  const channel = useStore((s) => s.channel);
+  const theme = useStore((s) => s.theme);
+  const setTheme = useStore((s) => s.setTheme);
+  const usage = useStorageUsage();
 
-  // Ask the relay how full the channel is, once, when Settings opens.
-  useEffect(() => {
-    if (!hasChannel) return;
-    let gone = false;
-    void storageUsage().then((u) => !gone && setUsage(u));
-    return () => {
-      gone = true;
-    };
-  }, [hasChannel]);
+  const [name, setName] = useState(identity?.name ?? "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  // What is being confirmed: a device's member id, "leave" or "reset".
+  const [confirming, setConfirming] = useState<string | null>(null);
 
-  const [name, setNameDraft] = useState(identity?.name ?? "");
-  const [url, setUrl] = useState(relay?.url ?? DEFAULT_RELAY_URL);
-  const [secret, setSecret] = useState(relay?.secret ?? "");
-  const [showSecret, setShowSecret] = useState(false);
-  const [check, setCheck] = useState<"idle" | "checking" | AuthCheck>("idle");
-  const [savedRelay, setSavedRelay] = useState(false);
-  const [confirmReset, setConfirmReset] = useState(false);
-
-  // Actually exercise the passphrase against the relay, rather than just pinging
-  // /health (which takes no auth and so can't tell a good secret from a bad one).
-  async function verify(): Promise<void> {
-    setCheck("checking");
-    const trimmed = secret.trim();
-    const result = await new RelayClient({
-      url: url.trim().replace(/\/+$/, ""),
-      secret: trimmed,
-    }).verifyAuth();
-    setCheck(result);
+  async function run(action: () => Promise<void>, done?: string) {
+    setBusy(true);
+    setError(null);
+    setNote(null);
+    try {
+      await action();
+      if (done) setNote(done);
+    } catch (e) {
+      setError(friendlyRelayMessage(e));
+    } finally {
+      setBusy(false);
+      setConfirming(null);
+    }
   }
 
-  function saveRelay() {
-    if (!secret.trim()) return;
-    setRelay({ url: url.trim().replace(/\/+$/, ""), secret: secret.trim() });
-    setSavedRelay(true);
-    setTimeout(() => setSavedRelay(false), 1500);
-    // Auto-validate on save so a silently-wrong secret can't slip through.
-    void verify();
-  }
+  const devices = channel?.members_cache ?? [];
+  const newName = name.trim();
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true">
-      <section className="ticket modal settings">
-        <div className="ticket-head">
-          <span>** SETTINGS **</span>
-          <button type="button" className="chip" onClick={onClose}>
-            close
-          </button>
-        </div>
+    <Dialog title="Settings" onClose={onClose}>
+      {(error || note) && (
+        <p className={error ? "notice error" : "notice"} role={error ? "alert" : "status"}>
+          {error ?? note}
+        </p>
+      )}
 
-        <label className="field">
-          <span className="field-label">your name</span>
-          <div className="inline">
-            <input value={name} onChange={(e) => setNameDraft(e.target.value)} />
+      <section className="dialog-section" aria-label="This device">
+        <h3>This device</h3>
+        <div className="field">
+          <label htmlFor="settings-name">Name</label>
+          <div className="input-row">
+            <input
+              id="settings-name"
+              className="input"
+              value={name}
+              maxLength={64}
+              onChange={(e) => setName(e.target.value)}
+            />
             <button
               type="button"
-              className="chip"
-              onClick={() => setName(name.trim())}
-              disabled={!name.trim() || name === identity?.name}
+              className="btn"
+              disabled={busy || newName === "" || newName === identity?.name}
+              onClick={() => run(() => renameDevice(newName), "Name saved.")}
             >
-              save
+              Save
             </button>
           </div>
-        </label>
+        </div>
         {identity && (
-          <p className="kv small">
-            <span className="dim">device {identity.device_id} · fp</span>{" "}
-            <Fingerprint hex={identity.sig_pub} />
+          <p className="small muted">
+            Key fingerprint <Fingerprint hex={identity.sig_pub} />
           </p>
         )}
+      </section>
 
-        {usage && (
-          <>
-            <hr className="dashed" />
-            <p className="field-label">channel storage</p>
-            <div
-              className="row-progress"
-              role="progressbar"
-              aria-label="channel storage used"
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-valuenow={Math.min(100, Math.round((usage.used / usage.quota) * 100))}
-            >
-              <div
-                className="row-progress-fill"
-                style={{ width: `${Math.min(100, (usage.used / usage.quota) * 100)}%` }}
-              />
-            </div>
-            <p className="kv small dim">
-              {fmtSize(usage.used)} of {fmtSize(usage.quota)} used on the relay. posts are kept
-              until you delete them; a full channel refuses new posts.
+      <section className="dialog-section" aria-label="Appearance">
+        <h3>Appearance</h3>
+        <div className="segmented" role="group" aria-label="Theme">
+          {THEMES.map((t) => (
+            <button key={t.value} type="button" aria-pressed={theme === t.value} onClick={() => setTheme(t.value)}>
+              {t.label}
+            </button>
+          ))}
+        </div>
+      </section>
+
+      {channel && (
+        <>
+          {usage && (
+            <section className="dialog-section" aria-label="Storage">
+              <h3>Storage</h3>
+              <StorageMeter usage={usage} />
+              <p className="small muted">
+                Posts are kept on the relay until you delete them. A full channel refuses new
+                posts.
+              </p>
+            </section>
+          )}
+
+          <section className="dialog-section" aria-label="Devices">
+            <h3>Devices ({devices.length})</h3>
+            <ul className="settings-devices">
+              {devices.map((m) => {
+                const mine = m.member_id === channel.member_id;
+                return (
+                  <li key={m.member_id}>
+                    <span className="who">
+                      <span>
+                        {m.name || "(no name)"}
+                        {mine && <span className="muted"> (this device)</span>}
+                      </span>
+                      <Fingerprint hex={m.identity_pubkey} />
+                    </span>
+                    {!mine &&
+                      (confirming === m.member_id ? (
+                        <>
+                          <button type="button" className="btn compact" disabled={busy} onClick={() => setConfirming(null)}>
+                            Keep
+                          </button>
+                          <button
+                            type="button"
+                            className="btn compact danger"
+                            disabled={busy}
+                            onClick={() => run(() => removeDevice(m.member_id), `Removed ${m.name || "the device"}.`)}
+                          >
+                            Remove
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn compact"
+                          aria-label={`Remove ${m.name || "device"}`}
+                          disabled={busy}
+                          onClick={() => setConfirming(m.member_id)}
+                        >
+                          Remove
+                        </button>
+                      ))}
+                  </li>
+                );
+              })}
+            </ul>
+            <p className="small muted">
+              To add a device, open nomnom on it and enter the channel password. Removing a
+              device takes it off this list; it still knows the password and can join again.
             </p>
-          </>
-        )}
+          </section>
 
-        <hr className="dashed" />
+          <section className="dialog-section" aria-label="Leave the channel">
+            <h3>Leave the channel</h3>
+            <p className="small muted">
+              Removes the channel from this browser. Its posts stay on the relay and on your other
+              devices; join again with the password to get them back.
+            </p>
+            {confirming === "leave" ? (
+              <div className="post-row">
+                <span className="small error">Leave the channel on this device?</span>
+                <span className="spacer" />
+                <button type="button" className="btn compact" disabled={busy} onClick={() => setConfirming(null)}>
+                  Stay
+                </button>
+                <button type="button" className="btn compact danger" disabled={busy} onClick={() => run(leaveChannel)}>
+                  Leave
+                </button>
+              </div>
+            ) : (
+              <div>
+                <button type="button" className="btn danger" disabled={busy} onClick={() => setConfirming("leave")}>
+                  Leave channel
+                </button>
+              </div>
+            )}
+          </section>
+        </>
+      )}
 
-        <p className="field-label">relay (only needed to create a channel)</p>
-        <label className="field">
-          <span className="field-label dim">url</span>
-          <input value={url} onChange={(e) => setUrl(e.target.value)} />
-        </label>
-        <label className="field">
-          <span className="field-label dim">
-            passphrase
-            {secret.length > 0 && <span className="char-count"> · {secret.length} chars</span>}
-          </span>
-          <div className="inline">
-            <input
-              type={showSecret ? "text" : "password"}
-              placeholder="relay HMAC secret"
-              value={secret}
-              onChange={(e) => setSecret(e.target.value)}
-            />
-            <button type="button" className="chip" onClick={() => setShowSecret((v) => !v)}>
-              {showSecret ? "hide" : "show"}
+      <section className="dialog-section" aria-label="Reset this device">
+        <h3>Reset this device</h3>
+        <p className="small muted">
+          Wipes this browser's identity, the channel, and its cached posts. The posts stay on the
+          relay: join again with the channel password to get them back.
+        </p>
+        {confirming === "reset" ? (
+          <div className="post-row">
+            <span className="small error">Wipe everything in this browser?</span>
+            <span className="spacer" />
+            <button type="button" className="btn compact" disabled={busy} onClick={() => setConfirming(null)}>
+              Keep it
+            </button>
+            <button type="button" className="btn compact danger" disabled={busy} onClick={() => run(resetDevice)}>
+              Wipe everything
             </button>
           </div>
-        </label>
-        <div className="inline">
-          <button
-            type="button"
-            className="chip"
-            onClick={verify}
-            disabled={!secret.trim() || check === "checking"}
-          >
-            {check === "checking" ? "checking…" : "test"}
-          </button>
-          <button type="button" className="chip" onClick={saveRelay} disabled={!secret.trim()}>
-            {savedRelay ? "saved!" : "save relay"}
-          </button>
-          {check === "ok" && <span className="ok-inline">passphrase accepted.</span>}
-          {check === "rejected" && (
-            <span className="err">relay rejected this passphrase — check it's the full secret.</span>
-          )}
-          {check === "skew" && (
-            <span className="err">passphrase ok, but this device's clock is off — fix the system time.</span>
-          )}
-          {check === "unreachable" && <span className="err">relay unreachable.</span>}
-        </div>
-
-        <hr className="dashed" />
-
-        {confirmReset ? (
-          <div className="reset-confirm">
-            <p className="err">
-              this wipes your identity, the channel, its cached posts and pins, and the relay
-              passphrase from this browser. the posts stay on the relay: join again with the
-              channel password to get them back.
-            </p>
-            <div className="modal-actions">
-              <button type="button" className="btn ghost" onClick={() => setConfirmReset(false)}>
-                keep it
-              </button>
-              <button
-                type="button"
-                className="btn danger"
-                onClick={() => {
-                  void resetDevice();
-                  onClose();
-                }}
-              >
-                wipe everything
-              </button>
-            </div>
-          </div>
         ) : (
-          <button type="button" className="btn danger" onClick={() => setConfirmReset(true)}>
-            reset this device
-          </button>
+          <div>
+            <button type="button" className="btn danger" disabled={busy} onClick={() => setConfirming("reset")}>
+              Reset this device
+            </button>
+          </div>
         )}
       </section>
-    </div>
+    </Dialog>
   );
 }

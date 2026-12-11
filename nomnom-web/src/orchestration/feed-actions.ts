@@ -10,7 +10,7 @@ import { FeedClient, mintFeed } from "../relay/feed-client";
 import { hexToBytes } from "../crypto/hex";
 import { randomHex } from "../util/ids";
 import type { DerivedChannel } from "../worker/protocol";
-import type { Feed, Identity, Member, RelayConfig } from "../types";
+import type { Channel, Identity, Member, RelayConfig } from "../types";
 
 /** How a newly-seen device gets recorded. A channel is one person's own
  * devices, all holding its password, so there is no prompt: just a pin. */
@@ -19,18 +19,18 @@ export interface PinHooks {
   pinPeer: (sigPub: string, name: string) => void;
 }
 
-/** Keys + signed-request client for a stored Feed. `authKey` signs requests to
+/** Keys + signed-request client for a stored Channel. `authKey` signs requests to
  * the relay; `feedKeyHex` is what the crypto worker seals and opens posts
  * with. They are different keys and must not be swapped. */
 export interface FeedContext {
-  feed: Feed;
+  feed: Channel;
   identity: Identity;
   authKey: Uint8Array;
   feedKeyHex: string;
   client: FeedClient;
 }
 
-export function feedContext(feed: Feed, identity: Identity): FeedContext {
+export function feedContext(feed: Channel, identity: Identity): FeedContext {
   return {
     feed,
     identity,
@@ -40,7 +40,7 @@ export function feedContext(feed: Feed, identity: Identity): FeedContext {
   };
 }
 
-function memberCard(identity: Identity, memberId: string): Member {
+export function memberCard(identity: Identity, memberId: string): Member {
   return { member_id: memberId, identity_pubkey: identity.sig_pub, name: identity.name };
 }
 
@@ -58,7 +58,7 @@ export function pinMember(m: Member, ctx: FeedContext, hooks: PinHooks, known: S
 }
 
 /** Identities the feed's cached roster already vouched for. */
-export function knownIdentities(feed: Feed): Set<string> {
+export function knownIdentities(feed: Channel): Set<string> {
   return new Set((feed.members_cache ?? []).map((m) => m.identity_pubkey));
 }
 
@@ -85,7 +85,7 @@ function newFeed(
   memberId: string,
   joinedAt: number,
   members: Member[],
-): Feed {
+): Channel {
   return {
     name,
     feed_id: keys.feedId,
@@ -110,7 +110,7 @@ export interface OpenFeedParams {
 /** Create the channel these keys name on the configured relay (owner only:
  * needs the relay secret). Rejects with a 409 `feed-exists` RelayError if a
  * channel with this password is already there. */
-export async function openFeed(p: OpenFeedParams): Promise<Feed> {
+export async function openFeed(p: OpenFeedParams): Promise<Channel> {
   const memberId = randomHex(16);
   const card = memberCard(p.identity, memberId);
   const result = await mintFeed(p.relay, p.keys.feedId, p.keys.authKeyHex, card, p.signal);
@@ -133,7 +133,7 @@ export interface JoinFeedParams {
 /** Join the channel these keys name: probe, publish a member card, fetch the
  * roster. A wrong password and a channel that does not exist both reject at
  * the probe with the same 401, before anything is published. */
-export async function joinFeed(p: JoinFeedParams): Promise<Feed> {
+export async function joinFeed(p: JoinFeedParams): Promise<Channel> {
   const authKey = hexToBytes(p.keys.authKeyHex);
   const feedId = p.keys.feedId;
   const client = new FeedClient(new URL(p.relayUrl).origin);
@@ -153,7 +153,7 @@ export async function joinFeed(p: JoinFeedParams): Promise<Feed> {
 }
 
 /** Leave a feed: best-effort member-card deletion on the relay. */
-export async function leaveFeed(feed: Feed, identity: Identity, signal?: AbortSignal): Promise<void> {
+export async function leaveFeed(feed: Channel, identity: Identity, signal?: AbortSignal): Promise<void> {
   const ctx = feedContext(feed, identity);
   await ctx.client.deleteMember(feed.feed_id, ctx.authKey, feed.member_id, signal);
 }

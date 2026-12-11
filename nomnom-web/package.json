@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Browser sender / receiver / pair client for nomnom, speaking the relay protocol with full CLI crypto interop.",
+  "description": "The nomnom web app: your channel's notes and files in a browser, end-to-end encrypted and interoperable with the CLI.",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",

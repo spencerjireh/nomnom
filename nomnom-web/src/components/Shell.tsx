@@ -1,119 +1,64 @@
 import { useEffect, useState } from "react";
 import { useStore } from "../state/store";
-import { persistence } from "../state/persistence";
 import { startSync } from "../state/actions";
-import { ChannelRail } from "./ChannelRail";
-import { ChannelView } from "./ChannelView";
-import { EmptyPane } from "./EmptyPane";
+import { useMediaQuery } from "../hooks";
+import { Composer } from "./Composer";
+import { Feed } from "./Feed";
+import { Icon } from "./Icon";
+import { SearchBox } from "./SearchBox";
 import { Settings } from "./Settings";
+import { Sidebar } from "./Sidebar";
 
-/** Two-pane shell. Left: brand + settings. Right: the channel's feed, or
- * (when there's no channel yet) the join-with-password / create pane. */
+/** The app once this device has a channel: a sidebar beside the feed on wide
+ * screens, a top bar above it on narrow ones. Owns the search text (typed in
+ * one place, applied in another) and keeps the channel syncing. */
 export function Shell() {
-  const identity = useStore((s) => s.identity);
-  const channel = useStore((s) => s.channel);
-  // Key the sync on feed_id only: roster updates on the channel object would
-  // otherwise restart it every time a device joins.
-  const channelFeedId = channel?.feed_id;
-
+  const channelFeedId = useStore((s) => s.channel?.feed_id);
+  const channelError = useStore((s) => s.channelError);
+  const wide = useMediaQuery("(min-width: 800px)");
+  const [query, setQuery] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [nicknameBannerDismissed, setNicknameBannerDismissed] = useState(false);
-  // Desktop-only nicety; the mobile drill-down manages the rail itself. The
-  // rail stays mounted either way — CSS hides it — so the <680px rules keep
-  // working regardless of this flag.
-  const [railCollapsed, setRailCollapsed] = useState(persistence.loadRailCollapsed);
 
-  function toggleRail() {
-    setRailCollapsed((c) => {
-      persistence.saveRailCollapsed(!c);
-      return !c;
-    });
-  }
-
-  // Keep the feed in sync for as long as the channel is on screen. Syncing
-  // needs only what the channel password derived (stored on the channel), not
-  // the relay secret, which gates creating a channel alone. So a join-only
-  // device (no relay configured) still syncs. Re-joining aborts the old loop.
+  // Sync for as long as the channel is on screen. Keyed on the id alone:
+  // roster updates replace the channel object and must not restart the loop.
   useEffect(() => {
-    if (!channelFeedId) return;
-    const ch = useStore.getState().channel;
-    if (!ch) return;
+    const channel = useStore.getState().channel;
+    if (!channel) return;
     const abort = new AbortController();
-    void startSync(ch, abort.signal);
+    void startSync(channel, abort.signal);
     return () => abort.abort();
   }, [channelFeedId]);
 
-  if (!identity) return null;
-
-  const showNicknameBanner =
-    !!channel && identity.name === "web-guest" && !nicknameBannerDismissed;
-
-  const shellClass = [
-    "shell",
-    channel ? "has-selection" : "",
-    railCollapsed ? "rail-collapsed" : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
-
   return (
-    <main className={shellClass}>
-      <ChannelRail onOpenSettings={() => setSettingsOpen(true)} onCollapse={toggleRail} />
-
-      <button
-        type="button"
-        className="rail-expand chip"
-        aria-label="show sidebar"
-        aria-expanded={!railCollapsed}
-        onClick={toggleRail}
-      >
-        »
-      </button>
-
-      <div className="shell-pane">
-        {channel ? (
-          <>
-            {showNicknameBanner && (
-              <div className="nick-banner small">
-                <span>
-                  you joined as <strong>{identity.name}</strong>.
-                </span>
-                <button
-                  type="button"
-                  className="linklike"
-                  onClick={() => {
-                    setSettingsOpen(true);
-                    setNicknameBannerDismissed(true);
-                  }}
-                >
-                  set a nickname →
-                </button>
-                <button
-                  type="button"
-                  className="chip"
-                  onClick={() => setNicknameBannerDismissed(true)}
-                >
-                  dismiss
-                </button>
-              </div>
-            )}
-            <ChannelView channel={channel} />
-          </>
-        ) : (
-          <EmptyPane onNeedRelay={() => setSettingsOpen(true)} />
-        )}
-      </div>
-
-      {settingsOpen && (
-        <Settings
-          onClose={() => {
-            setSettingsOpen(false);
-            if (useStore.getState().identity?.name !== "web-guest") {
-              setNicknameBannerDismissed(true);
-            }
-          }}
-        />
+    <div className={wide ? "shell wide" : "shell"}>
+      {wide ? (
+        <Sidebar query={query} onQuery={setQuery} onOpenSettings={() => setSettingsOpen(true)} />
+      ) : (
+        <header className="topbar">
+          <span className="brand">nomnom</span>
+          <SearchBox value={query} onChange={setQuery} />
+          <button
+            type="button"
+            className="btn quiet icon"
+            aria-label="Settings"
+            onClick={() => setSettingsOpen(true)}
+          >
+            <Icon name="settings" />
+          </button>
+        </header>
       )}
-    </main>
+
+      <main className="column" aria-label="Your channel">
+        {channelError && (
+          <p className="notice error" role="alert">
+            {channelError}
+          </p>
+        )}
+        <Composer />
+        <Feed query={query} onClearQuery={() => setQuery("")} />
+      </main>
+
+      {settingsOpen && <Settings onClose={() => setSettingsOpen(false)} />}
+    </div>
   );
 }
