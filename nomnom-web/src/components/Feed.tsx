@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useStore } from "../state/store";
-import { dismissPending } from "../state/actions";
+import { discardPending, retryPending } from "../state/actions";
 import { groupByDay, matchesQuery, sortPosts } from "../feedView";
 import { useMinute } from "../hooks";
 import { fmtSize } from "../util/format";
@@ -11,14 +11,22 @@ import type { PendingPost } from "../types";
 // every post, not just the ones on screen.
 const PAGE = 60;
 
-/** A post on its way to the relay: a progress bar, or why it did not go. */
+const PENDING_LABEL: Record<PendingPost["state"], string> = {
+  queued: "Queued",
+  sending: "Posting…",
+  waiting: "Waiting to send",
+  failed: "Not posted",
+};
+
+/** A post the relay does not have yet: going out (with a progress bar),
+ * waiting for a connection, or refused. It can be sent again or thrown away. */
 function PendingCard({ post }: { post: PendingPost }) {
   const pct = Math.round(post.progress * 100);
   return (
-    <article className={post.error ? "post failed" : "post"} aria-label="Post being published">
+    <article className={post.state === "failed" ? "post failed" : "post pending"} aria-label="Post not sent yet">
       <header className="post-head">
         <span className="post-author">You</span>
-        <span>{post.error ? "Not posted" : "Posting…"}</span>
+        <span>{PENDING_LABEL[post.state]}</span>
       </header>
       {post.text !== "" && <div className="post-text plain">{post.text}</div>}
       {post.files.map((f, i) => (
@@ -27,21 +35,32 @@ function PendingCard({ post }: { post: PendingPost }) {
           <span className="small muted">{fmtSize(f.size)}</span>
         </div>
       ))}
-      {post.error ? (
-        <div className="post-row">
-          <span className="small error" role="alert">
-            {post.error} Your draft is still in the box above.
-          </span>
-          <span className="spacer" />
-          <button type="button" className="btn compact" onClick={() => dismissPending(post.id)}>
-            Dismiss
-          </button>
-        </div>
-      ) : (
+      {post.state === "sending" && (
         <div className="meter" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
           <div style={{ width: `${pct}%` }} />
         </div>
       )}
+      <div className="post-row">
+        {post.state === "failed" && (
+          <span className="small error" role="alert">
+            {post.error}
+          </span>
+        )}
+        {post.state === "waiting" && (
+          <span className="small muted">{post.error} It is saved here and will be sent by itself.</span>
+        )}
+        <span className="spacer" />
+        <span className="post-actions">
+          {(post.state === "waiting" || post.state === "failed") && (
+            <button type="button" className="btn compact" onClick={() => retryPending(post.id)}>
+              {post.state === "failed" ? "Try again" : "Send now"}
+            </button>
+          )}
+          <button type="button" className="btn compact" onClick={() => discardPending(post.id)}>
+            {post.state === "sending" ? "Cancel" : "Discard"}
+          </button>
+        </span>
+      </div>
     </article>
   );
 }
@@ -81,7 +100,7 @@ export function Feed({ query, onClearQuery }: { query: string; onClearQuery: () 
       )}
 
       {pending.length > 0 && (
-        <section className="feed-section" aria-label="Posts being published">
+        <section className="feed-section" aria-label="Posts not sent yet">
           {pending.map((p) => (
             <PendingCard key={p.id} post={p} />
           ))}

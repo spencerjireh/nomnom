@@ -10,7 +10,7 @@
 import { useStore } from "./store";
 import { postStore, type PostChanges } from "./postStore";
 import { runSync } from "../orchestration/sync";
-import { runEdit, runPost, type PostFile } from "../orchestration/post";
+import { runEdit, runPost } from "../orchestration/post";
 import {
   openFeed,
   joinFeed,
@@ -22,13 +22,14 @@ import {
 } from "../orchestration/feed-actions";
 import { normalizePassword, normalizeRelayUrl } from "../crypto/channel";
 import { cryptoClient } from "../worker/cryptoClient";
-import { friendlyRelayMessage, isAuthFailure, isThrottled } from "../relay/errors";
-import { CHANNEL_NAME, DEFAULT_RELAY_URL, RELAY_THROTTLED_WAIT_MS } from "../config";
+import { friendlyRelayMessage, isAuthFailure, isThrottled, isTransient } from "../relay/errors";
+import { throttleWaitMs, type LinkState } from "../relay/feed-client";
+import { CHANNEL_NAME, DEFAULT_RELAY_URL } from "../config";
 import { sleep } from "../util/sleep";
 import { downloadBlob } from "../util/dom";
-import { newId } from "../util/ids";
+import { newId, randomToken } from "../util/ids";
 import type { Attachment } from "../crypto/feeds";
-import type { Channel, FeedPost, RelayConfig } from "../types";
+import type { Channel, FeedPost, OutboxEntry, OutboxFile, PendingPost, RelayConfig } from "../types";
 
 function pinHooks(): PinHooks {
   return {
@@ -68,10 +69,20 @@ export async function startSync(feed: Channel, signal: AbortSignal): Promise<voi
   if (!s.identity) return;
   const identity = s.identity;
   const setError = (msg: string | null) => useStore.getState().setChannelError(msg);
+  // The connection came up, dropped, or is being throttled. Coming up is also
+  // the moment to send whatever was written while it was down.
+  const setLink = (link: LinkState) => {
+    if (signal.aborted) return;
+    useStore.getState().setLink(link);
+    if (link === "live") drainOutbox();
+  };
 
   const cached = await postStore.load(feed.feed_id);
   if (signal.aborted) return; // StrictMode unmount / re-join: don't clobber
   useStore.getState().setPosts(cached.posts);
+  await loadOutbox(feed.feed_id);
+  if (signal.aborted) return;
+  drainOutbox();
 
   // A channel that is gone (deleted, or the relay was reset) answers 401
   // forever, and every further request would count against this network's
@@ -90,11 +101,13 @@ export async function startSync(feed: Channel, signal: AbortSignal): Promise<voi
         return;
       }
       if (isThrottled(e)) {
+        setLink("throttled");
         setError(friendlyRelayMessage(e));
-        await sleep(RELAY_THROTTLED_WAIT_MS, signal);
+        await sleep(throttleWaitMs(e), signal);
         if (signal.aborted) return;
         continue;
       }
+      setLink("reconnecting"); // offline or the relay is down: sync keeps trying
     }
     break;
   }
@@ -108,11 +121,13 @@ export async function startSync(feed: Channel, signal: AbortSignal): Promise<voi
       getPost: (sid) => useStore.getState().posts[sid],
       onChanges: (changes) => applyChanges(feed.feed_id, changes),
       onRoster: (roster) => useStore.getState().patchChannel({ members_cache: roster }),
+      onLink: setLink,
       signal,
     });
   } catch (e) {
     if (signal.aborted) return;
     if (isAuthFailure(e)) {
+      setLink("reconnecting");
       setError(CHANNEL_GONE);
       return;
     }
@@ -122,51 +137,231 @@ export async function startSync(feed: Channel, signal: AbortSignal): Promise<voi
   }
 }
 
-/** Publish a post. It shows in the feed at once as a pending row with a
- * progress bar; on failure that row keeps the error (and can be dismissed).
- * Resolves true if the post was published. Never throws. */
-export async function createPost(text: string, files: PostFile[]): Promise<boolean> {
-  const s = useStore.getState();
-  const feed = s.channel;
-  if (!s.identity || !feed) return false;
-  const id = newId();
-  s.addPending({
-    id,
-    text,
-    files: files.map((f) => ({ name: f.name, size: f.size })),
-    at: Date.now(),
+// ---------------------------------------------------------------------------
+// The outbox. A post is written to disk the moment it is posted and sent from
+// there, one at a time and oldest first, so nothing typed is lost to a dropped
+// connection, a reload, or a closed tab.
+//
+//   - Could not reach the relay (or it is busy): the post waits and is tried
+//     again by itself: after a pause, when the browser comes back online, and
+//     when the live connection reopens.
+//   - The relay refused it (too big, channel full): it stays, marked failed,
+//     until the user retries or discards it. Later posts go out past it.
+//
+// `queue` is the in-memory copy of what is on disk, for the channel on screen.
+
+let queue: OutboxEntry[] = [];
+let queueFeedId: string | null = null;
+let draining: Promise<void> | null = null;
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
+const canceled = new Set<string>();
+
+const OUTBOX_RETRY_MIN_MS = 5_000;
+const OUTBOX_RETRY_MAX_MS = 60_000;
+
+function pendingRow(e: OutboxEntry, state: PendingPost["state"] = "queued"): PendingPost {
+  return {
+    id: e.id,
+    text: e.text,
+    files: e.files.map((f) => ({ name: f.name, size: f.size })),
+    at: e.at,
+    state,
     progress: 0,
-  });
+  };
+}
+
+function stopRetryTimer(): void {
+  if (retryTimer !== null) clearTimeout(retryTimer);
+  retryTimer = null;
+}
+
+function retryLater(tries: number): void {
+  stopRetryTimer();
+  const wait = Math.min(OUTBOX_RETRY_MAX_MS, OUTBOX_RETRY_MIN_MS * 2 ** Math.max(0, tries - 1));
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    drainOutbox();
+  }, wait);
+}
+
+/** Forget the in-memory outbox (the channel is being left or wiped). */
+function dropOutbox(): void {
+  stopRetryTimer();
+  useStore.getState().posting.abort?.abort();
+  queue = [];
+  queueFeedId = null;
+}
+
+/** Read what was waiting when the app was last open, and show it. */
+async function loadOutbox(feedId: string): Promise<void> {
+  let stored: OutboxEntry[] = [];
+  try {
+    stored = await postStore.outboxList(feedId);
+  } catch {
+    // no storage: the outbox lives in memory for this session
+  }
+  if (useStore.getState().channel?.feed_id !== feedId) return;
+  // Keep anything posted in the moment between page load and this read.
+  const fresh = queueFeedId === feedId ? queue.filter((e) => !stored.some((x) => x.id === e.id)) : [];
+  queue = [...stored, ...fresh];
+  queueFeedId = feedId;
+  const sending = useStore.getState().posting.sending;
+  useStore.getState().setPending(
+    [...queue].reverse().map((e) => pendingRow(e, e.id === sending ? "sending" : "queued")),
+  );
+}
+
+/** Send one entry. Resolves "sent", "waiting" (stop: try the whole queue again
+ * later), or "failed" (leave it; carry on with the next). */
+async function sendOne(feed: Channel, entry: OutboxEntry): Promise<"sent" | "waiting" | "failed"> {
+  const identity = useStore.getState().identity;
+  if (!identity) return "waiting";
+  const resume = entry.tries > 0;
+  entry.tries += 1;
+  // Recorded before the request goes out: if the page dies mid-send, the next
+  // run must know to ask the relay whether this post got through.
+  await postStore.outboxPut(feed.feed_id, entry).catch(() => {});
+  if (!queue.includes(entry)) {
+    // Discarded during that write: make sure it is gone from disk, send nothing.
+    await postStore.outboxRemove(feed.feed_id, entry.id).catch(() => {});
+    return "failed";
+  }
+
   const abort = new AbortController();
-  s.beginSend(abort);
+  const store = useStore.getState();
+  store.beginSend(entry.id, abort);
+  store.patchPending(entry.id, { state: "sending", progress: 0, error: undefined });
   try {
     const post = await runPost({
       feed,
-      identity: s.identity,
-      text,
-      files,
+      identity,
+      text: entry.text,
+      files: entry.files.map((f) => ({
+        name: f.name,
+        size: f.size,
+        mime: f.mime,
+        read: () => f.data.arrayBuffer(),
+      })),
+      postId: entry.postId,
+      resume,
       hooks: pinHooks(),
-      onProgress: (f) => useStore.getState().patchPending(id, { progress: f }),
+      onProgress: (f) => useStore.getState().patchPending(entry.id, { progress: f }),
       onRoster: (roster) => useStore.getState().patchChannel({ members_cache: roster }),
       signal: abort.signal,
     });
+    await forget(feed.feed_id, entry.id);
     // The relay may already have told us about our own post; that copy knows
     // its `seq`, so keep it.
     if (!useStore.getState().posts[post.sid]) await applyChanges(feed.feed_id, { put: [post] });
-    useStore.getState().removePending(id);
-    return true;
+    return "sent";
   } catch (e) {
-    const msg = abort.signal.aborted ? "canceled" : friendlyRelayMessage(e);
-    useStore.getState().patchPending(id, { error: msg });
-    return false;
+    if (canceled.delete(entry.id) || !queue.includes(entry)) return "failed"; // already removed
+    if (isTransient(e)) {
+      useStore.getState().patchPending(entry.id, { state: "waiting", error: friendlyRelayMessage(e) });
+      return "waiting";
+    }
+    useStore.getState().patchPending(entry.id, { state: "failed", error: friendlyRelayMessage(e) });
+    return "failed";
   } finally {
-    useStore.getState().endSend();
+    if (useStore.getState().posting.sending === entry.id) useStore.getState().endSend();
   }
 }
 
-/** Drop a failed pending post from the feed. */
-export function dismissPending(id: string): void {
+/** Remove an entry everywhere: memory, disk, screen. */
+async function forget(feedId: string, id: string): Promise<void> {
+  queue = queue.filter((e) => e.id !== id);
   useStore.getState().removePending(id);
+  await postStore.outboxRemove(feedId, id).catch(() => {});
+}
+
+async function drain(): Promise<void> {
+  for (;;) {
+    const feed = useStore.getState().channel;
+    if (!feed || queueFeedId !== feed.feed_id) return;
+    const failed = new Set(
+      useStore.getState().pending.filter((p) => p.state === "failed").map((p) => p.id),
+    );
+    const next = queue.find((e) => !failed.has(e.id));
+    if (!next) return;
+    if ((await sendOne(feed, next)) === "waiting") {
+      retryLater(next.tries);
+      return;
+    }
+  }
+}
+
+/** Send whatever is waiting. Safe to call at any time and from anywhere: one
+ * run at a time in this tab, and (where the browser can say) across tabs. */
+export function drainOutbox(): void {
+  if (draining) return;
+  stopRetryTimer();
+  const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
+  const run = locks
+    ? locks.request("nomnom-outbox", { ifAvailable: true }, async (lock) => {
+        if (lock) await drain();
+        else retryLater(1); // another tab is sending; look again shortly
+      })
+    : drain();
+  draining = Promise.resolve(run)
+    .catch((e) => console.warn("nomnom: outbox stopped:", e))
+    .finally(() => {
+      draining = null;
+    });
+}
+
+/** Resolves once the outbox has nothing more it can do right now. For tests. */
+export async function outboxIdle(): Promise<void> {
+  while (draining) await draining;
+}
+
+if (typeof window !== "undefined") window.addEventListener("online", () => drainOutbox());
+
+/** Publish a post. It is saved to the outbox and shown in the feed at once,
+ * then sent; the composer does not wait. Resolves false only if there is no
+ * channel to post to. Never throws. */
+export async function createPost(text: string, files: OutboxFile[]): Promise<boolean> {
+  const s = useStore.getState();
+  const feed = s.channel;
+  if (!s.identity || !feed) return false;
+  const entry: OutboxEntry = {
+    id: newId(),
+    postId: randomToken(12),
+    text,
+    files,
+    at: Date.now(),
+    tries: 0,
+  };
+  if (queueFeedId !== feed.feed_id) {
+    queue = [];
+    queueFeedId = feed.feed_id;
+  }
+  queue.push(entry);
+  s.addPending(pendingRow(entry));
+  // Saved before sending starts. Without storage (a private window) the post
+  // still goes out; it just would not survive a reload.
+  await postStore.outboxPut(feed.feed_id, entry).catch(() => {});
+  drainOutbox();
+  return true;
+}
+
+/** Send a waiting or failed post now. */
+export function retryPending(id: string): void {
+  useStore.getState().patchPending(id, { state: "queued", error: undefined });
+  drainOutbox();
+}
+
+/** Throw a pending post away: stop it if it is going out, and drop it from
+ * the outbox. */
+export function discardPending(id: string): void {
+  const s = useStore.getState();
+  const feedId = s.channel?.feed_id;
+  if (s.posting.sending === id) {
+    canceled.add(id);
+    s.posting.abort?.abort();
+  }
+  queue = queue.filter((e) => e.id !== id);
+  s.removePending(id);
+  if (feedId) void postStore.outboxRemove(feedId, id).catch(() => {});
 }
 
 /** Replace a post's text. Throws a message the card can show; on a conflict
@@ -344,6 +539,7 @@ export async function leaveChannel(): Promise<void> {
   const s = useStore.getState();
   const feed = s.channel;
   if (!feed) return;
+  dropOutbox();
   if (s.identity) await leaveFeed(feed, s.identity);
   useStore.getState().leaveChannel();
   await postStore.clear(feed.feed_id);
@@ -351,6 +547,7 @@ export async function leaveChannel(): Promise<void> {
 
 /** Wipe this browser: identity, channel, pins, cached posts. */
 export async function resetDevice(): Promise<void> {
+  dropOutbox();
   useStore.getState().factoryReset();
   await postStore.clear();
 }

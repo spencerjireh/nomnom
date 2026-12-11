@@ -6,6 +6,11 @@
 // time they see it its files are there. If an upload dies in between, the
 // relay discards the orphaned blobs after a day. Mirrors nomnom.py _feed_post.
 //
+// The caller may choose the post id up front and send again after a failure
+// (`resume`). The relay refuses a second post under one id, and a resumed send
+// first asks whether the earlier try got through after all, so a retry never
+// publishes the same post twice.
+//
 // EDIT: the same post sealed again with the revision one higher, the original
 // posted-at, and an edited-at. Text only; the attachment list is carried over
 // unchanged. The relay refuses it (409 rev-conflict) unless that revision is
@@ -38,6 +43,10 @@ export interface PostParams {
   onProgress: OnProgress;
   onRoster?: (roster: Member[]) => void;
   signal: AbortSignal;
+  /** The id to publish under. Omitted: a fresh one. */
+  postId?: string;
+  /** An earlier send under `postId` may have reached the relay: check first. */
+  resume?: boolean;
   /** Test seam. */
   ctx?: FeedContext;
 }
@@ -72,7 +81,33 @@ export async function runPost(p: PostParams): Promise<FeedPost> {
     if (p.signal.aborted) throw e;
   }
 
-  const postId = randomToken(12);
+  const postId = p.postId ?? randomToken(12);
+  if (p.resume) {
+    const already = await ctx.client.getPostBody(feedId, ctx.authKey, postId, { signal: p.signal });
+    if (already !== null) {
+      const post = await cryptoClient.feedOpen({
+        feedKeyHex: ctx.feedKeyHex,
+        feedId,
+        blob: already,
+        expectPostId: postId,
+        expectRev: 1,
+      });
+      p.onProgress(1);
+      return {
+        sid: postId,
+        rev: post.rev,
+        seq: 0,
+        smid: post.smid,
+        sik: post.sik,
+        senderName: p.identity.name,
+        pa: post.pa,
+        ea: post.ea,
+        text: post.text,
+        att: post.att,
+        pinned: false,
+      };
+    }
+  }
   const total = p.files.reduce((n, f) => n + f.size, 0) || 1;
   let before = 0;
   const attachments: Attachment[] = [];
@@ -82,11 +117,11 @@ export async function runPost(p: PostParams): Promise<FeedPost> {
     if (data.byteLength !== f.size) {
       throw new Error(`${f.name} changed or could not be read; choose it again`);
     }
-    // Each file's share of the bar: 80% sealing, 20% uploading.
+    // Each file's share of the bar: 30% sealing, 70% uploading.
     const span = f.size / total;
     const sealed = await cryptoClient.blobSeal(
       { feedKeyHex: ctx.feedKeyHex, data },
-      (_phase, fraction) => p.onProgress(0.95 * (before + span * 0.8 * fraction)),
+      (_phase, fraction) => p.onProgress(0.95 * (before + span * 0.3 * fraction)),
     );
     const att: Attachment = {
       bid: randomToken(9),
@@ -95,7 +130,16 @@ export async function runPost(p: PostParams): Promise<FeedPost> {
       ch: sealed.ch,
       mime: cleanMime(f.mime),
     };
-    await ctx.client.putBlob(feedId, ctx.authKey, postId, att.bid, new Uint8Array(sealed.blob), p.signal);
+    const sent = before;
+    await ctx.client.putBlob(
+      feedId,
+      ctx.authKey,
+      postId,
+      att.bid,
+      new Uint8Array(sealed.blob),
+      p.signal,
+      (fraction) => p.onProgress(0.95 * (sent + span * (0.3 + 0.7 * fraction))),
+    );
     attachments.push(att);
     before += span;
     p.onProgress(0.95 * before);

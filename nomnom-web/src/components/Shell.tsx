@@ -3,6 +3,7 @@ import { useStore } from "../state/store";
 import { startSync } from "../state/actions";
 import { useMediaQuery } from "../hooks";
 import { Composer } from "./Composer";
+import { ConnectionStatus } from "./ConnectionStatus";
 import { Feed } from "./Feed";
 import { Icon } from "./Icon";
 import { SearchBox } from "./SearchBox";
@@ -15,6 +16,7 @@ import { Sidebar } from "./Sidebar";
 export function Shell() {
   const channelFeedId = useStore((s) => s.channel?.feed_id);
   const channelError = useStore((s) => s.channelError);
+  const applyUpdate = useStore((s) => s.applyUpdate);
   const wide = useMediaQuery("(min-width: 800px)");
   const [query, setQuery] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -36,6 +38,7 @@ export function Shell() {
       ) : (
         <header className="topbar">
           <span className="brand">nomnom</span>
+          <ConnectionStatus compact />
           <SearchBox value={query} onChange={setQuery} />
           <button
             type="button"
@@ -52,6 +55,14 @@ export function Shell() {
         {channelError && (
           <p className="notice error" role="alert">
             {channelError}
+          </p>
+        )}
+        {applyUpdate && (
+          <p className="notice">
+            A new version of nomnom is ready.{" "}
+            <button type="button" className="link" onClick={applyUpdate}>
+              Reload to update
+            </button>
           </p>
         )}
         <Composer />

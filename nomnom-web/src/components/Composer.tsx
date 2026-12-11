@@ -1,17 +1,18 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { MAX_PAYLOAD_BYTES } from "../config";
 import { POST_MAX_ATTACHMENTS } from "../crypto/constants";
 import { createPost } from "../state/actions";
-import { useSending } from "../state/store";
+import { persistence } from "../state/persistence";
 import { fmtSize } from "../util/format";
 import { Icon } from "./Icon";
 
 /** Where posts are written: markdown text, files, or both, sent as one post.
  * Files can be dropped anywhere on it or pasted into the text. Ctrl/Cmd+Enter
- * posts. The draft is kept if publishing fails. */
+ * posts. Posting hands the post to the outbox and clears the box at once, so
+ * the next note can be written while the last one is still going out (or
+ * waiting for a connection). The text survives a reload until it is posted. */
 export function Composer() {
-  const sending = useSending();
-  const [text, setText] = useState("");
+  const [text, setText] = useState(persistence.loadDraft);
   const [files, setFiles] = useState<File[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -35,20 +36,25 @@ export function Composer() {
     setFiles(next);
   }
 
-  const body = text.trim();
-  const canPost = !sending && (body !== "" || files.length > 0);
+  // Keep the draft on disk a moment after typing stops.
+  useEffect(() => {
+    const t = window.setTimeout(() => persistence.saveDraft(text), 300);
+    return () => window.clearTimeout(t);
+  }, [text]);
 
-  async function post() {
+  const body = text.trim();
+  const canPost = body !== "" || files.length > 0;
+
+  function post() {
     if (!canPost) return;
     setError(null);
-    const ok = await createPost(
+    void createPost(
       body,
-      files.map((f) => ({ name: f.name, size: f.size, mime: f.type, read: () => f.arrayBuffer() })),
+      files.map((f) => ({ name: f.name, size: f.size, mime: f.type, data: f })),
     );
-    if (ok) {
-      setText("");
-      setFiles([]);
-    }
+    setText("");
+    setFiles([]);
+    persistence.saveDraft("");
   }
 
   return (
@@ -57,13 +63,13 @@ export function Composer() {
       onDragOver={(e) => {
         if (!e.dataTransfer.types.includes("Files")) return;
         e.preventDefault();
-        if (!sending) setDragging(true);
+        setDragging(true);
       }}
       onDragLeave={() => setDragging(false)}
       onDrop={(e) => {
         e.preventDefault();
         setDragging(false);
-        if (!sending) addFiles(Array.from(e.dataTransfer.files));
+        addFiles(Array.from(e.dataTransfer.files));
       }}
     >
       <textarea
@@ -71,13 +77,12 @@ export function Composer() {
         aria-label="New post"
         placeholder="Write a note. Markdown works."
         value={text}
-        disabled={sending}
         rows={3}
         onChange={(e) => setText(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
             e.preventDefault();
-            void post();
+            post();
           }
         }}
         onPaste={(e) => {
@@ -99,7 +104,6 @@ export function Composer() {
                 type="button"
                 className="btn quiet icon"
                 aria-label={`Remove ${f.name}`}
-                disabled={sending}
                 onClick={() => setFiles(files.filter((_, j) => j !== i))}
               >
                 <Icon name="close" />
@@ -119,19 +123,18 @@ export function Composer() {
           type="file"
           multiple
           hidden
-          disabled={sending}
           onChange={(e) => {
             addFiles(Array.from(e.target.files ?? []));
             e.target.value = ""; // re-picking the same file must fire again
           }}
         />
-        <button type="button" className="btn quiet" disabled={sending} onClick={() => inputRef.current?.click()}>
+        <button type="button" className="btn quiet" onClick={() => inputRef.current?.click()}>
           <Icon name="attach" />
           Attach files
         </button>
         <span className="spacer" />
         <button type="button" className="btn primary" disabled={!canPost} onClick={post}>
-          {sending ? "Posting…" : "Post"}
+          Post
         </button>
       </div>
     </div>

@@ -92,7 +92,12 @@ jobs:
         run: npm run build
       - name: Install Playwright browser
         run: npx playwright install --with-deps chromium
-      - name: E2E UI smoke (Playwright)
+      # The browser tests start a local relay (`wrangler dev`) for the
+      # two-device tests; it needs the relay's own dependencies.
+      - name: Install relay dependencies
+        run: npm ci
+        working-directory: relay-worker
+      - name: Browser tests (Playwright)
         run: npm run test:e2e
       - name: Upload Playwright report on failure
         if: failure()

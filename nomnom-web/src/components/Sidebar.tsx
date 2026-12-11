@@ -1,5 +1,6 @@
 import { useStore } from "../state/store";
 import { useStorageUsage } from "../hooks";
+import { ConnectionStatus } from "./ConnectionStatus";
 import { Icon } from "./Icon";
 import { SearchBox } from "./SearchBox";
 import { StorageMeter } from "./StorageMeter";
@@ -21,7 +22,10 @@ export function Sidebar({
 
   return (
     <aside className="sidebar" aria-label="Channel">
-      <span className="brand">nomnom</span>
+      <div className="side-head">
+        <span className="brand">nomnom</span>
+        <ConnectionStatus />
+      </div>
 
       <SearchBox value={query} onChange={onQuery} />
 

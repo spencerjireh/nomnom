@@ -1,3 +1,4 @@
+import { ed25519 } from "@noble/curves/ed25519";
 import { test, expect, type Locator, type Page } from "@playwright/test";
 import { mkdtempSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,7 +14,10 @@ import { join } from "node:path";
 
 const MAX_PAYLOAD_BYTES = 100 * 1024 * 1024; // keep in sync with src/config.ts
 
-const SELF_SIG_PUB = "ab".repeat(32); // 64 hex = one Ed25519 pubkey
+// A real key pair, so this device can sign a post (the tests never send one
+// anywhere: the relay is unreachable).
+const SELF_SIG_PRIV = "cd".repeat(32);
+const SELF_SIG_PUB = Buffer.from(ed25519.getPublicKey(Buffer.from(SELF_SIG_PRIV, "hex"))).toString("hex");
 const PEER_SIG_PUB = "ef".repeat(32);
 const SELF_MEMBER = "5e1f5e1f5e1f5e1f5e1f5e1f5e1f5e1f";
 const PEER_MEMBER = "9eef9eef9eef9eef9eef9eef9eef9eef";
@@ -21,7 +25,7 @@ const PEER_MEMBER = "9eef9eef9eef9eef9eef9eef9eef9eef";
 const IDENTITY = JSON.stringify({
   device_id: "00112233aabbccdd",
   name: "web-guest",
-  sig_priv: "cd".repeat(32),
+  sig_priv: SELF_SIG_PRIV,
   sig_pub: SELF_SIG_PUB,
 });
 // The single channel = one stored Feed object under nomnom:channel.
@@ -91,7 +95,7 @@ async function seed(
   await page.evaluate(
     ([feedId, posts]) =>
       new Promise<void>((resolve, reject) => {
-        const open = indexedDB.open("nomnom", 1);
+        const open = indexedDB.open("nomnom");
         open.onupgradeneeded = () => {
           for (const name of ["posts", "meta", "blobs"]) open.result.createObjectStore(name);
         };
@@ -111,6 +115,24 @@ async function seed(
   );
 }
 
+/** How many posts are waiting in the outbox on disk. */
+function outboxSize(page: Page): Promise<number> {
+  return page.evaluate(
+    () =>
+      new Promise<number>((resolve, reject) => {
+        const open = indexedDB.open("nomnom");
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const count = open.result.transaction("outbox").objectStore("outbox").count();
+          count.onsuccess = () => {
+            open.result.close();
+            resolve(count.result);
+          };
+        };
+      }),
+  );
+}
+
 const feed = (page: Page) => page.getByRole("main", { name: "Your channel" });
 const joinHeading = (page: Page) => page.getByRole("heading", { name: "Open your channel" });
 
@@ -121,7 +143,8 @@ async function act(card: Locator, item: string): Promise<void> {
 }
 
 // Every test runs twice: on a desktop viewport and on a phone (see
-// playwright.config.ts). `isMobile` marks the few steps that differ.
+// playwright.config.ts). `isMobile` marks the few steps that differ. The
+// relay is never reached: `seed` aborts every request to it.
 test.describe("nomnom-web UI (offline, secret-free)", () => {
   test("with no channel, joining asks for the password and a device name", async ({ page }) => {
     await seed(page, { withChannel: false });
@@ -219,7 +242,7 @@ test.describe("nomnom-web UI (offline, secret-free)", () => {
     await page.getByLabel("Name for this device").fill("test laptop");
     await page.getByRole("button", { name: "Open", exact: true }).click();
 
-    await expect(page.getByRole("alert")).toContainText("no channel for that password");
+    await expect(page.getByRole("alert")).toContainText("No channel for that password");
     await expect(joinHeading(page)).toBeVisible();
     expect(await page.evaluate(() => localStorage.getItem("nomnom:channel"))).toBeNull();
     // The password itself is never written anywhere; the device name is kept.
@@ -311,20 +334,73 @@ test.describe("nomnom-web UI (offline, secret-free)", () => {
     await expect(post).toBeDisabled();
   });
 
-  test("a post that cannot reach the relay keeps the draft and says so", async ({ page }) => {
+  test("a post that cannot reach the relay waits in the feed and survives a reload", async ({ page }) => {
     await seed(page);
     await page.goto("/");
 
-    await page.getByLabel("New post").fill("will not make it");
+    // The box is free again at once: the post is queued, not blocking.
+    await page.getByLabel("New post").fill("will go out later");
     await page.getByRole("button", { name: "Post", exact: true }).click();
+    await expect(page.getByLabel("New post")).toHaveValue("");
+    const waiting = page.getByRole("article", { name: "Post not sent yet" });
+    await expect(waiting).toContainText("will go out later");
+    await expect(waiting).toContainText("Waiting to send");
+    await expect(waiting).toContainText("will be sent by itself");
 
-    await expect(page.getByText("Not posted")).toBeVisible();
-    await expect(page.getByLabel("New post")).toHaveValue("will not make it");
-    await page
-      .getByRole("article", { name: "Post being published" })
-      .getByRole("button", { name: "Dismiss" })
-      .click();
-    await expect(page.getByText("Not posted")).toHaveCount(0);
+    // It is on disk, not just on screen.
+    await page.reload();
+    await expect(waiting).toContainText("will go out later");
+    await expect(waiting.getByRole("button", { name: "Send now" })).toBeVisible();
+
+    await waiting.getByRole("button", { name: "Discard" }).click();
+    await expect(waiting).toHaveCount(0);
+    await expect.poll(() => outboxSize(page)).toBe(0); // gone from disk, not just the screen
+    await page.reload();
+    await expect(feed(page)).toBeVisible();
+    await expect(waiting).toHaveCount(0);
+  });
+
+  test("a half-written note is still there after a reload", async ({ page }) => {
+    await seed(page);
+    await page.goto("/");
+    await page.getByLabel("New post").fill("not finished yet");
+    await expect
+      .poll(() => page.evaluate(() => localStorage.getItem("nomnom:draft")))
+      .toContain("not finished yet");
+    await page.reload();
+    await expect(page.getByLabel("New post")).toHaveValue("not finished yet");
+  });
+
+  test("the status line says when the relay cannot be reached", async ({ page, isMobile }) => {
+    await seed(page);
+    await page.goto("/");
+    const status = page.getByRole("status").filter({ hasText: /Reconnecting|Offline|Connecting/ });
+    await expect(status).toContainText("Reconnecting");
+    if (!isMobile) await expect(status).toBeVisible();
+
+    await page.context().setOffline(true);
+    await expect(status).toContainText("Offline");
+    await page.getByLabel("New post").fill("typed with no network");
+    await page.getByRole("button", { name: "Post", exact: true }).click();
+    await expect(page.getByRole("article", { name: "Post not sent yet" })).toContainText("typed with no network");
+    if (!isMobile) await expect(status).toContainText("1 post will send when connected");
+    await page.context().setOffline(false);
+    await expect(status).toContainText("Reconnecting");
+  });
+
+  test("a throttled network is told how long to wait", async ({ page }) => {
+    await seed(page);
+    await page.route(/^https:\/\/relay\.spencerjireh\.com\/feeds\/[^/]+\/meta$/, (route) =>
+      route.fulfill({
+        status: 429,
+        contentType: "application/json",
+        headers: { "access-control-allow-origin": "*" },
+        body: JSON.stringify({ error: "rate-limited", retry_after: 600 }),
+      }),
+    );
+    await page.goto("/");
+    await expect(page.getByRole("alert")).toContainText("Wait about 10 minutes");
+    await expect(page.getByRole("status").filter({ hasText: "Paused by the relay" })).toHaveCount(1);
   });
 
   test("cached posts show offline: pinned first, markdown rendered, grouped by day", async ({ page }) => {
@@ -403,7 +479,7 @@ test.describe("nomnom-web UI (offline, secret-free)", () => {
     await page.evaluate(
       ([feedId, sid]) =>
         new Promise<void>((resolve, reject) => {
-          const open = indexedDB.open("nomnom", 1);
+          const open = indexedDB.open("nomnom");
           open.onerror = () => reject(open.error);
           open.onsuccess = () => {
             const tx = open.result.transaction("posts", "readwrite");
@@ -446,7 +522,7 @@ test.describe("nomnom-web UI (offline, secret-free)", () => {
     const left = await page.evaluate(
       () =>
         new Promise<number>((resolve, reject) => {
-          const open = indexedDB.open("nomnom", 1);
+          const open = indexedDB.open("nomnom");
           open.onerror = () => reject(open.error);
           open.onsuccess = () => {
             const count = open.result.transaction("posts").objectStore("posts").count();

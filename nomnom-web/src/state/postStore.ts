@@ -11,7 +11,7 @@
 // would hide changes for good, and a browser that drops this database must
 // also forget the cursor so the next sync starts from zero.
 
-import type { FeedPost } from "../types";
+import type { FeedPost, OutboxEntry } from "../types";
 
 /** One step of sync, applied atomically. */
 export interface PostChanges {
@@ -27,6 +27,12 @@ export interface PostStore {
   apply(feedId: string, changes: PostChanges): Promise<void>;
   getBlob(feedId: string, sid: string, bid: string): Promise<ArrayBuffer | null>;
   putBlob(feedId: string, sid: string, bid: string, data: ArrayBuffer): Promise<void>;
+  /** The outbox: posts written on this device that the relay does not have
+   * yet, oldest first. Kept here so they survive a reload and are wiped with
+   * everything else. */
+  outboxList(feedId: string): Promise<OutboxEntry[]>;
+  outboxPut(feedId: string, entry: OutboxEntry): Promise<void>;
+  outboxRemove(feedId: string, id: string): Promise<void>;
   /** Forget one channel, or everything. */
   clear(feedId?: string): Promise<void>;
 }
@@ -35,12 +41,31 @@ export interface PostStore {
  * fetched again each time. Bounds what the cache can grow to per post. */
 export const BLOB_CACHE_MAX_BYTES = 1024 * 1024;
 
+function oldestFirst(entries: OutboxEntry[]): OutboxEntry[] {
+  return entries.sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : 1));
+}
+
 // --- in memory (tests, private windows, browsers without IndexedDB) ---
 
 export class MemoryPostStore implements PostStore {
   private posts = new Map<string, Map<string, FeedPost>>();
   private cursors = new Map<string, number>();
   private blobs = new Map<string, ArrayBuffer>();
+  private outbox = new Map<string, Map<string, OutboxEntry>>();
+
+  async outboxList(feedId: string) {
+    return oldestFirst([...(this.outbox.get(feedId)?.values() ?? [])]);
+  }
+
+  async outboxPut(feedId: string, entry: OutboxEntry) {
+    let box = this.outbox.get(feedId);
+    if (!box) this.outbox.set(feedId, (box = new Map()));
+    box.set(entry.id, { ...entry });
+  }
+
+  async outboxRemove(feedId: string, id: string) {
+    this.outbox.get(feedId)?.delete(id);
+  }
 
   async load(feedId: string) {
     return {
@@ -77,8 +102,10 @@ export class MemoryPostStore implements PostStore {
       this.posts.clear();
       this.cursors.clear();
       this.blobs.clear();
+      this.outbox.clear();
       return;
     }
+    this.outbox.delete(feedId);
     this.posts.delete(feedId);
     this.cursors.delete(feedId);
     for (const k of [...this.blobs.keys()]) if (k.startsWith(`${feedId}\n`)) this.blobs.delete(k);
@@ -88,10 +115,11 @@ export class MemoryPostStore implements PostStore {
 // --- IndexedDB ---
 
 const DB_NAME = "nomnom";
-const DB_VERSION = 1;
+const DB_VERSION = 2; // 2 added the outbox
 const POSTS = "posts"; // key [feedId, sid] -> FeedPost
 const META = "meta"; // key feedId -> { cursor }
 const BLOBS = "blobs"; // key [feedId, sid, bid] -> ArrayBuffer
+const OUTBOX = "outbox"; // key [feedId, id] -> OutboxEntry
 
 function done(tx: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -128,8 +156,17 @@ export class IdbPostStore implements PostStore {
           if (!db.objectStoreNames.contains(POSTS)) db.createObjectStore(POSTS);
           if (!db.objectStoreNames.contains(META)) db.createObjectStore(META);
           if (!db.objectStoreNames.contains(BLOBS)) db.createObjectStore(BLOBS);
+          if (!db.objectStoreNames.contains(OUTBOX)) db.createObjectStore(OUTBOX);
         };
-        req.onsuccess = () => resolve(req.result);
+        req.onsuccess = () => {
+          // A newer version of the app in another tab wants to upgrade the
+          // database: let go of it instead of blocking that tab.
+          req.result.onversionchange = () => {
+            req.result.close();
+            this.dbp = null;
+          };
+          resolve(req.result);
+        };
         req.onerror = () => reject(req.error ?? new Error("indexeddb unavailable"));
         req.onblocked = () => reject(new Error("indexeddb blocked"));
       });
@@ -183,10 +220,32 @@ export class IdbPostStore implements PostStore {
     await done(tx);
   }
 
+  async outboxList(feedId: string) {
+    const db = await this.db();
+    const tx = db.transaction(OUTBOX, "readonly");
+    const all = await result(tx.objectStore(OUTBOX).getAll(under([feedId])) as IDBRequest<OutboxEntry[]>);
+    return oldestFirst(all);
+  }
+
+  async outboxPut(feedId: string, entry: OutboxEntry) {
+    const db = await this.db();
+    const tx = db.transaction(OUTBOX, "readwrite");
+    tx.objectStore(OUTBOX).put(entry, [feedId, entry.id]);
+    await done(tx);
+  }
+
+  async outboxRemove(feedId: string, id: string) {
+    const db = await this.db();
+    const tx = db.transaction(OUTBOX, "readwrite");
+    tx.objectStore(OUTBOX).delete([feedId, id]);
+    await done(tx);
+  }
+
   async clear(feedId?: string) {
     const db = await this.db();
-    const tx = db.transaction([POSTS, META, BLOBS], "readwrite");
+    const tx = db.transaction([POSTS, META, BLOBS, OUTBOX], "readwrite");
     if (feedId === undefined) {
+      tx.objectStore(OUTBOX).clear();
       tx.objectStore(POSTS).clear();
       tx.objectStore(META).clear();
       tx.objectStore(BLOBS).clear();
@@ -194,6 +253,7 @@ export class IdbPostStore implements PostStore {
       tx.objectStore(POSTS).delete(under([feedId]));
       tx.objectStore(META).delete(feedId);
       tx.objectStore(BLOBS).delete(under([feedId]));
+      tx.objectStore(OUTBOX).delete(under([feedId]));
     }
     await done(tx);
   }
@@ -232,6 +292,15 @@ export class ResilientPostStore implements PostStore {
   }
   putBlob(feedId: string, sid: string, bid: string, data: ArrayBuffer) {
     return this.run((s) => s.putBlob(feedId, sid, bid, data));
+  }
+  outboxList(feedId: string) {
+    return this.run((s) => s.outboxList(feedId));
+  }
+  outboxPut(feedId: string, entry: OutboxEntry) {
+    return this.run((s) => s.outboxPut(feedId, entry));
+  }
+  outboxRemove(feedId: string, id: string) {
+    return this.run((s) => s.outboxRemove(feedId, id));
   }
   clear(feedId?: string) {
     return this.run((s) => s.clear(feedId));

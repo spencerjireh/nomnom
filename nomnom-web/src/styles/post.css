@@ -36,6 +36,11 @@
   border-color: var(--accent);
 }
 
+/* Not on the relay yet. */
+.post.pending {
+  border-style: dashed;
+}
+
 .post.failed {
   border-color: var(--danger);
 }
@@ -150,4 +155,11 @@
   display: block;
   max-width: 100%;
   max-height: 320px;
+}
+
+/* A pending post's buttons stay together when the note beside them wraps. */
+.post-actions {
+  display: flex;
+  flex: none;
+  gap: var(--space-2);
 }

@@ -75,13 +75,39 @@ export interface FeedPost {
 
 /** A post being published from this device: shown in the feed with a progress
  * bar until the relay has it, or with an error if it failed. */
+/** A post written here that the relay does not have yet, as the feed shows
+ * it. `queued` = behind another post; `sending` = going out now; `waiting` =
+ * could not reach the relay, will retry by itself; `failed` = the relay said
+ * no, and it stays until retried or discarded. */
 export interface PendingPost {
   id: string;
   text: string;
   files: { name: string; size: number }[];
   at: number; // epoch ms
-  progress: number; // 0..1
+  state: "queued" | "sending" | "waiting" | "failed";
+  progress: number; // 0..1, while sending
   error?: string;
+}
+
+/** A file waiting in the outbox. `data` is the File the user picked; the
+ * browser can keep one in IndexedDB without reading it into memory. */
+export interface OutboxFile {
+  name: string;
+  size: number;
+  mime: string;
+  data: Blob;
+}
+
+/** A post waiting to go out, as kept on disk. The post id is chosen when the
+ * post is written, not when it is sent, so sending twice cannot publish twice. */
+export interface OutboxEntry {
+  id: string;
+  postId: string;
+  text: string;
+  files: OutboxFile[];
+  at: number; // epoch ms
+  /** Send attempts so far. */
+  tries: number;
 }
 
 /** The synthetic global pin id for an Ed25519 identity (matches CLI `_feed_peer_id`). */

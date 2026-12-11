@@ -14,6 +14,7 @@ import { applyTheme } from "../theme";
 import { generateIdentity } from "../crypto/identity";
 import { cryptoClient } from "../worker/cryptoClient";
 import type { PostChanges } from "./postStore";
+import type { LinkState } from "../relay/feed-client";
 import {
   feedPeerId,
   type Channel,
@@ -24,15 +25,15 @@ import {
   type ThemePref,
 } from "../types";
 
-/** A post being published right now. Its progress and errors live on its
- * pending row; this slice only gates the composer and owns the abort. */
+/** The post going out right now, if any: which pending row it is, and the
+ * handle that cancels it. Its progress and errors live on the row. */
 interface PostingSlice {
-  sending: boolean;
+  sending: string | null;
   abort: AbortController | null;
 }
 
 const NOT_POSTING: PostingSlice = {
-  sending: false,
+  sending: null,
   abort: null,
 };
 
@@ -44,8 +45,13 @@ interface Store {
   posting: PostingSlice;
   /** The channel's posts, by id. */
   posts: Record<string, FeedPost>;
-  /** Posts on their way out, newest first. Session only. */
+  /** Posts on their way out, newest first. Mirrors the outbox on disk. */
   pending: PendingPost[];
+  /** Where the live connection to the relay stands. Session only. */
+  link: LinkState;
+  /** Set when a newer version of the app has been downloaded: call it to
+   * switch to that version (the page reloads). */
+  applyUpdate: (() => void) | null;
   /** False until the cached posts have been read, so the feed can tell
    * "nothing yet" from "still loading". */
   postsLoaded: boolean;
@@ -61,6 +67,8 @@ interface Store {
   setChannel: (feed: Channel) => void;
   patchChannel: (patch: Partial<Channel>) => void;
   setChannelError: (message: string | null) => void;
+  setLink: (link: LinkState) => void;
+  setApplyUpdate: (apply: (() => void) | null) => void;
   leaveChannel: () => void;
 
   // seen-device pins (keyed by Ed25519 sig_pub)
@@ -69,7 +77,7 @@ interface Store {
   forgetPeer: (peerId: string) => void;
   renamePeer: (peerId: string, nickname: string) => void;
 
-  beginSend: (abort: AbortController) => void;
+  beginSend: (id: string, abort: AbortController) => void;
   endSend: () => void;
 
   // posts
@@ -77,16 +85,13 @@ interface Store {
   setPosts: (posts: FeedPost[]) => void;
   /** Apply one sync step or one local change. */
   applyPostChanges: (changes: PostChanges) => void;
+  setPending: (posts: PendingPost[]) => void;
   addPending: (post: PendingPost) => void;
   patchPending: (id: string, patch: Partial<PendingPost>) => void;
   removePending: (id: string) => void;
 
   factoryReset: () => void;
 }
-
-/** True while a post is being published. The ambient sync never sets this:
- * it must not lock the composer. */
-export const useSending = (): boolean => useStore((s) => s.posting.sending);
 
 export const useStore = create<Store>((set, get) => {
   const persistChannel = () => persistence.saveChannel(get().channel);
@@ -101,6 +106,8 @@ export const useStore = create<Store>((set, get) => {
     pending: [],
     postsLoaded: false,
     channelError: null,
+    link: "connecting",
+    applyUpdate: null,
 
     hydrate: () => {
       let identity = persistence.loadIdentity();
@@ -137,7 +144,14 @@ export const useStore = create<Store>((set, get) => {
       const replacing = get().channel?.feed_id !== feed.feed_id;
       set(
         replacing
-          ? { channel: feed, posts: {}, pending: [], postsLoaded: false, channelError: null }
+          ? {
+              channel: feed,
+              posts: {},
+              pending: [],
+              postsLoaded: false,
+              channelError: null,
+              link: "connecting",
+            }
           : { channel: feed },
       );
       persistChannel();
@@ -154,8 +168,22 @@ export const useStore = create<Store>((set, get) => {
       if (get().channelError !== message) set({ channelError: message });
     },
 
+    setLink: (link) => {
+      if (get().link !== link) set({ link });
+    },
+
+    setApplyUpdate: (applyUpdate) => set({ applyUpdate }),
+
     leaveChannel: () => {
-      set({ channel: null, posts: {}, pending: [], postsLoaded: false, channelError: null });
+      persistence.saveDraft("");
+      set({
+        channel: null,
+        posts: {},
+        pending: [],
+        postsLoaded: false,
+        channelError: null,
+        link: "connecting",
+      });
       persistChannel();
     },
 
@@ -198,7 +226,7 @@ export const useStore = create<Store>((set, get) => {
 
     // --- posting ---
 
-    beginSend: (abort) => set({ posting: { sending: true, abort } }),
+    beginSend: (id, abort) => set({ posting: { sending: id, abort } }),
 
     endSend: () => set({ posting: NOT_POSTING }),
 
@@ -216,6 +244,8 @@ export const useStore = create<Store>((set, get) => {
         return { posts };
       });
     },
+
+    setPending: (pending) => set({ pending }),
 
     addPending: (post) => set((s) => ({ pending: [post, ...s.pending] })),
 
@@ -243,6 +273,7 @@ export const useStore = create<Store>((set, get) => {
         pending: [],
         postsLoaded: false,
         channelError: null,
+        link: "connecting",
       });
     },
   };

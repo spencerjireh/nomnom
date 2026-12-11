@@ -143,7 +143,7 @@ export function JoinScreen() {
         </p>
       </div>
 
-      {creating && <CreateChannelDialog onClose={() => setCreating(false)} />}
+      {creating && <CreateChannelDialog deviceName={name} onClose={() => setCreating(false)} />}
     </main>
   );
 }

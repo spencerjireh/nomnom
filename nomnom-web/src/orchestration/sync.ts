@@ -34,7 +34,7 @@ import { mapLimit } from "../util/concurrency";
 import { isAuthFailure } from "../relay/errors";
 import type { PostChanges } from "../state/postStore";
 import type { Post } from "../crypto/feeds";
-import type { PostRow } from "../relay/feed-client";
+import type { LinkState, PostRow } from "../relay/feed-client";
 import type { Channel, FeedPost, Identity, Member } from "../types";
 
 // Fetch + decrypt this many posts at once while catching up. Post bodies are
@@ -53,6 +53,8 @@ export interface SyncParams {
    * runs ahead of the posts on disk. */
   onChanges: (changes: PostChanges) => void | Promise<void>;
   onRoster?: (roster: Member[]) => void;
+  /** The live connection opened, dropped, or is being throttled. */
+  onLink?: (state: LinkState) => void;
   signal: AbortSignal;
   /** Test seam: pre-built context (key + client). */
   ctx?: FeedContext;
@@ -216,6 +218,7 @@ export async function runSync(p: SyncParams): Promise<void> {
       for await (const frame of ctx.client.watch(feedId, ctx.authKey, {
         getSince: () => cursor,
         signal: p.signal,
+        onState: p.onLink,
       })) {
         if (frame.type === "member") {
           const m = frame.member;
