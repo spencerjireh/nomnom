@@ -62,8 +62,8 @@ describe("day and time labels", () => {
   const noon = new Date(2026, 11, 10, 12, 0, 0).getTime(); // 10 Dec 2026, local
 
   it("names today and yesterday by calendar day, not by 24 hours", () => {
-    expect(dayLabel(new Date(2026, 11, 10, 0, 1).getTime(), noon)).toBe("today");
-    expect(dayLabel(new Date(2026, 11, 9, 23, 59).getTime(), noon)).toBe("yesterday");
+    expect(dayLabel(new Date(2026, 11, 10, 0, 1).getTime(), noon)).toBe("Today");
+    expect(dayLabel(new Date(2026, 11, 9, 23, 59).getTime(), noon)).toBe("Yesterday");
     expect(dayLabel(new Date(2026, 11, 8, 12, 0).getTime(), noon)).not.toMatch(/today|yesterday/);
   });
 
@@ -84,15 +84,15 @@ describe("day and time labels", () => {
       noon,
     );
     expect(groups.map((g) => [g.label, g.posts.map((p) => p.sid)])).toEqual([
-      ["today", ["a", "b"]],
-      ["yesterday", ["c"]],
+      ["Today", ["a", "b"]],
+      ["Yesterday", ["c"]],
       [groups[2].label, ["d"]],
     ]);
   });
 
   it("uses relative times for the recent past and the clock after that", () => {
-    expect(timeLabel(noon - 5_000, noon)).toBe("just now");
-    expect(timeLabel(noon + 90_000, noon)).toBe("just now"); // sender's clock ahead
+    expect(timeLabel(noon - 5_000, noon)).toBe("Just now");
+    expect(timeLabel(noon + 90_000, noon)).toBe("Just now"); // sender's clock ahead
     expect(timeLabel(noon - 5 * 60_000, noon)).toBe("5 min ago");
     expect(timeLabel(noon - 3 * 3_600_000, noon)).toBe("3 h ago");
     expect(timeLabel(new Date(2026, 11, 10, 4, 7).getTime(), noon)).toBe("04:07");

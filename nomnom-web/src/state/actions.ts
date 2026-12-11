@@ -11,7 +11,15 @@ import { useStore } from "./store";
 import { postStore, type PostChanges } from "./postStore";
 import { runSync } from "../orchestration/sync";
 import { runEdit, runPost, type PostFile } from "../orchestration/post";
-import { openFeed, joinFeed, leaveFeed, feedContext, type PinHooks } from "../orchestration/feed-actions";
+import {
+  openFeed,
+  joinFeed,
+  leaveFeed,
+  feedContext,
+  memberCard,
+  refreshRoster,
+  type PinHooks,
+} from "../orchestration/feed-actions";
 import { normalizePassword, normalizeRelayUrl } from "../crypto/channel";
 import { cryptoClient } from "../worker/cryptoClient";
 import { friendlyRelayMessage, isAuthFailure, isThrottled } from "../relay/errors";
@@ -20,7 +28,7 @@ import { sleep } from "../util/sleep";
 import { downloadBlob } from "../util/dom";
 import { newId } from "../util/ids";
 import type { Attachment } from "../crypto/feeds";
-import type { Feed, FeedPost } from "../types";
+import type { Channel, FeedPost, RelayConfig } from "../types";
 
 function pinHooks(): PinHooks {
   return {
@@ -30,7 +38,7 @@ function pinHooks(): PinHooks {
 }
 
 const CHANNEL_GONE =
-  "the relay no longer has this channel. leave it (devices, below) and join again with its password.";
+  "The relay no longer has this channel. Leave it in Settings, then join again with its password.";
 
 /** Apply a change to the posts of `feedId`: screen first, then cache. A change
  * for a channel this device has since left is dropped. */
@@ -55,7 +63,7 @@ function current() {
  * request finds out whether the relay still knows the channel, and the sync
  * loop takes over from the cache's cursor.
  */
-export async function startSync(feed: Feed, signal: AbortSignal): Promise<void> {
+export async function startSync(feed: Channel, signal: AbortSignal): Promise<void> {
   const s = useStore.getState();
   if (!s.identity) return;
   const identity = s.identity;
@@ -267,16 +275,17 @@ async function deriveKeys(password: string, relayUrl: string) {
   return cryptoClient.deriveChannel({ password, relayUrl });
 }
 
-/** Create the channel a password names (owner only — needs a configured
- * relay). Throws on failure, including when the channel already exists. */
-export async function openChannel(password: string): Promise<Feed> {
+/** Create the channel a password names on `relay`. Only the relay's owner can:
+ * it takes the relay secret, which is used for this one request and not kept.
+ * Throws on failure, including when the channel already exists. */
+export async function createChannel(relay: RelayConfig, password: string): Promise<Channel> {
   const s = useStore.getState();
   if (!s.identity) throw new Error("no identity");
-  if (!s.relay) throw new Error("no relay configured — set one in settings to create a channel.");
-  const keys = await deriveKeys(password, s.relay.url);
+  const url = normalizeRelayUrl(relay.url.trim() || DEFAULT_RELAY_URL);
+  const keys = await deriveKeys(password, url);
   const feed = await openFeed({
     identity: s.identity,
-    relay: s.relay,
+    relay: { url, secret: relay.secret.trim() },
     keys,
     name: CHANNEL_NAME,
   });
@@ -284,18 +293,12 @@ export async function openChannel(password: string): Promise<Feed> {
   return feed;
 }
 
-/** The relay a join goes to when the user has not typed one: the configured
- * relay if this device has one, else the built-in default. */
-export function defaultJoinRelayUrl(): string {
-  return useStore.getState().relay?.url ?? DEFAULT_RELAY_URL;
-}
-
 /** Add this device to the channel a password names. Needs nothing else: no
- * relay secret, nothing to paste. */
-export async function joinChannel(password: string, relayUrl?: string): Promise<Feed> {
+ * relay secret, nothing to paste. `relayUrl` is for local development. */
+export async function joinChannel(password: string, relayUrl?: string): Promise<Channel> {
   const s = useStore.getState();
   if (!s.identity) throw new Error("no identity");
-  const url = normalizeRelayUrl(relayUrl?.trim() || defaultJoinRelayUrl());
+  const url = normalizeRelayUrl(relayUrl?.trim() || DEFAULT_RELAY_URL);
   const keys = await deriveKeys(password, url);
   const feed = await joinFeed({
     identity: s.identity,
@@ -308,6 +311,34 @@ export async function joinChannel(password: string, relayUrl?: string): Promise<
   return feed;
 }
 
+/** Rename this device, here and on the channel's roster so the other devices
+ * see it. Throws if the relay cannot be told; the local name is kept anyway. */
+export async function renameDevice(name: string): Promise<void> {
+  useStore.getState().setName(name);
+  const s = useStore.getState();
+  if (!s.identity || !s.channel) return;
+  const ctx = feedContext(s.channel, s.identity);
+  const card = memberCard(s.identity, s.channel.member_id);
+  await ctx.client.putMember(s.channel.feed_id, ctx.authKey, s.channel.member_id, card);
+  await refreshDevices();
+}
+
+/** Ask the relay for the current device list. */
+export async function refreshDevices(): Promise<void> {
+  const { identity, feed } = current();
+  const roster = await refreshRoster(feedContext(feed, identity), pinHooks());
+  useStore.getState().patchChannel({ members_cache: roster });
+}
+
+/** Take another device off the channel's roster. It still holds the password,
+ * so this tidies the list; it does not lock that device out. */
+export async function removeDevice(memberId: string): Promise<void> {
+  const { identity, feed } = current();
+  const ctx = feedContext(feed, identity);
+  await ctx.client.deleteMember(feed.feed_id, ctx.authKey, memberId, undefined, true);
+  await refreshDevices();
+}
+
 /** Leave the channel on this device. */
 export async function leaveChannel(): Promise<void> {
   const s = useStore.getState();
@@ -318,7 +349,7 @@ export async function leaveChannel(): Promise<void> {
   await postStore.clear(feed.feed_id);
 }
 
-/** Wipe this browser: identity, channel, pins, relay secret, cached posts. */
+/** Wipe this browser: identity, channel, pins, cached posts. */
 export async function resetDevice(): Promise<void> {
   useStore.getState().factoryReset();
   await postStore.clear();

@@ -4,10 +4,11 @@ import { POST_MAX_ATTACHMENTS } from "../crypto/constants";
 import { createPost } from "../state/actions";
 import { useSending } from "../state/store";
 import { fmtSize } from "../util/format";
+import { Icon } from "./Icon";
 
-/** Where posts are written: markdown text, any number of files, or both, sent
- * as one post. Files can be dropped anywhere on it or pasted into the text.
- * Ctrl/Cmd+Enter posts. The draft is kept if publishing fails. */
+/** Where posts are written: markdown text, files, or both, sent as one post.
+ * Files can be dropped anywhere on it or pasted into the text. Ctrl/Cmd+Enter
+ * posts. The draft is kept if publishing fails. */
 export function Composer() {
   const sending = useSending();
   const [text, setText] = useState("");
@@ -23,14 +24,14 @@ export function Composer() {
     const problems: string[] = [];
     if (tooBig.length) {
       problems.push(
-        `too big (limit is ${fmtSize(MAX_PAYLOAD_BYTES)}): ${tooBig.map((f) => f.name).join(", ")}`,
+        `Too big (the limit is ${fmtSize(MAX_PAYLOAD_BYTES)}): ${tooBig.map((f) => f.name).join(", ")}`,
       );
     }
     if (next.length > POST_MAX_ATTACHMENTS) {
-      problems.push(`a post holds at most ${POST_MAX_ATTACHMENTS} files; the rest were left out`);
+      problems.push(`A post holds at most ${POST_MAX_ATTACHMENTS} files; the rest were left out`);
       next = next.slice(0, POST_MAX_ATTACHMENTS);
     }
-    setError(problems.length ? problems.join(". ") : null);
+    setError(problems.length ? problems.join(". ") + "." : null);
     setFiles(next);
   }
 
@@ -66,9 +67,9 @@ export function Composer() {
       }}
     >
       <textarea
-        className="textbox composer-text"
-        aria-label="new post"
-        placeholder="write a note… markdown works"
+        className="textarea"
+        aria-label="New post"
+        placeholder="Write a note. Markdown works."
         value={text}
         disabled={sending}
         rows={3}
@@ -88,25 +89,30 @@ export function Composer() {
         }}
       />
       {files.length > 0 && (
-        <ul className="staged-list" role="list" aria-label="files to attach">
+        <ul className="staged" aria-label="Files to attach">
           {files.map((f, i) => (
-            <li key={`${f.name}-${i}`} className="staged-file">
-              <span className="row-name">{f.name}</span>
-              <span className="dim small">· {fmtSize(f.size)}</span>
+            <li key={`${f.name}-${i}`}>
+              <span className="file-name">{f.name}</span>
+              <span className="small muted">{fmtSize(f.size)}</span>
+              <span className="spacer" />
               <button
                 type="button"
-                className="chip danger staged-remove"
-                aria-label={`remove ${f.name}`}
+                className="btn quiet icon"
+                aria-label={`Remove ${f.name}`}
                 disabled={sending}
                 onClick={() => setFiles(files.filter((_, j) => j !== i))}
               >
-                ✕
+                <Icon name="close" />
               </button>
             </li>
           ))}
         </ul>
       )}
-      {error && <p className="err small composer-error">{error}</p>}
+      {error && (
+        <p className="small error" role="alert">
+          {error}
+        </p>
+      )}
       <div className="composer-bar">
         <input
           ref={inputRef}
@@ -119,17 +125,13 @@ export function Composer() {
             e.target.value = ""; // re-picking the same file must fire again
           }}
         />
-        <button
-          type="button"
-          className="chip"
-          disabled={sending}
-          onClick={() => inputRef.current?.click()}
-        >
-          attach files
+        <button type="button" className="btn quiet" disabled={sending} onClick={() => inputRef.current?.click()}>
+          <Icon name="attach" />
+          Attach files
         </button>
-        <span className="dim small composer-hint">or drop them here</span>
-        <button type="button" className="btn primary composer-post" disabled={!canPost} onClick={post}>
-          {sending ? "posting…" : "post"}
+        <span className="spacer" />
+        <button type="button" className="btn primary" disabled={!canPost} onClick={post}>
+          {sending ? "Posting…" : "Post"}
         </button>
       </div>
     </div>

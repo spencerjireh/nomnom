@@ -1,0 +1,58 @@
+.composer {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.composer.over {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.composer .textarea {
+  border-color: transparent;
+  padding: var(--space-1);
+  min-height: 72px;
+  background: transparent;
+}
+
+.composer-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.composer-bar .spacer {
+  flex: 1;
+}
+
+.staged {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.staged li,
+.file-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.file-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-row .spacer,
+.staged .spacer {
+  flex: 1;
+}

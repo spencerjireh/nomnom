@@ -1,0 +1,92 @@
+/* Design tokens. Every colour, size and radius the app uses is named here;
+   component styles only ever refer to these. Light is the default, dark
+   follows the system unless Settings pins one (data-theme on <html>). */
+
+:root {
+  color-scheme: light;
+
+  --bg: #f6f6f3;
+  --surface: #ffffff;
+  --surface-2: #efefeb;
+  --text: #1b1c1a;
+  --text-2: #5a5b56;
+  --border: #dddcd6;
+  --border-strong: #8a8980;
+  --accent: #0f6e64;
+  --accent-hover: #0b5a52;
+  --on-accent: #ffffff;
+  --accent-soft: #e3f1ee;
+  --danger: #b3261e;
+  --danger-soft: #fbeceb;
+  --ok: #1f6f3d;
+  --warn: #8a5a00;
+  --backdrop: rgb(20 20 18 / 0.45);
+  --shadow: 0 1px 2px rgb(0 0 0 / 0.06), 0 8px 24px rgb(0 0 0 / 0.08);
+
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  --text-s: 0.8125rem;
+  --text-m: 0.9375rem;
+  --text-l: 1.125rem;
+  --text-xl: 1.5rem;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+
+  --radius: 10px;
+  --radius-s: 6px;
+  --tap: 44px; /* smallest comfortable touch target */
+  --sidebar: 264px;
+  --column: 720px;
+}
+
+/* Dark: the same names, new values. Listed twice because CSS cannot share a
+   block between a media query and an attribute selector. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #141513;
+    --surface: #1d1e1b;
+    --surface-2: #272824;
+    --text: #ecece7;
+    --text-2: #a9a9a1;
+    --border: #32332e;
+    --border-strong: #77786f;
+    --accent: #5fd0bd;
+    --accent-hover: #7adccb;
+    --on-accent: #06231f;
+    --accent-soft: #17332f;
+    --danger: #ff8f82;
+    --danger-soft: #3a1c19;
+    --ok: #7ed79b;
+    --warn: #e7b655;
+    --backdrop: rgb(0 0 0 / 0.6);
+    --shadow: 0 1px 2px rgb(0 0 0 / 0.4), 0 8px 24px rgb(0 0 0 / 0.5);
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #141513;
+  --surface: #1d1e1b;
+  --surface-2: #272824;
+  --text: #ecece7;
+  --text-2: #a9a9a1;
+  --border: #32332e;
+  --border-strong: #77786f;
+  --accent: #5fd0bd;
+  --accent-hover: #7adccb;
+  --on-accent: #06231f;
+  --accent-soft: #17332f;
+  --danger: #ff8f82;
+  --danger-soft: #3a1c19;
+  --ok: #7ed79b;
+  --warn: #e7b655;
+  --backdrop: rgb(0 0 0 / 0.6);
+  --shadow: 0 1px 2px rgb(0 0 0 / 0.4), 0 8px 24px rgb(0 0 0 / 0.5);
+}

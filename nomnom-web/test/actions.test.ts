@@ -15,16 +15,25 @@ vi.mock("../src/orchestration/feed-actions", () => ({
   openFeed: vi.fn(),
   joinFeed: vi.fn(),
   leaveFeed: vi.fn(async () => {}),
+  memberCard: vi.fn((id: { sig_pub: string; name: string }, memberId: string) => ({
+    member_id: memberId,
+    identity_pubkey: id.sig_pub,
+    name: id.name,
+  })),
+  refreshRoster: vi.fn(),
 }));
 
 import {
   attachmentBytes,
+  createChannel,
   createPost,
   deletePost,
   dismissPending,
   editPost,
   leaveChannel,
   pinPost,
+  removeDevice,
+  renameDevice,
   resetDevice,
   startSync,
   storageUsage,
@@ -34,12 +43,12 @@ import { postStore } from "../src/state/postStore";
 import { cryptoClient } from "../src/worker/cryptoClient";
 import { runEdit, runPost } from "../src/orchestration/post";
 import { runSync } from "../src/orchestration/sync";
-import { feedContext } from "../src/orchestration/feed-actions";
+import { feedContext, openFeed, refreshRoster } from "../src/orchestration/feed-actions";
 import { RelayError } from "../src/relay/errors";
-import type { Feed, FeedPost, Identity } from "../src/types";
+import type { Channel, FeedPost, Identity } from "../src/types";
 
 const FEED_ID = "feedtoken01";
-const feed: Feed = {
+const feed: Channel = {
   name: "channel",
   feed_id: FEED_ID,
   relay_url: "https://relay.test",
@@ -60,6 +69,8 @@ function post(sid: string, over: Partial<FeedPost> = {}): FeedPost {
 }
 
 const client = {
+  putMember: vi.fn(),
+  deleteMember: vi.fn(),
   getMeta: vi.fn(),
   setPinned: vi.fn(),
   deletePost: vi.fn(),
@@ -74,7 +85,7 @@ beforeEach(async () => {
   await postStore.clear();
   useStore.setState({
     identity, channel: feed, posts: {}, pending: [], postsLoaded: false, channelError: null,
-    transfer: { sending: false, abort: null },
+    posting: { sending: false, abort: null },
   });
   vi.mocked(feedContext).mockReturnValue({
     feed, identity, authKey: new Uint8Array(32), feedKeyHex: "00".repeat(32),
@@ -153,12 +164,12 @@ describe("createPost", () => {
     expect(useStore.getState().pending).toMatchObject([
       { text: "hello", files: [{ name: "a.txt", size: 3 }], progress: 0.4 },
     ]);
-    expect(useStore.getState().transfer.sending).toBe(true);
+    expect(useStore.getState().posting.sending).toBe(true);
 
     release(post("fresh", { seq: 0 }));
     expect(await done).toBe(true);
     expect(useStore.getState().pending).toEqual([]);
-    expect(useStore.getState().transfer.sending).toBe(false);
+    expect(useStore.getState().posting.sending).toBe(false);
     expect(onScreen()).toEqual(["fresh"]);
     expect(await cached()).toEqual(["fresh"]);
   });
@@ -178,7 +189,7 @@ describe("createPost", () => {
     const [row] = useStore.getState().pending;
     expect(row.error).toContain("channel is full");
     expect(onScreen()).toEqual([]);
-    expect(useStore.getState().transfer.sending).toBe(false);
+    expect(useStore.getState().posting.sending).toBe(false);
     dismissPending(row.id);
     expect(useStore.getState().pending).toEqual([]);
   });
@@ -285,5 +296,54 @@ describe("storageUsage", () => {
     expect(await storageUsage()).toEqual({ used: 2048, quota: 5_000_000 });
     client.getMeta.mockRejectedValueOnce(new TypeError("Failed to fetch"));
     expect(await storageUsage()).toBeNull();
+  });
+});
+
+describe("devices", () => {
+  const roster = [
+    { member_id: "me", identity_pubkey: "aa", name: "desk" },
+    { member_id: "other", identity_pubkey: "bb", name: "phone" },
+  ];
+
+  it("a rename goes on the roster, so other devices see it", async () => {
+    vi.mocked(refreshRoster).mockResolvedValue(roster);
+    await renameDevice("desk");
+    expect(useStore.getState().identity?.name).toBe("desk");
+    expect(client.putMember).toHaveBeenCalledWith(
+      FEED_ID, expect.anything(), "me", { member_id: "me", identity_pubkey: "aa", name: "desk" },
+    );
+    expect(useStore.getState().channel?.members_cache).toEqual(roster);
+  });
+
+  it("a rename the relay refuses throws, and the local name is kept", async () => {
+    client.putMember.mockRejectedValueOnce(new RelayError(503, "storage-unavailable"));
+    await expect(renameDevice("desk")).rejects.toThrow();
+    expect(useStore.getState().identity?.name).toBe("desk");
+  });
+
+  it("removing a device asks the relay strictly, then refreshes the list", async () => {
+    vi.mocked(refreshRoster).mockResolvedValue([roster[0]]);
+    await removeDevice("other");
+    expect(client.deleteMember).toHaveBeenCalledWith(FEED_ID, expect.anything(), "other", undefined, true);
+    expect(useStore.getState().channel?.members_cache).toEqual([roster[0]]);
+
+    client.deleteMember.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await expect(removeDevice("other")).rejects.toThrow();
+  });
+});
+
+describe("createChannel", () => {
+  it("uses the relay secret for the one request and keeps it nowhere", async () => {
+    vi.mocked(cryptoClient.deriveChannel).mockResolvedValue({
+      feedId: "new-feed", authKeyHex: "33".repeat(32), feedKeyHex: "44".repeat(32),
+    });
+    vi.mocked(openFeed).mockResolvedValue({ ...feed, feed_id: "new-feed" });
+    await createChannel({ url: "https://relay.test/", secret: "  the relay secret  " }, "a long password");
+    expect(vi.mocked(openFeed).mock.calls[0][0].relay).toEqual({
+      url: "https://relay.test",
+      secret: "the relay secret",
+    });
+    expect(useStore.getState().channel?.feed_id).toBe("new-feed");
+    expect(JSON.stringify(useStore.getState())).not.toContain("the relay secret");
   });
 });

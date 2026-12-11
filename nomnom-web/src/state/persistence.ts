@@ -1,23 +1,26 @@
 // localStorage persistence. The wire/crypto interop with the CLI is fixed by the
 // feed protocol; these local shapes simply mirror the CLI's identity.json /
 // feeds.json / known_peers.json for readability. NOTE (accepted tradeoff): the
-// Ed25519 seed (sig_priv), the channel keys and the relay secret live here in
-// plaintext (the channel password itself is never stored), readable
+// Ed25519 seed (sig_priv) and the channel keys live here in plaintext (the
+// channel password and the relay secret are never stored), readable
 // by any script on this origin — the same trust model as the CLI's
 // ~/.config/nomnom files. The app ships a strict CSP and no third-party scripts.
 // Posts are cached separately, in IndexedDB (see postStore.ts).
 
-import type { Feed, Identity, PeerStore, RelayConfig } from "../types";
+import type { Channel, Identity, PeerStore, ThemePref } from "../types";
 
 const K = {
   identity: "nomnom:identity",
-  relay: "nomnom:relay",
   channel: "nomnom:channel",
   // Legacy multi-feed keys; no longer read, cleared on reset.
   feeds: "nomnom:feeds",
   lastSelectedFeed: "nomnom:lastSelectedFeed",
   peers: "nomnom:peers",
   schema: "nomnom:schema",
+  theme: "nomnom:theme",
+  // No longer written. Listed so `reset` still clears what older versions
+  // left behind: the relay secret used to be kept after creating a channel.
+  relay: "nomnom:relay",
   railCollapsed: "nomnom:railCollapsed",
 } as const;
 
@@ -25,9 +28,9 @@ const K = {
 // incompatible and gets discarded on hydrate.
 export const SCHEMA = 2;
 
-/** Keep exactly the fields a Feed has: channels saved by earlier versions
+/** Keep exactly the fields a Channel has: channels saved by earlier versions
  * carry extras (`auto_save`, `last_seq`) that mean nothing now. */
-function cleanFeed(x: Feed): Feed {
+function cleanFeed(x: Channel): Channel {
   return {
     name: x.name,
     feed_id: x.feed_id,
@@ -70,7 +73,7 @@ function isFeedIdentity(id: unknown): id is Identity {
   );
 }
 
-/** Feed shape check.
+/** Channel shape check.
  *
  * The key fields are required on purpose. A channel persisted before
  * passwords (it has `feed_token` / `url` instead) points at a feed the relay
@@ -78,9 +81,9 @@ function isFeedIdentity(id: unknown): id is Identity {
  * user to the bootstrap pane, where joining is one password. */
 const HEX_KEY = /^[0-9a-f]{64}$/;
 
-function isFeed(f: unknown): f is Feed {
+function isFeed(f: unknown): f is Channel {
   if (!f || typeof f !== "object") return false;
-  const x = f as Feed;
+  const x = f as Channel;
   return (
     typeof x.name === "string" &&
     typeof x.feed_id === "string" &&
@@ -105,17 +108,14 @@ export const persistence = {
     write(K.schema, SCHEMA);
   },
 
-  loadRelay: (): RelayConfig | null => read<RelayConfig>(K.relay),
-  saveRelay: (cfg: RelayConfig): void => write(K.relay, cfg),
-
-  // The single channel = one stored Feed under `nomnom:channel`. (The legacy
+  // The single channel = one stored Channel under `nomnom:channel`. (The legacy
   // multi-feed `nomnom:feeds` array only ever held URL-token feeds, which no
   // relay serves any more, so it is no longer read; reset still clears it.)
-  loadChannel: (): Feed | null => {
+  loadChannel: (): Channel | null => {
     const direct = read<unknown>(K.channel);
     return isFeed(direct) ? cleanFeed(direct) : null;
   },
-  saveChannel: (feed: Feed | null): void => {
+  saveChannel: (feed: Channel | null): void => {
     if (feed === null) {
       try {
         localStorage.removeItem(K.channel);
@@ -127,12 +127,18 @@ export const persistence = {
     }
   },
 
-  loadPeers: (): PeerStore => read<PeerStore>(K.peers) ?? {},
+  loadPeers: (): PeerStore => {
+    const peers = read<unknown>(K.peers);
+    return peers && typeof peers === "object" && !Array.isArray(peers) ? (peers as PeerStore) : {};
+  },
   savePeers: (peers: PeerStore): void => write(K.peers, peers),
 
-  // UI preference, not channel state: whether the left rail is hidden.
-  loadRailCollapsed: (): boolean => read<boolean>(K.railCollapsed) === true,
-  saveRailCollapsed: (collapsed: boolean): void => write(K.railCollapsed, collapsed),
+  // UI preference, not channel state. Anything unexpected means "system".
+  loadTheme: (): ThemePref => {
+    const t = read<unknown>(K.theme);
+    return t === "light" || t === "dark" ? t : "system";
+  },
+  saveTheme: (theme: ThemePref): void => write(K.theme, theme),
 
   reset: (): void => {
     for (const key of Object.values(K)) {

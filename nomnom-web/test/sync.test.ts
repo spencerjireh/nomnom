@@ -12,7 +12,7 @@ import { WS_RECONNECT_MIN_MS } from "../src/config";
 import type { FeedContext } from "../src/orchestration/feed-actions";
 import type { FeedClient, FeedFrame, PostRow } from "../src/relay/feed-client";
 import type { Post } from "../src/crypto/feeds";
-import type { Feed, FeedPost, Member } from "../src/types";
+import type { Channel, FeedPost, Member } from "../src/types";
 
 vi.mock("../src/worker/cryptoClient", () => ({
   cryptoClient: { feedOpen: vi.fn() },
@@ -25,7 +25,7 @@ const PEER_PUB = "ab".repeat(32);
 const NEW_PUB = "ef".repeat(32);
 const FEED_ID = "feedtoken01";
 
-function makeFeed(): Feed {
+function makeFeed(): Channel {
   return {
     name: "channel",
     feed_id: FEED_ID,

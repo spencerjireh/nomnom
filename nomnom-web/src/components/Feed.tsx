@@ -2,65 +2,57 @@ import { useEffect, useMemo, useState } from "react";
 import { useStore } from "../state/store";
 import { dismissPending } from "../state/actions";
 import { groupByDay, matchesQuery, sortPosts } from "../feedView";
+import { useMinute } from "../hooks";
 import { fmtSize } from "../util/format";
 import { PostCard } from "./PostCard";
 import type { PendingPost } from "../types";
 
-// How many posts are rendered before "show older". Searches
-// always look at every post, not just the ones on screen.
+// How many posts are rendered before "Show older". A search always looks at
+// every post, not just the ones on screen.
 const PAGE = 60;
 
-/** A clock that ticks once a minute, for the relative times. */
-function useMinute(): number {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    const t = window.setInterval(() => setNow(Date.now()), 60_000);
-    return () => window.clearInterval(t);
-  }, []);
-  return now;
-}
-
-function PendingRow({ post }: { post: PendingPost }) {
+/** A post on its way to the relay: a progress bar, or why it did not go. */
+function PendingCard({ post }: { post: PendingPost }) {
   const pct = Math.round(post.progress * 100);
   return (
-    <article className={post.error ? "post pending failed" : "post pending"} aria-label="post being published">
+    <article className={post.error ? "post failed" : "post"} aria-label="Post being published">
       <header className="post-head">
-        <span className="post-author">you</span>
-        <span className="dim small">{post.error ? "not posted" : "posting…"}</span>
+        <span className="post-author">You</span>
+        <span>{post.error ? "Not posted" : "Posting…"}</span>
       </header>
-      {post.text !== "" && <div className="post-text pending-text">{post.text}</div>}
+      {post.text !== "" && <div className="post-text plain">{post.text}</div>}
       {post.files.map((f, i) => (
-        <div key={`${f.name}-${i}`} className="attachment-row">
-          <span className="row-name attachment-name">{f.name}</span>
-          <span className="dim small">· {fmtSize(f.size)}</span>
+        <div key={`${f.name}-${i}`} className="file-row">
+          <span className="file-name">{f.name}</span>
+          <span className="small muted">{fmtSize(f.size)}</span>
         </div>
       ))}
       {post.error ? (
-        <div className="post-actions">
-          <span className="err small" role="alert">
-            {post.error}. your draft is still in the box above.
+        <div className="post-row">
+          <span className="small error" role="alert">
+            {post.error} Your draft is still in the box above.
           </span>
-          <button type="button" className="chip" onClick={() => dismissPending(post.id)}>
-            dismiss
+          <span className="spacer" />
+          <button type="button" className="btn compact" onClick={() => dismissPending(post.id)}>
+            Dismiss
           </button>
         </div>
       ) : (
-        <div className="row-progress" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
-          <div className="row-progress-fill" style={{ width: `${pct}%` }} />
+        <div className="meter" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
+          <div style={{ width: `${pct}%` }} />
         </div>
       )}
     </article>
   );
 }
 
-/** The channel's feed: a search box, posts being published,
- * pinned posts, then everything else newest first, grouped by day. */
-export function Feed() {
+/** The channel's posts: those on their way out, then pinned ones, then the
+ * rest newest first under a heading per day. `query` narrows all of it. */
+export function Feed({ query, onClearQuery }: { query: string; onClearQuery: () => void }) {
   const postsById = useStore((s) => s.posts);
   const pending = useStore((s) => s.pending);
   const loaded = useStore((s) => s.postsLoaded);
   const memberId = useStore((s) => s.channel?.member_id);
-  const [query, setQuery] = useState("");
   const [shown, setShown] = useState(PAGE);
   const now = useMinute();
 
@@ -74,63 +66,49 @@ export function Feed() {
   const rest = useMemo(() => matching.filter((p) => !p.pinned), [matching]);
   const groups = useMemo(() => groupByDay(rest.slice(0, shown), now), [rest, shown, now]);
 
-  // A new filter starts from the top again.
+  // A new search starts from the top again.
   useEffect(() => setShown(PAGE), [query]);
-
-  // Stable, so memoised cards do not re-render when the search box changes.
 
   return (
     <div className="feed">
-      {all.length > 0 && (
-        <div className="feed-tools">
-          <input
-            type="search"
-            className="feed-search"
-            aria-label="search posts"
-            placeholder="search posts and file names"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
-          {filtering && (
-            <p className="dim small feed-count">
-              {matching.length} of {all.length} post{all.length === 1 ? "" : "s"}{" "}
-              <button
-                type="button"
-                className="linklike"
-                onClick={() => setQuery("")}
-              >
-                clear
-              </button>
-            </p>
-          )}
-        </div>
+      {filtering && (
+        <p className="small muted">
+          {matching.length} of {all.length} post{all.length === 1 ? "" : "s"}{" "}
+          <button type="button" className="link" onClick={onClearQuery}>
+            Clear search
+          </button>
+        </p>
       )}
 
-      {pending.map((p) => (
-        <PendingRow key={p.id} post={p} />
-      ))}
+      {pending.length > 0 && (
+        <section className="feed-section" aria-label="Posts being published">
+          {pending.map((p) => (
+            <PendingCard key={p.id} post={p} />
+          ))}
+        </section>
+      )}
 
       {all.length === 0 && pending.length === 0 && (
-        <div className="feed-empty dim">
+        <div className="feed-empty">
           {loaded ? (
             <>
-              <p>nothing here yet.</p>
-              <p className="small">write a note or attach a file above. it shows up on every device.</p>
+              <p>Nothing here yet.</p>
+              <p className="small">Write a note or attach a file above. It shows up on every device.</p>
             </>
           ) : (
-            <p>loading…</p>
+            <p>Loading…</p>
           )}
         </div>
       )}
       {all.length > 0 && matching.length === 0 && (
-        <div className="feed-empty dim">
-          <p>no posts match.</p>
+        <div className="feed-empty">
+          <p>No posts match.</p>
         </div>
       )}
 
       {pinned.length > 0 && (
-        <section className="feed-section" aria-label="pinned posts">
-          <h3 className="feed-day">pinned</h3>
+        <section className="feed-section" aria-label="Pinned posts">
+          <h2 className="feed-day">Pinned</h2>
           {pinned.map((p) => (
             <PostCard key={p.sid} post={p} mine={p.smid === memberId} now={now} />
           ))}
@@ -138,8 +116,8 @@ export function Feed() {
       )}
 
       {groups.map((g) => (
-        <section key={g.label} className="feed-section" aria-label={`posts from ${g.label}`}>
-          <h3 className="feed-day">{g.label}</h3>
+        <section key={g.label} className="feed-section" aria-label={`Posts from ${g.label}`}>
+          <h2 className="feed-day">{g.label}</h2>
           {g.posts.map((p) => (
             <PostCard key={p.sid} post={p} mine={p.smid === memberId} now={now} />
           ))}
@@ -147,8 +125,8 @@ export function Feed() {
       ))}
 
       {rest.length > shown && (
-        <button type="button" className="btn ghost feed-more" onClick={() => setShown((n) => n + PAGE)}>
-          show older ({rest.length - shown} more)
+        <button type="button" className="btn" onClick={() => setShown((n) => n + PAGE)}>
+          Show older ({rest.length - shown} more)
         </button>
       )}
     </div>

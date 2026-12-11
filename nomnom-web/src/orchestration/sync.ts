@@ -35,14 +35,14 @@ import { isAuthFailure } from "../relay/errors";
 import type { PostChanges } from "../state/postStore";
 import type { Post } from "../crypto/feeds";
 import type { PostRow } from "../relay/feed-client";
-import type { Feed, FeedPost, Identity, Member } from "../types";
+import type { Channel, FeedPost, Identity, Member } from "../types";
 
 // Fetch + decrypt this many posts at once while catching up. Post bodies are
 // text only, so this is about round-trips, not memory.
 const CATCH_UP_CONCURRENCY = 6;
 
 export interface SyncParams {
-  feed: Feed;
+  feed: Channel;
   identity: Identity;
   hooks: PinHooks;
   /** The cursor the cache was loaded with. */

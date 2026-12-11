@@ -1,7 +1,9 @@
-// Prod relay. Hardcoded so joining only asks for the channel password;
-// overridable under "advanced" for a second relay or local dev. Matches relay.spencerjireh.com
-// (see relay-worker/wrangler.toml) and the CORS allowlist in the Worker.
-export const DEFAULT_RELAY_URL = "https://relay.spencerjireh.com";
+// The relay this build talks to, so joining asks only for the channel
+// password. Production is relay.spencerjireh.com (see relay-worker/wrangler.toml
+// and the connect-src in public/_headers). For local work, put
+// VITE_RELAY_URL=http://localhost:8787 in .env.development.local.
+export const DEFAULT_RELAY_URL: string =
+  import.meta.env.VITE_RELAY_URL || "https://relay.spencerjireh.com";
 
 // WebSocket reconnect backoff: starts at MIN after a drop, doubles per
 // consecutive failure up to MAX, resets once a socket opens. Each reconnect
