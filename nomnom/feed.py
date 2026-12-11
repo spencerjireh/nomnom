@@ -22,8 +22,8 @@ from .posting import (
     _safe_filename,
 )
 from .relay import (
-    _relay_delete_slot,
-    _relay_put_feed_slot,
+    _relay_delete_post,
+    _relay_put_post,
     _relay_set_pinned,
 )
 from .store import (
@@ -48,7 +48,7 @@ def _feed_edit(feed: Feed, post: dict, text: str) -> None:
         blob = feed_seal(
             feed_key=feed_key,
             feed_id=feed.feed_id,
-            slot_id=post["sid"],
+            post_id=post["sid"],
             sender_member_id=feed.member_id,
             sender_sig_priv_hex=ident["sig_priv"],
             sender_sig_pub_hex=ident["sig_pub"],
@@ -60,7 +60,7 @@ def _feed_edit(feed: Feed, post: dict, text: str) -> None:
         )
     except ValueError as e:
         raise NomnomError(str(e)) from e
-    _relay_put_feed_slot(relay, feed.feed_id, auth_key, post["sid"], blob, rev)
+    _relay_put_post(relay, feed.feed_id, auth_key, post["sid"], blob, rev)
 
 
 def _feed_set_pinned(feed: Feed, post: dict, pinned: bool) -> None:
@@ -71,7 +71,7 @@ def _feed_set_pinned(feed: Feed, post: dict, pinned: bool) -> None:
 def _feed_delete(feed: Feed, post: dict) -> None:
     """Delete a post and its attachments from the relay, for every device."""
     relay, auth_key, _ = _feed_ctx(feed)
-    _relay_delete_slot(relay, feed.feed_id, auth_key, post["sid"])
+    _relay_delete_post(relay, feed.feed_id, auth_key, post["sid"])
 
 
 def _feed_save_attachments(feed: Feed, post: dict, dest: Path) -> list[Path]:
@@ -86,7 +86,7 @@ def _feed_save_attachments(feed: Feed, post: dict, dest: Path) -> list[Path]:
             relay=relay,
             auth_key=auth_key,
             feed_key=feed_key,
-            slot_id=post["sid"],
+            post_id=post["sid"],
             attachment=att,
         )
         if data is None:

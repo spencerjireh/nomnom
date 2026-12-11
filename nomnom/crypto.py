@@ -192,10 +192,28 @@ def _feed_subkeys(feed_key: bytes) -> tuple[bytes, bytes]:
     return enc, mac
 
 
-def _feed_request_mac(auth_key: bytes, method: str, path: str, ts: int) -> str:
-    """Compute the per-request signature for /feeds/:id/* endpoints."""
-    msg = f"{method}\n{path}\n{ts}".encode("ascii")
-    return hmac.new(auth_key, msg, hashlib.sha256).hexdigest()
+def _canonical_query(query: str) -> str:
+    """The query string as the relay signs it: every parameter except `auth`,
+    as `k=v` pairs sorted by key then value, joined with `&`."""
+    pairs = [
+        (k, v) for k, v in urllib.parse.parse_qsl(query, keep_blank_values=True) if k != "auth"
+    ]
+    return "&".join(f"{k}={v}" for k, v in sorted(pairs))
+
+
+def _request_mac(key: bytes, method: str, path: str, ts: int, body: bytes | None = None) -> str:
+    """Sign one relay request.
+
+    The MAC covers the method, the path, the query, the timestamp and the
+    SHA-256 of the body (empty for a request without one), so a captured
+    signature cannot be replayed against another route or with other content.
+    `path` may carry a query string. Both auth schemes use this; they differ
+    only in the key (relay secret or the channel's auth key).
+    """
+    bare, _, query = path.partition("?")
+    body_hash = "" if body is None else hashlib.sha256(body).hexdigest()
+    msg = f"{method}\n{bare}\n{_canonical_query(query)}\n{ts}\n{body_hash}".encode()
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
 
 
 # A tag is `#` + a letter + letters/digits/`_`/`-`/`/`, not glued to the end of
@@ -250,7 +268,7 @@ def _check_attachment(att) -> dict:
 def _feed_sig_transcript(
     *,
     feed_id: str,
-    slot_id: str,
+    post_id: str,
     sender_member_id: str,
     sender_sig_pub_hex: str,
     posted_at: int,
@@ -274,7 +292,7 @@ def _feed_sig_transcript(
     parts = [
         _FEED_SIG_DOMAIN,
         feed_id.encode("ascii"),
-        slot_id.encode("ascii"),
+        post_id.encode("ascii"),
         sender_member_id.encode("ascii"),
         bytes.fromhex(sender_sig_pub_hex),
         posted_at.to_bytes(8, "big"),
@@ -373,7 +391,7 @@ def feed_seal(
     *,
     feed_key: bytes,
     feed_id: str,
-    slot_id: str,
+    post_id: str,
     sender_member_id: str,
     sender_sig_priv_hex: str,
     sender_sig_pub_hex: str,
@@ -406,7 +424,7 @@ def feed_seal(
         bytes.fromhex(sender_sig_priv_hex),
     ):
         raise ValueError("feed_seal: sig_pub does not match sig_priv")
-    if not _POST_ID_RE.match(slot_id):
+    if not _POST_ID_RE.match(post_id):
         raise ValueError("feed_seal: bad slot id")
     atts = [_check_attachment(a) for a in (attachments or [])]
     if len(atts) > _POST_MAX_ATTACHMENTS:
@@ -419,7 +437,7 @@ def feed_seal(
     when = posted_at if posted_at is not None else int(time.time())
     transcript = _feed_sig_transcript(
         feed_id=feed_id,
-        slot_id=slot_id,
+        post_id=post_id,
         sender_member_id=sender_member_id,
         sender_sig_pub_hex=sender_sig_pub_hex,
         posted_at=when,
@@ -435,7 +453,7 @@ def feed_seal(
     header = {
         "v": _POST_VERSION,
         "fid": feed_id,
-        "sid": slot_id,
+        "sid": post_id,
         "smid": sender_member_id,
         "sik": sender_sig_pub_hex,
         "pa": when,
@@ -454,7 +472,7 @@ def feed_open(
     feed_key: bytes,
     feed_id: str,
     blob: bytes,
-    expect_slot_id: str | None = None,
+    expect_post_id: str | None = None,
     expect_rev: int | None = None,
 ) -> dict:
     """Verify and decrypt a single feed post.
@@ -462,7 +480,7 @@ def feed_open(
     Returns the post as a dict: `sid`, `rev`, `smid`, `sik`, `pa`, `ea`,
     `text` (str) and `att` (validated attachment entries). Raises ValueError
     on tamper, signature mismatch, a malformed header, or a post that is not
-    the slot/revision the caller asked the relay for (`expect_slot_id`,
+    the slot/revision the caller asked the relay for (`expect_post_id`,
     `expect_rev`): without that check a relay could answer a request for one
     post with another validly signed one.
     """
@@ -472,7 +490,7 @@ def feed_open(
         raise ValueError(f"unsupported feed post version: {header.get('v')!r}")
     try:
         fid = header["fid"]
-        slot_id = header["sid"]
+        post_id = header["sid"]
         sender_member_id = header["smid"]
         sender_sig_pub_hex = header["sik"]
         posted_at = header["pa"]
@@ -490,7 +508,7 @@ def feed_open(
 
     if (
         not isinstance(fid, str)
-        or not isinstance(slot_id, str)
+        or not isinstance(post_id, str)
         or not isinstance(sender_member_id, str)
         or not isinstance(sender_sig_pub_hex, str)
         or not _uint(posted_at)
@@ -505,9 +523,9 @@ def feed_open(
         raise ValueError("feed header has wrong field types")
     if fid != feed_id:
         raise ValueError("feed post belongs to a different feed")
-    if not _POST_ID_RE.match(slot_id):
+    if not _POST_ID_RE.match(post_id):
         raise ValueError("feed post has a bad slot id")
-    if expect_slot_id is not None and slot_id != expect_slot_id:
+    if expect_post_id is not None and post_id != expect_post_id:
         raise ValueError("feed post is not the one asked for (slot mismatch)")
     if expect_rev is not None and rev != expect_rev:
         raise ValueError("feed post is not the revision asked for")
@@ -534,7 +552,7 @@ def feed_open(
     try:
         transcript = _feed_sig_transcript(
             feed_id=feed_id,
-            slot_id=slot_id,
+            post_id=post_id,
             sender_member_id=sender_member_id,
             sender_sig_pub_hex=sender_sig_pub_hex,
             posted_at=posted_at,
@@ -554,7 +572,7 @@ def feed_open(
     except UnicodeDecodeError as e:
         raise ValueError("feed post text is not UTF-8") from e
     return {
-        "sid": slot_id,
+        "sid": post_id,
         "rev": rev,
         "smid": sender_member_id,
         "sik": sender_sig_pub_hex,
