@@ -63,17 +63,25 @@ jobs:
           npm ci
           npx wrangler deploy --var "VERSION:$TAG"
 
+      # Cloudflare can refuse requests from GitHub's runners (403) before
+      # they reach the Worker. Only a /health that answers with another
+      # version fails the release; an unreachable one is a warning, and
+      # wrangler deploy above has already succeeded.
       - name: The relay reports the new version
         run: |
           host="$(sed -n 's/.*pattern = "\([^"]*\)".*/\1/p' relay-worker/wrangler.toml | head -1)"
+          got=""
           for attempt in 1 2 3 4 5 6; do
             got="$(curl -fsS "https://$host/health" || true)"
             echo "$got"
             case "$got" in *"\"version\":\"$TAG\""*) exit 0 ;; esac
             sleep 10
           done
-          echo "https://$host/health does not report $TAG" >&2
-          exit 1
+          if [ -n "$got" ]; then
+            echo "https://$host/health does not report $TAG" >&2
+            exit 1
+          fi
+          echo "::warning::could not reach https://$host/health from the runner; check it by hand"
 
       - name: Build and deploy the web app
         working-directory: nomnom-web

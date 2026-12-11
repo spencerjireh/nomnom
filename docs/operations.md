@@ -69,7 +69,7 @@ Releases are deployed by GitHub Actions when a version tag is pushed.
    git push origin v2.0.0
    ```
 
-The workflow (`.github/workflows/deploy.yml`) checks that the tag matches the version in the code, runs the test suite on Linux (macOS runs on every pull request), deploys the relay, checks that `/health` reports the new version, then builds and deploys the web app. If any step fails, nothing after it runs.
+The workflow (`.github/workflows/deploy.yml`) checks that the tag matches the version in the code, runs the test suite on Linux (macOS runs on every pull request), deploys the relay, checks that `/health` reports the new version (Cloudflare may block the runner; then it only warns, so check by hand), then builds and deploys the web app. If any step fails, nothing after it runs.
 
 The relay is deployed first because the web app may depend on a relay change, never the other way round.
 
