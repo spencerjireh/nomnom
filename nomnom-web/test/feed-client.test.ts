@@ -35,27 +35,36 @@ afterEach(() => {
 });
 
 describe("FeedClient posts", () => {
-  it("creates at the bare slot path and edits under /rev/<n>", async () => {
-    await client().putSlot(FEED, KEY, "s1", BODY);
-    await client().putSlot(FEED, KEY, "s1", BODY, { rev: 2 });
-    expect(call(0)).toEqual(["PUT", "/feeds/feedtoken01/slots/s1"]);
-    expect(call(1)).toEqual(["PUT", "/feeds/feedtoken01/slots/s1/rev/2"]);
+  it("creates at the bare post path and edits under /rev/<n>", async () => {
+    await client().putPost(FEED, KEY, "s1", BODY);
+    await client().putPost(FEED, KEY, "s1", BODY, { rev: 2 });
+    expect(call(0)).toEqual(["PUT", "/feeds/feedtoken01/posts/s1"]);
+    expect(call(1)).toEqual(["PUT", "/feeds/feedtoken01/posts/s1/rev/2"]);
+  });
+
+  it("an upload declares the SHA-256 of its body; a request without one declares nothing", async () => {
+    await client().putPost(FEED, KEY, "s1", new TextEncoder().encode("abc"));
+    await client().getMeta(FEED, KEY).catch(() => undefined);
+    expect(fetchMock.mock.calls[0][1].headers["X-Nomnom-Sha256"]).toBe(
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    );
+    expect(fetchMock.mock.calls[1][1].headers["X-Nomnom-Sha256"]).toBeUndefined();
   });
 
   it("reads a revision; 404 is null, not an error", async () => {
     fetchMock.mockResolvedValueOnce(new Response(BODY, { status: 200 }));
-    const got = await client().getSlot(FEED, KEY, "s1", { rev: 3 });
+    const got = await client().getPostBody(FEED, KEY, "s1", { rev: 3 });
     expect(new Uint8Array(got!)).toEqual(BODY);
-    expect(call(0)).toEqual(["GET", "/feeds/feedtoken01/slots/s1/rev/3"]);
+    expect(call(0)).toEqual(["GET", "/feeds/feedtoken01/posts/s1/rev/3"]);
 
     fetchMock.mockResolvedValueOnce(answer(404, { error: "not-found" }));
-    expect(await client().getSlot(FEED, KEY, "s1")).toBeNull();
-    expect(call(1)).toEqual(["GET", "/feeds/feedtoken01/slots/s1"]);
+    expect(await client().getPostBody(FEED, KEY, "s1")).toBeNull();
+    expect(call(1)).toEqual(["GET", "/feeds/feedtoken01/posts/s1"]);
   });
 
   it("an edit that lost the race surfaces as rev-conflict", async () => {
     fetchMock.mockResolvedValueOnce(answer(409, { error: "rev-conflict" }));
-    const err = await client().putSlot(FEED, KEY, "s1", BODY, { rev: 2 }).catch((e) => e);
+    const err = await client().putPost(FEED, KEY, "s1", BODY, { rev: 2 }).catch((e) => e);
     expect(err).toBeInstanceOf(RelayError);
     expect(err).toMatchObject({ status: 409, reason: "rev-conflict" });
     expect(friendlyRelayMessage(err)).toContain("changed on another device");
@@ -63,11 +72,11 @@ describe("FeedClient posts", () => {
 
   it("uploads and fetches attachments under their post's slot", async () => {
     await client().putBlob(FEED, KEY, "s1", "b1", BODY);
-    expect(call(0)).toEqual(["PUT", "/feeds/feedtoken01/slots/s1/blobs/b1"]);
+    expect(call(0)).toEqual(["PUT", "/feeds/feedtoken01/posts/s1/blobs/b1"]);
 
     fetchMock.mockResolvedValueOnce(answer(404, { error: "not-found" }));
     expect(await client().getBlob(FEED, KEY, "s1", "b1")).toBeNull();
-    expect(call(1)).toEqual(["GET", "/feeds/feedtoken01/slots/s1/blobs/b1"]);
+    expect(call(1)).toEqual(["GET", "/feeds/feedtoken01/posts/s1/blobs/b1"]);
   });
 
   it("a full channel is a 507 with a message that says what to do", async () => {
@@ -80,33 +89,33 @@ describe("FeedClient posts", () => {
   it("pins with PUT and unpins with DELETE on /pin", async () => {
     await client().setPinned(FEED, KEY, "s1", true);
     await client().setPinned(FEED, KEY, "s1", false);
-    expect(call(0)).toEqual(["PUT", "/feeds/feedtoken01/slots/s1/pin"]);
-    expect(call(1)).toEqual(["DELETE", "/feeds/feedtoken01/slots/s1/pin"]);
+    expect(call(0)).toEqual(["PUT", "/feeds/feedtoken01/posts/s1/pin"]);
+    expect(call(1)).toEqual(["DELETE", "/feeds/feedtoken01/posts/s1/pin"]);
   });
 
   it("delete resolves whether the post was there or already gone", async () => {
-    await client().deleteSlot(FEED, KEY, "s1");
+    await client().deletePost(FEED, KEY, "s1");
     fetchMock.mockResolvedValueOnce(answer(404, { error: "not-found" }));
-    await client().deleteSlot(FEED, KEY, "s1");
-    expect(call(1)).toEqual(["DELETE", "/feeds/feedtoken01/slots/s1"]);
+    await client().deletePost(FEED, KEY, "s1");
+    expect(call(1)).toEqual(["DELETE", "/feeds/feedtoken01/posts/s1"]);
   });
 
   it("follows the relay's pages until `more` is false", async () => {
     const row = (seq: number, over = {}) => ({
-      seq, slot_id: `s${seq}`, created_at: 5, size: 9, rev: 1, pinned: 0, deleted: 0, ...over,
+      seq, post_id: `s${seq}`, created_at: 5, size: 9, rev: 1, pinned: 0, deleted: 0, ...over,
     });
     fetchMock
-      .mockResolvedValueOnce(answer(200, { slots: [row(1), row(2)], more: true }))
-      .mockResolvedValueOnce(answer(200, { slots: [row(5, { deleted: 1 })], more: false }));
-    const rows = await client().listSlots(FEED, KEY, { since: 0 });
+      .mockResolvedValueOnce(answer(200, { posts: [row(1), row(2)], more: true }))
+      .mockResolvedValueOnce(answer(200, { posts: [row(5, { deleted: 1 })], more: false }));
+    const rows = await client().listPosts(FEED, KEY, { since: 0 });
     expect(rows.map((r) => [r.seq, r.deleted])).toEqual([[1, 0], [2, 0], [5, 1]]);
-    expect(call(0)[1]).toBe("/feeds/feedtoken01/slots?since=0");
-    expect(call(1)[1]).toBe("/feeds/feedtoken01/slots?since=2");
+    expect(call(0)[1]).toBe("/feeds/feedtoken01/posts?since=0");
+    expect(call(1)[1]).toBe("/feeds/feedtoken01/posts?since=2");
   });
 
   it("does not loop on a page that claims more but makes no progress", async () => {
-    fetchMock.mockResolvedValue(answer(200, { slots: [], more: true }));
-    expect(await client().listSlots(FEED, KEY, { since: 4 })).toEqual([]);
+    fetchMock.mockResolvedValue(answer(200, { posts: [], more: true }));
+    expect(await client().listPosts(FEED, KEY, { since: 4 })).toEqual([]);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 

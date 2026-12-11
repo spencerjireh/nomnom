@@ -12,7 +12,7 @@
 //
 // Resolving a row means deciding what it changes: a tombstone removes the
 // post; a row at the revision we already hold only changed its pin; anything
-// else is fetched, opened (signature, and that it is the slot and revision we
+// else is fetched, opened (signature, and that it is the post and revision we
 // asked for), and checked against the roster. The cursor only moves past a
 // row once that row is applied or known to be unusable, never past a row that
 // failed to download.
@@ -34,7 +34,7 @@ import { mapLimit } from "../util/concurrency";
 import { isAuthFailure } from "../relay/errors";
 import type { PostChanges } from "../state/postStore";
 import type { Post } from "../crypto/feeds";
-import type { SlotMeta } from "../relay/feed-client";
+import type { PostRow } from "../relay/feed-client";
 import type { Feed, FeedPost, Identity, Member } from "../types";
 
 // Fetch + decrypt this many posts at once while catching up. Post bodies are
@@ -47,7 +47,7 @@ export interface SyncParams {
   hooks: PinHooks;
   /** The cursor the cache was loaded with. */
   cursor: number;
-  /** The post this device currently holds for a slot, if any (the store). */
+  /** The post this device currently holds for an id, if any (the store). */
   getPost: (sid: string) => FeedPost | undefined;
   /** Apply a step: store and cache it. Awaited, so the cursor on disk never
    * runs ahead of the posts on disk. */
@@ -111,8 +111,8 @@ export async function runSync(p: SyncParams): Promise<void> {
     return found.name || "(unknown)";
   };
 
-  const resolve = async (row: SlotMeta): Promise<Resolved> => {
-    const sid = row.slot_id;
+  const resolve = async (row: PostRow): Promise<Resolved> => {
+    const sid = row.post_id;
     if (row.deleted) return { kind: "remove", sid };
 
     const have = p.getPost(sid);
@@ -125,7 +125,7 @@ export async function runSync(p: SyncParams): Promise<void> {
 
     let raw: ArrayBuffer | null;
     try {
-      raw = await ctx.client.getSlot(feedId, ctx.authKey, sid, { rev: row.rev, signal: p.signal });
+      raw = await ctx.client.getPostBody(feedId, ctx.authKey, sid, { rev: row.rev, signal: p.signal });
     } catch {
       return { kind: "retry" };
     }
@@ -139,7 +139,7 @@ export async function runSync(p: SyncParams): Promise<void> {
         feedKeyHex: ctx.feedKeyHex,
         feedId,
         blob: raw,
-        expectSlotId: sid,
+        expectPostId: sid,
         expectRev: row.rev,
       });
     } catch {
@@ -168,7 +168,7 @@ export async function runSync(p: SyncParams): Promise<void> {
 
   /** Fold resolved rows (in seq order) into one step, stopping at the first
    * row that could not be downloaded. Returns false if it stopped early. */
-  const applyRows = async (rows: SlotMeta[], resolved: Resolved[]): Promise<boolean> => {
+  const applyRows = async (rows: PostRow[], resolved: Resolved[]): Promise<boolean> => {
     const put = new Map<string, FeedPost>();
     const remove = new Set<string>();
     let reached = cursor;
@@ -197,7 +197,7 @@ export async function runSync(p: SyncParams): Promise<void> {
 
   // 1. Catch up. Best-effort: on any failure the socket's replay covers it.
   try {
-    const rows = await ctx.client.listSlots(feedId, ctx.authKey, { since: cursor, signal: p.signal });
+    const rows = await ctx.client.listPosts(feedId, ctx.authKey, { since: cursor, signal: p.signal });
     if (p.signal.aborted) return;
     const resolved = await mapLimit(rows, CATCH_UP_CONCURRENCY, (row) =>
       p.signal.aborted ? Promise.resolve<Resolved>({ kind: "retry" }) : resolve(row),
@@ -228,7 +228,7 @@ export async function runSync(p: SyncParams): Promise<void> {
           continue;
         }
         if (frame.seq <= cursor) continue; // already applied
-        const row: SlotMeta = frame;
+        const row: PostRow = frame;
         // Not downloaded: drop the socket so the reconnect replays from the
         // cursor, rather than applying a later row ahead of this one.
         if (!(await applyRows([row], [await resolve(row)]))) break;

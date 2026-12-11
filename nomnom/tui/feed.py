@@ -43,7 +43,7 @@ from ..posting import (
 )
 from ..relay import (
     _RELAY_DEFAULT_WAIT_MS,
-    _relay_list_feed_slots,
+    _relay_list_posts,
     _the_channel,
 )
 from ..store import (
@@ -260,7 +260,7 @@ class FeedScreen(Screen):
             wait = 0  # the first ask returns at once, so "syncing" can clear
             while not self._stop.is_set():
                 try:
-                    rows = _relay_list_feed_slots(
+                    rows = _relay_list_posts(
                         relay,
                         self.feed.feed_id,
                         auth_key,

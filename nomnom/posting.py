@@ -28,11 +28,11 @@ from .relay import (
     _RELAY_DEFAULT_WAIT_MS,
     _RELAY_MAX_BODY,
     _relay_get_blob,
-    _relay_get_feed_slot,
-    _relay_list_feed_slots,
+    _relay_get_post,
     _relay_list_members,
+    _relay_list_posts,
     _relay_put_blob,
-    _relay_put_feed_slot,
+    _relay_put_post,
     _the_channel,
 )
 from .store import (
@@ -99,7 +99,7 @@ def _feed_post(
 
     Attachments are sealed and uploaded first, then the post that names them,
     so no device ever sees a post pointing at a file that is not there yet.
-    Returns (slot_id, number of other devices on the channel). Raises
+    Returns (post_id, number of other devices on the channel). Raises
     NomnomError on bad input or a relay failure; a failure part-way leaves
     only unreferenced attachments, which the relay collects after a day.
     """
@@ -123,7 +123,7 @@ def _feed_post(
     others = [m for m in roster if m.get("member_id") != target.member_id]
 
     ident = _load_identity()
-    slot_id = secrets.token_urlsafe(12)
+    post_id = secrets.token_urlsafe(12)
     attachments = []
     for name, data in files:
         att: dict[str, Any] = {
@@ -137,7 +137,7 @@ def _feed_post(
             relay,
             target.feed_id,
             auth_key,
-            slot_id,
+            post_id,
             att["bid"],
             blob_seal(feed_key=feed_key, data=data),
         )
@@ -146,7 +146,7 @@ def _feed_post(
         blob = feed_seal(
             feed_key=feed_key,
             feed_id=target.feed_id,
-            slot_id=slot_id,
+            post_id=post_id,
             sender_member_id=target.member_id,
             sender_sig_priv_hex=ident["sig_priv"],
             sender_sig_pub_hex=ident["sig_pub"],
@@ -155,11 +155,11 @@ def _feed_post(
         )
     except ValueError as e:
         raise NomnomError(str(e)) from e
-    _relay_put_feed_slot(relay, target.feed_id, auth_key, slot_id, blob)
-    _mark_seen(target, slot_id)
+    _relay_put_post(relay, target.feed_id, auth_key, post_id, blob)
+    _mark_seen(target, post_id)
     # Persist the roster refresh and the seen mark.
     _persist_members_cache(target)
-    return slot_id, len(others)
+    return post_id, len(others)
 
 
 def _feed_send_bytes(
@@ -169,7 +169,7 @@ def _feed_send_bytes(
 ) -> list[str]:
     """Send `data` to the channel as a post with one attachment. Returns
     status lines. Raises NomnomError on oversize input or a relay failure."""
-    _slot_id, others = _feed_post(target, "", [(filename, data)])
+    _post_id, others = _feed_post(target, "", [(filename, data)])
     lines: list[str] = []
     if not others:
         lines.append(
@@ -268,14 +268,14 @@ def _fetch_post(
     relay: dict,
     auth_key: bytes,
     feed_key: bytes,
-    slot_id: str,
+    post_id: str,
     rev: int = 1,
 ) -> dict | None:
     """Fetch and verify one post. None if it is gone from the relay.
 
     Raises NomnomError on tamper / signature failure / spoofed sender, and
     NomnomTransportError on a transient fetch failure."""
-    raw = _relay_get_feed_slot(relay, feed.feed_id, auth_key, slot_id, rev)
+    raw = _relay_get_post(relay, feed.feed_id, auth_key, post_id, rev)
     if raw is None:
         return None
     try:
@@ -283,7 +283,7 @@ def _fetch_post(
             feed_key=feed_key,
             feed_id=feed.feed_id,
             blob=raw,
-            expect_slot_id=slot_id,
+            expect_post_id=post_id,
             expect_rev=rev,
         )
     except ValueError as e:
@@ -298,11 +298,11 @@ def _fetch_attachment(
     relay: dict,
     auth_key: bytes,
     feed_key: bytes,
-    slot_id: str,
+    post_id: str,
     attachment: dict,
 ) -> bytes | None:
     """Fetch, decrypt and verify one attachment of a verified post."""
-    raw = _relay_get_blob(relay, feed.feed_id, auth_key, slot_id, attachment["bid"])
+    raw = _relay_get_blob(relay, feed.feed_id, auth_key, post_id, attachment["bid"])
     if raw is None:
         return None
     try:
@@ -317,7 +317,7 @@ def _receive_one_post(
     relay: dict,
     auth_key: bytes,
     feed_key: bytes,
-    slot_id: str,
+    post_id: str,
     rev: int = 1,
 ) -> dict | None:
     """Fetch and verify a single post and save its attachments to cwd.
@@ -331,7 +331,7 @@ def _receive_one_post(
         relay=relay,
         auth_key=auth_key,
         feed_key=feed_key,
-        slot_id=slot_id,
+        post_id=post_id,
         rev=rev,
     )
     if post is None or post["smid"] == feed.member_id:
@@ -343,7 +343,7 @@ def _receive_one_post(
             relay=relay,
             auth_key=auth_key,
             feed_key=feed_key,
-            slot_id=slot_id,
+            post_id=post_id,
             attachment=att,
         )
         if data is None:
@@ -371,7 +371,7 @@ def _receive_and_report(
     relay: dict,
     auth_key: bytes,
     feed_key: bytes,
-    slot_id: str,
+    post_id: str,
     rev: int = 1,
 ) -> bool:
     """Fetch/verify/write one post and narrate to stderr. True iff something
@@ -391,7 +391,7 @@ def _receive_and_report(
             relay=relay,
             auth_key=auth_key,
             feed_key=feed_key,
-            slot_id=slot_id,
+            post_id=post_id,
             rev=rev,
         )
     except (NomnomTransportError, NomnomAuthError, NomnomRateLimited):
@@ -418,21 +418,21 @@ def _receive_refresh_roster(feed: Feed, relay: dict, auth_key: bytes) -> None:
 
 
 def _new_posts(entries: list, last_seq: int):
-    """Yield (seq, slot_id, rev, fresh) for the rows past the cursor, in relay
+    """Yield (seq, post_id, rev, fresh) for the rows past the cursor, in relay
     order. `fresh` is False for a deleted post's tombstone.
 
     Shared by `cmd_receive` and the TUI's receive screen so the row shape
     and the at-or-below-cursor skip live in one place."""
     for entry in entries:
-        slot_id = entry.get("slot_id")
+        post_id = entry.get("post_id")
         seq = int(entry.get("seq") or 0)
-        if slot_id and seq > last_seq:
-            yield seq, slot_id, int(entry.get("rev") or 1), not entry.get("deleted")
+        if post_id and seq > last_seq:
+            yield seq, post_id, int(entry.get("rev") or 1), not entry.get("deleted")
 
 
-def _mark_seen(feed: Feed, slot_id: str) -> None:
-    if slot_id not in feed.seen_slots:
-        feed.seen_slots.append(slot_id)
+def _mark_seen(feed: Feed, post_id: str) -> None:
+    if post_id not in feed.seen_slots:
+        feed.seen_slots.append(post_id)
         del feed.seen_slots[:-_SEEN_SLOTS_MAX]
 
 
@@ -472,7 +472,7 @@ def cmd_receive(*, once: bool = False) -> int:
         # since the last one is known by the time its post is checked.
         _receive_refresh_roster(target, relay, auth_key)
         try:
-            slots = _relay_list_feed_slots(
+            slots = _relay_list_posts(
                 relay,
                 target.feed_id,
                 auth_key,
@@ -490,17 +490,17 @@ def cmd_receive(*, once: bool = False) -> int:
                 sys.stderr.write("no transfer (waited 30s)\n")
                 return 0 if received_any else 1
             continue
-        for seq, slot_id, rev, fresh in _new_posts(slots, last_seq):
+        for seq, post_id, rev, fresh in _new_posts(slots, last_seq):
             # A row comes round again when its post is edited or pinned; only
             # its first sighting is a delivery.
-            wanted = fresh and slot_id not in target.seen_slots
+            wanted = fresh and post_id not in target.seen_slots
             try:
                 landed = wanted and _receive_and_report(
                     feed=target,
                     relay=relay,
                     auth_key=auth_key,
                     feed_key=feed_key,
-                    slot_id=slot_id,
+                    post_id=post_id,
                     rev=rev,
                 )
             except NomnomTransportError as e:
@@ -512,7 +512,7 @@ def cmd_receive(*, once: bool = False) -> int:
             if landed:
                 received_any = True
             if fresh:
-                _mark_seen(target, slot_id)
+                _mark_seen(target, post_id)
             last_seq = seq
             _receive_persist_seq(target, last_seq)
             if once and landed:

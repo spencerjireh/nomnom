@@ -68,15 +68,15 @@ afterEach(() => {
 
 describe("parseFrame", () => {
   it("accepts post and member frames", () => {
-    const row = { seq: 3, slot_id: "s", created_at: 9, size: 120, rev: 2, pinned: 1, deleted: 0 };
+    const row = { seq: 3, post_id: "s", created_at: 9, size: 120, rev: 2, pinned: 1, deleted: 0 };
     expect(parseFrame(JSON.stringify({ type: "post", ...row }))).toEqual({ type: "post", ...row });
     // A tombstone is a post frame too.
     expect(
       parseFrame(JSON.stringify({ type: "post", ...row, size: 0, pinned: 0, deleted: 1 })),
-    ).toMatchObject({ type: "post", slot_id: "s", deleted: 1 });
+    ).toMatchObject({ type: "post", post_id: "s", deleted: 1 });
     // Missing row fields read as a plain new post.
-    expect(parseFrame(JSON.stringify({ type: "post", seq: 3, slot_id: "s", created_at: 9 }))).toEqual({
-      type: "post", seq: 3, slot_id: "s", created_at: 9, size: 0, rev: 1, pinned: 0, deleted: 0,
+    expect(parseFrame(JSON.stringify({ type: "post", seq: 3, post_id: "s", created_at: 9 }))).toEqual({
+      type: "post", seq: 3, post_id: "s", created_at: 9, size: 0, rev: 1, pinned: 0, deleted: 0,
     });
     expect(
       parseFrame(
@@ -92,14 +92,14 @@ describe("parseFrame", () => {
       member: { member_id: "m", identity_pubkey: "p", name: "n", joined_at: 1 },
     });
     // The separate `deleted` frame is gone: deletes arrive as tombstone rows.
-    expect(parseFrame(JSON.stringify({ type: "deleted", slot_id: "s" }))).toBeNull();
+    expect(parseFrame(JSON.stringify({ type: "deleted", post_id: "s" }))).toBeNull();
   });
 
   it("rejects pong, non-JSON, unknown types, and malformed frames", () => {
     expect(parseFrame("pong")).toBeNull();
     expect(parseFrame("{not json")).toBeNull();
     expect(parseFrame(JSON.stringify({ type: "nope" }))).toBeNull();
-    expect(parseFrame(JSON.stringify({ type: "post", slot_id: "s" }))).toBeNull();
+    expect(parseFrame(JSON.stringify({ type: "post", post_id: "s" }))).toBeNull();
     expect(parseFrame(JSON.stringify({ type: "member", action: "join" }))).toBeNull();
     expect(parseFrame(JSON.stringify({ type: "member", action: "kick", member: {} }))).toBeNull();
     expect(parseFrame(new ArrayBuffer(2))).toBeNull();
@@ -120,11 +120,11 @@ describe("FeedClient.watch", () => {
     ws.open();
     ws.emitRaw("pong");
     ws.emitRaw("garbage");
-    ws.emit({ type: "post", seq: 1, slot_id: "a", created_at: 10 });
-    expect((await first).value).toMatchObject({ type: "post", seq: 1, slot_id: "a", rev: 1, deleted: 0 });
+    ws.emit({ type: "post", seq: 1, post_id: "a", created_at: 10 });
+    expect((await first).value).toMatchObject({ type: "post", seq: 1, post_id: "a", rev: 1, deleted: 0 });
 
-    ws.emit({ type: "post", seq: 2, slot_id: "a", created_at: 10, size: 0, rev: 1, pinned: 0, deleted: 1 });
-    expect((await gen.next()).value).toMatchObject({ type: "post", seq: 2, slot_id: "a", deleted: 1 });
+    ws.emit({ type: "post", seq: 2, post_id: "a", created_at: 10, size: 0, rev: 1, pinned: 0, deleted: 1 });
+    expect((await gen.next()).value).toMatchObject({ type: "post", seq: 2, post_id: "a", deleted: 1 });
 
     ac.abort();
     await gen.return(undefined);
@@ -143,7 +143,7 @@ describe("FeedClient.watch", () => {
     const ws1 = FakeWebSocket.last();
     expect(ws1.url.startsWith("ws://localhost:8787/")).toBe(true);
     ws1.open();
-    ws1.emit({ type: "post", seq: 5, slot_id: "a", created_at: 10 });
+    ws1.emit({ type: "post", seq: 5, post_id: "a", created_at: 10 });
     expect((await first).value).toMatchObject({ seq: 5 });
     since = 5;
 
@@ -160,7 +160,7 @@ describe("FeedClient.watch", () => {
     expect(ws2.url.split("auth=")[1]).not.toBe(ws1.url.split("auth=")[1]);
 
     ws2.open();
-    ws2.emit({ type: "post", seq: 6, slot_id: "b", created_at: 11 });
+    ws2.emit({ type: "post", seq: 6, post_id: "b", created_at: 11 });
     expect((await second).value).toMatchObject({ seq: 6 });
 
     ac.abort();

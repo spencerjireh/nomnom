@@ -1,46 +1,30 @@
-// Per-feed request authentication for /feeds/:id/* endpoints.
+// Feed auth: `Authorization: NMNM-FEEDKEY-SHA256 <ts>:<mac>`, signed with the
+// feed's auth key.
 //
-// Authorization: NMNM-FEEDKEY-SHA256 <unix_ts>:<hex_mac>
-//   mac = HMAC-SHA256(auth_key, method + "\n" + path + "\n" + unix_ts)
+// The auth key is derived on the client from the channel password (scrypt,
+// then HKDF) and registered with the relay when the feed is created. It lets
+// the relay tell members from strangers; it cannot decrypt anything, because
+// the encryption key is a separate HKDF output the relay never sees.
 //
-// `auth_key` is 32 bytes the client derives from the channel password
-// (scrypt, then HKDF with its own info string) and registers at mint. The
-// relay stores it and nothing else: the encryption key is a sibling HKDF
-// output the relay never sees, so holding `auth_key` lets the relay check who
-// may talk to a feed without being able to read it.
-//
-// An unknown feed and a wrong MAC are deliberately indistinguishable (same
-// status, same body, same work), because the feed id is itself derived from
-// the password: telling them apart would turn the relay into a password
-// oracle. Envelope problems (missing header, malformed, clock skew) are
-// decided before any key is looked up and reveal nothing, so they keep their
-// own reasons.
+// A browser cannot set headers on a WebSocket, so the `/ws` route alone also
+// accepts the same `<ts>:<mac>` as an `auth` query parameter (which is left
+// out of the signed query, see `canonicalQuery`).
 
 import {
-  constantTimeEqualHex,
+  declaredBodyHash,
   hexToBytes,
-  hmacSha256Hex,
   parseSignedAuth,
-  type AuthResult,
+  verifySigned,
+  type Envelope,
 } from "./crypto-util";
-
-export type { AuthResult } from "./crypto-util";
 
 const AUTH_PREFIX = "NMNM-FEEDKEY-SHA256 ";
 // Stand-in key for unknown feeds, so the miss path does the same HMAC work.
 const DUMMY_KEY = new Uint8Array(32);
 
-export type FeedAuthEnvelope =
-  | { ok: true; tsStr: string; macHex: string }
-  | Extract<AuthResult, { ok: false }>;
-
-// Parse the `<ts>:<mac>` envelope from the Authorization header, or from the
-// `?auth=` query param (a browser WebSocket cannot set headers). The MAC signs
-// the bare pathname, so carrying it in the query does not change what is
-// signed.
-export function parseFeedAuth(req: Request, url: URL): FeedAuthEnvelope {
+export function parseFeedAuth(req: Request, url: URL, allowQuery: boolean): Envelope {
   let header = req.headers.get("Authorization") ?? "";
-  if (!header.startsWith(AUTH_PREFIX)) {
+  if (!header.startsWith(AUTH_PREFIX) && allowQuery) {
     const q = url.searchParams.get("auth");
     if (q) header = AUTH_PREFIX + q;
   }
@@ -50,18 +34,16 @@ export function parseFeedAuth(req: Request, url: URL): FeedAuthEnvelope {
   });
 }
 
-// True iff the envelope's MAC verifies under the feed's stored auth key.
-// `authKeyHex` is null for a feed that does not exist; the answer is then
-// always false, after the same amount of work.
+// True iff the request is signed with the feed's auth key. `authKeyHex` is
+// null for a feed that does not exist; the answer is then always false, after
+// the same amount of work. A malformed body-hash header also verifies false.
 export async function verifyFeedMac(
   req: Request,
   url: URL,
-  env: { tsStr: string; macHex: string },
+  envelope: { tsStr: string; macHex: string },
   authKeyHex: string | null,
 ): Promise<boolean> {
   const key = authKeyHex === null ? DUMMY_KEY : hexToBytes(authKeyHex);
-  const msg = `${req.method}\n${url.pathname}\n${env.tsStr}`;
-  const expected = await hmacSha256Hex(key, msg);
-  const match = constantTimeEqualHex(expected, env.macHex);
-  return authKeyHex !== null && match;
+  const match = await verifySigned(req, url, envelope, key, declaredBodyHash(req) ?? "");
+  return authKeyHex !== null && match && declaredBodyHash(req) !== null;
 }

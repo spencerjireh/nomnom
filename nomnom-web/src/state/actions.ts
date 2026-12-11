@@ -194,7 +194,7 @@ export async function deletePost(sid: string): Promise<void> {
   try {
     const { identity, feed } = current();
     const ctx = feedContext(feed, identity);
-    await ctx.client.deleteSlot(feed.feed_id, ctx.authKey, sid);
+    await ctx.client.deletePost(feed.feed_id, ctx.authKey, sid);
     await applyChanges(feed.feed_id, { remove: [sid] });
   } catch (e) {
     throw new Error(friendlyRelayMessage(e));

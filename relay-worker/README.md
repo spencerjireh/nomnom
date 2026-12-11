@@ -2,7 +2,7 @@
 
 A Cloudflare Worker that brokers encrypted file transfers for [nomnom](../README.md).
 
-The Worker is a blind board. Each feed is one **SQLite-backed Durable Object** holding the key its requests are signed with, one row per post, the member roster, and the live connections. Posts are kept until deleted, and can be edited and pinned; every such change stamps the post's row with the next value of a feed-wide change counter (`seq`), so a device that remembers the last `seq` it saw can ask for exactly what changed since. Ciphertext lives in **R2** (post bodies under `feeds/<id>/slots/<slot_id>`, attachments under `feeds/<id>/blobs/<slot_id>/<blob_id>`); nothing ever lists the bucket. The CLI long-polls the rows; the browser client holds a hibernatable **WebSocket** that the object pushes `post` / `member` frames over. All cryptography (identity keys, feed keys, AEAD ciphertext) happens client-side; the Worker only sees ciphertext and opaque ids. A second, tiny Durable Object class (`AuthLimiter`, one per client address) throttles failed channel lookups.
+The Worker is a blind board. Each feed is one **SQLite-backed Durable Object** holding the key its requests are signed with, one row per post, the member roster, and the live connections. Posts are kept until deleted, and can be edited and pinned; every such change stamps the post's row with the next value of a feed-wide change counter (`seq`), so a device that remembers the last `seq` it saw can ask for exactly what changed since. Ciphertext lives in **R2** (post bodies under `feeds/<id>/posts/<post_id>`, attachments under `feeds/<id>/blobs/<post_id>/<blob_id>`). The CLI long-polls the rows; the browser client holds a hibernatable **WebSocket** that the object pushes `post` / `member` frames over. All cryptography (identity keys, feed keys, AEAD ciphertext) happens client-side; the Worker only sees ciphertext and opaque ids. A second, tiny Durable Object class (`AuthLimiter`, one per client address) throttles failed channel lookups.
 
 ## Prerequisites
 
@@ -83,92 +83,131 @@ If you want to give another device permission to create channels on the same rel
 
 ## Endpoints
 
-Two auth schemes:
+### Signing
 
-- **Relay HMAC** (per-deployment secret) gates `GET /auth` and `POST /feeds`:
+Every request except `/health` is signed. There are two keys and one signature format:
 
-  ```
-  Authorization: NMNM-HMAC-SHA256 <unix_ts>:<hex_mac>
-     mac = HMAC-SHA256(NOMNOM_HMAC_SECRET, method + "\n" + path + "\n" + unix_ts)
-  ```
+```
+Authorization: <scheme> <unix_ts>:<hex_mac>
+X-Nomnom-Sha256: <hex sha256 of the body>          (only when there is a body)
 
-- **Auth-key signature** (the key registered when the feed was created) gates `/feeds/:id/*`:
+mac = HMAC-SHA256(key, method \n path \n query \n unix_ts \n body_hash)
+```
 
-  ```
-  Authorization: NMNM-FEEDKEY-SHA256 <unix_ts>:<hex_mac>
-     mac = HMAC-SHA256(auth_key, method + "\n" + path + "\n" + unix_ts)
-  ```
+- `query` is every query parameter except `auth`, as `k=v` pairs sorted by key, joined with `&` (empty when there are none).
+- `body_hash` is the value of `X-Nomnom-Sha256`, or empty for a request without a body. The relay checks the body against it: JSON bodies in the Worker, uploads by R2 as it stores them. A mismatch is `400 body-hash-mismatch` and nothing is kept.
+- `unix_ts` must be within 300 seconds of the relay's clock (`401 clock-skew` otherwise).
 
-  `auth_key` and `feed_id` both come from the channel password, client-side (see the root README's Crypto section). The Worker stores `auth_key` and checks against it; it is not the encryption key and cannot be turned into it.
+Because the signature covers the method, path, query, time and body, a captured request cannot be replayed against another route, with another cursor, or with different content.
 
-Either way, `unix_ts` must be within ±300 seconds of the Worker's clock. The `/feeds/:id/ws` endpoint also accepts the auth-key signature as an `?auth=<ts>:<mac>` query parameter (a browser WebSocket can't set headers); the signed message is unchanged — the MAC still covers the bare pathname.
+| Scheme | Key | Used for |
+| --- | --- | --- |
+| `NMNM-HMAC-SHA256` | the relay secret (`NOMNOM_HMAC_SECRET`) | `GET /auth`, `POST /feeds` |
+| `NMNM-FEEDKEY-SHA256` | the channel's auth key, registered when it was created | everything under `/feeds/:id/` |
 
-A request for a feed that does not exist and a request with a wrong MAC get the same answer, `401 {"error":"unauthorized"}`, because each is a guess at a channel password. Those failures are counted per client address (`CF-Connecting-IP`; IPv6 by /64): more than `AUTH_FAIL_LIMIT` (10) within `AUTH_FAIL_WINDOW_SEC` (600) blocks the address for `AUTH_BLOCK_SEC` (900), during which every feed request from it gets `429 {"error":"rate-limited"}` with `Retry-After`, a correct one included. An address already talking to a feed successfully keeps working. Malformed envelopes (`missing-feed-mac`, `bad-feed-mac`, `clock-skew`) are not counted. All three numbers are `[vars]` in `wrangler.toml`. Clients stop on the 401 and wait on the 429.
+`auth_key` and `feed_id` both come from the channel password, client-side. The relay stores `auth_key` and checks against it; it is not the encryption key and cannot be turned into it.
+
+A browser WebSocket cannot set headers, so `/feeds/:id/ws` (and only that route) also accepts the signature as `?auth=<ts>:<mac>`. The signed message is the same, so it covers `since`.
+
+### Throttling
+
+A request for a feed that does not exist and a request with a wrong MAC get the same answer, `401 {"error":"unauthorized"}`, because each is a guess at a channel password. Failures are counted per client address (`CF-Connecting-IP`; IPv6 by /64): more than `AUTH_FAIL_LIMIT` (10) within `AUTH_FAIL_WINDOW_SEC` (600) blocks the address for `AUTH_BLOCK_SEC` (900). A blocked address gets `429 {"error":"rate-limited"}` with `Retry-After` on every signed route, a correct request included, and is turned away before any other work is done. Wrong relay secrets and attempts to create a feed that already exists count too. Malformed envelopes (`missing-feed-mac`, `bad-feed-mac`, `clock-skew`) do not. An address already talking to a feed successfully keeps working. All three numbers are `[vars]` in `wrangler.toml`.
+
+### Routes
 
 | Method | Path | Auth | Notes |
-|---|---|---|---|
-| `GET` | `/health` | none | `200 "ok"` |
-| `GET` | `/auth` | relay HMAC | `204` if the signature verifies. Lets a client check a pasted secret without minting. |
-| `POST` | `/feeds` | relay HMAC | Body: `{feed_id, auth_key, member_card}` (`feed_id` 22 url-safe chars, `auth_key` 64 hex). Returns `{feed_id, created_at}`. 409 `feed-exists` if the id is taken. |
-| `GET` | `/feeds/:id/meta` | feed-key | `{created_at, last_used_at, used, quota}`; the last two are bytes stored and the cap (see [Storage limit](#storage-limit)). |
-| `DELETE` | `/feeds/:id` | feed-key | Closes the feed: rows, bodies, sockets. |
-| `PUT` | `/feeds/:id/members/:mid` | feed-key | Publish a member card (`identity_pubkey`, `name`). Re-PUT to rename. 409 `feed-full` past 64 members. |
-| `DELETE` | `/feeds/:id/members/:mid` | feed-key | Leave (deletes the card). |
-| `GET` | `/feeds/:id/members?wait=&since=` | feed-key | `{members, fresh}`; long-polls up to `wait` ms until a card newer than `since` (a `joined_at` timestamp) appears. |
-| `PUT` | `/feeds/:id/slots/:slot_id` | feed-key | Create a post. Streams through the object into R2, then adds its row. 409 `slot-occupied` if the id was ever used (a deleted post's id is not reusable). 507 `quota-exceeded` if the feed is full. |
-| `PUT` | `/feeds/:id/slots/:slot_id/rev/:n` | feed-key | Edit: replace the post's body. `n` must be the current revision + 1, else 409 `rev-conflict` (another device edited first). 404 if the post is missing or deleted. The previous revision's body is removed. |
-| `GET` | `/feeds/:id/slots/:slot_id[/rev/:n]` | feed-key | Read a body straight from R2. The bare path is revision 1. 404 if never posted, deleted, or that revision has been replaced. |
-| `DELETE` | `/feeds/:id/slots/:slot_id` | feed-key | Delete a post for everyone: its body and attachments go, its row stays as a tombstone (`deleted: 1`, `size: 0`) so other devices learn of it. 404 if absent or already deleted. |
-| `PUT` / `DELETE` | `/feeds/:id/slots/:slot_id/pin` | feed-key | Pin / unpin. Setting the state a post already has is a 204 that changes nothing. 404 if the post is missing or deleted. |
-| `PUT` | `/feeds/:id/slots/:slot_id/blobs/:blob_id` | feed-key | Upload one attachment for a post. Clients upload attachments first, then the post that names them. 409 `blob-exists`, 404 if the slot is a tombstone, 507 `quota-exceeded`. |
-| `GET` | `/feeds/:id/slots/:slot_id/blobs/:blob_id` | feed-key | Read an attachment straight from R2. 404 if absent (its post was deleted). |
-| `GET` | `/feeds/:id/slots?since=&wait=&limit=` | feed-key | `{slots: [row…], more}`: every row with `seq > since`, ascending, tombstones included. `limit` defaults to 500 (max 1000); `more: true` means ask again from the last `seq` returned. Long-polls up to `wait` ms (max 30 s) when empty. |
-| `GET` | `/feeds/:id/ws?since=&auth=` | feed-key | WebSocket. On connect, replays a `post` frame for every row with `seq > since`, then pushes changes live. Send `"ping"`; the edge answers `"pong"` without waking the object. |
+| --- | --- | --- | --- |
+| `GET` | `/health` | none | `{ok, version, schema}`. `version` is the `VERSION` var set at deploy. |
+| `GET` | `/auth` | relay secret | `204` if the signature verifies. Lets a client check a secret without creating anything. |
+| `POST` | `/feeds` | relay secret | Body `{feed_id, auth_key, member_card}` (`feed_id` 22 url-safe chars, `auth_key` 64 hex). `201 {feed_id, created_at}`; `409 feed-exists` if the id is taken. |
+| `GET` | `/feeds/:id/meta` | feed key | `{created_at, last_used_at, used, quota}`; the last two are bytes stored and the cap. |
+| `DELETE` | `/feeds/:id` | feed key | Deletes the channel: rows, bodies, sockets. Final as soon as it returns `204`, even if R2 is slow to catch up (see [Storage](#storage)). |
+| `PUT` | `/feeds/:id/members/:mid` | feed key | Publish a member card (`member_id`, `identity_pubkey`, `name`). PUT again to rename; the join time is kept. `409 feed-full` past 64 members. |
+| `DELETE` | `/feeds/:id/members/:mid` | feed key | Remove a device's card. |
+| `GET` | `/feeds/:id/members?since=&wait=` | feed key | `{members, cursor}`. `cursor` moves on every join, rename and leave; pass it back as `since` with `wait` (ms, max 30 s) to park until the roster changes. |
+| `PUT` | `/feeds/:id/posts/:pid` | feed key | Create a post. `409 post-exists` if the id was ever used (a deleted post's id is not reusable); `507 quota-exceeded` if the feed is full. |
+| `PUT` | `/feeds/:id/posts/:pid/rev/:n` | feed key | Edit: replace the body. `n` must be the current revision + 1, else `409 rev-conflict`. `404` if the post is missing or deleted. |
+| `GET` | `/feeds/:id/posts/:pid[/rev/:n]` | feed key | Read a body. The bare path is revision 1. `404` if never posted, deleted, or that revision has been replaced. |
+| `DELETE` | `/feeds/:id/posts/:pid` | feed key | Delete for everyone: body and attachments go, the row stays as a tombstone (`deleted: 1`) so other devices learn of it. |
+| `PUT` / `DELETE` | `/feeds/:id/posts/:pid/pin` | feed key | Pin / unpin. Setting the state a post already has changes nothing. |
+| `PUT` | `/feeds/:id/posts/:pid/blobs/:bid` | feed key | Upload one attachment. Clients upload attachments first, then the post that names them. `409 blob-exists`, `404` if the post is a tombstone, `507 quota-exceeded`. |
+| `GET` | `/feeds/:id/posts/:pid/blobs/:bid` | feed key | Read an attachment. `404` if absent (its post was deleted). |
+| `GET` | `/feeds/:id/posts?since=&wait=&limit=` | feed key | `{posts: [row...], more}`: every row with `seq > since`, ascending, tombstones included. `limit` defaults to 500 (max 1000); `more: true` means ask again from the last `seq`. Long-polls up to `wait` ms (max 30 s) when empty. |
+| `GET` | `/feeds/:id/ws?since=&auth=` | feed key | WebSocket. Replays a `post` frame for every row with `seq > since`, then pushes changes live. Send `"ping"`; the edge answers `"pong"` without waking the object. |
 
 A row, in the list and in `post` frames, is the post's current state:
 
 ```
-{"seq":12,"slot_id":"…","created_at":1758400000,"size":412,"rev":1,"pinned":0,"deleted":0}
+{"seq":12,"post_id":"...","created_at":1758400000,"size":412,"rev":1,"pinned":0,"deleted":0}
 ```
 
-`seq` is not a post number. It is the feed's change counter at the moment this row last changed: creating, editing, pinning, unpinning and deleting a post each take the next value and move the row to the end of the list. So one post has one row, and a device that stores the highest `seq` it has processed never misses a change and never needs the whole list twice. `created_at` never changes.
-
-Mutation parameters (the revision, the pin, the blob id) are in the path, not the query or the body, because the request signature covers the method, the path and the time, and nothing else.
+`seq` is not a post number. It is the feed's change counter at the moment this row last changed: creating, editing, pinning, unpinning and deleting a post each take the next value. So one post has one row, and a device that stores the highest `seq` it has processed never misses a change and never needs the whole list twice. `created_at` never changes.
 
 Frames on the socket are JSON text:
 
 ```
-{"type":"post","seq":12,"slot_id":"…","created_at":1758400000,"size":412,"rev":1,"pinned":0,"deleted":0}
-{"type":"member","action":"join"|"leave","member":{"member_id":"…","identity_pubkey":"…","name":"…","joined_at":…}}
+{"type":"post","seq":12,"post_id":"...","created_at":1758400000,"size":412,"rev":1,"pinned":0,"deleted":0}
+{"type":"member","action":"join"|"leave","cursor":7,"member":{"member_id":"...","identity_pubkey":"...","name":"...","joined_at":...}}
 ```
 
-A deleted post arrives as a `post` frame with `deleted: 1`.
+A deleted post arrives as a `post` frame with `deleted: 1`. A deleted feed closes its sockets with code `1000 "feed-deleted"`; a reconnect then gets 401.
 
-A feed that is closed (`DELETE /feeds/:id`) closes its sockets with code `1000 "feed-deleted"`; a reconnect then gets 401.
+Ids: `feed_id` is exactly 22 characters of `[A-Za-z0-9_-]`; `member_id` 8 to 64; `post_id` 1 to 128; `blob_id` 1 to 64. An upload may be at most 100 MB (Cloudflare's own limit on the Free and Pro plans) and must carry `Content-Length`; a JSON body at most 64 KiB.
 
-`feed_id` matches `[A-Za-z0-9_-]{8,32}` on the wire (new feeds are always 22 chars); `member_id` matches `[A-Za-z0-9_-]{8,64}`; `slot_id` matches `[A-Za-z0-9_-]{1,128}`; `blob_id` matches `[A-Za-z0-9_-]{1,64}`. Bodies are capped at 256 MB (`411` without a `Content-Length`).
+### Errors
 
-The HMAC and auth-key signatures authenticate clients to the Worker; they do not vouch for posted bodies. Body integrity + sender authenticity come from nomnom's AEAD wrapper + Ed25519 signature inside the post — the receiver's decrypt fails on tampering and the signature catches one device posting in another's name.
+Every error is JSON, `{"error": "<reason>"}`, with CORS headers so a browser can read it.
 
-## Retention
+| Status | Reasons | What a client should do |
+| --- | --- | --- |
+| 400 | `bad-...`, `missing-body-hash`, `body-hash-mismatch` | Fix the request; retrying as is will not help. |
+| 401 | `unauthorized`, `clock-skew`, `missing-...-mac`, `bad-...-mac` | Stop. `unauthorized` counts toward the throttle. |
+| 404 | `not-found` | The post or attachment is not there. |
+| 409 | `post-exists`, `blob-exists`, `rev-conflict`, `feed-exists`, `feed-full`, `post-busy` | `post-exists` after a retried upload means the first attempt landed. `rev-conflict`: re-read, then edit again. `post-busy`: retry shortly. |
+| 413 / 411 | `payload-too-large`, `length-required` | Send less, or send `Content-Length`. |
+| 429 | `rate-limited` | Wait for `Retry-After` seconds. |
+| 502 / 503 | `feed-unavailable`, `storage-unavailable`, `feed-purging`, `relay-outdated` | Retry with backoff. `relay-outdated` means the deployed relay is older than the data it holds: redeploy. |
+| 507 | `quota-exceeded` | Delete posts to make room. |
+| 500 | `internal-error` | A bug; the relay logged it. |
 
-Nothing expires. A post stays until a device deletes it (`DELETE /feeds/:id/slots/:slot_id`), and a feed stays until it is closed (`DELETE /feeds/:id`). There is no bucket lifecycle rule; do not add one (it would delete bodies out from under live rows).
+The signatures authenticate clients to the relay and protect requests in transit. What a post says and who wrote it are protected separately, by the encryption and Ed25519 signature inside each post, which the relay cannot read or forge.
 
-The one thing the object cleans up by itself is an attachment whose post never arrived (an upload that died halfway): a daily alarm removes attachments older than 24 hours that no live post's slot accounts for.
+## Storage
+
+Nothing expires. A post stays until a device deletes it, and a feed stays until it is deleted. There is no bucket lifecycle rule; do not add one (it would delete bodies out from under live rows).
+
+The feed object keeps R2 and its own index in step with two rules:
+
+- **Coming in:** the bytes are stored in R2 first, then the row is written. If the relay dies in between, the object has no row, is never served, and is overwritten when the client retries the same upload.
+- **Going out:** the row is removed (or tombstoned) first, and the R2 key is written to a `gc` table in the same transaction. The object is deleted right away; if that fails, the key stays queued and an alarm retries until R2 confirms.
+
+So a failure can leave an unreachable object behind for a while, but never a row that points at nothing, and never a post that cannot be re-sent.
+
+A daily alarm does the housekeeping: it drains the queue, removes attachments older than a day whose post never arrived, and lists the feed's own R2 prefix to delete anything older than a day that no row accounts for. Deleting a feed sets a `purging` mark first, so a half-finished delete is completed by the alarm instead of leaving a feed that half exists.
 
 Tombstone rows are kept for good. They are a few dozen bytes each, and a device that has been offline for a year still needs them to know what to remove.
 
-## Storage limit
+### Storage limit
 
-Each feed may hold `FEED_QUOTA_BYTES` of ciphertext, post bodies and attachments together (default 5 GiB; a `[vars]` entry in `wrangler.toml`). An upload that would pass it is refused with `507 {"error":"quota-exceeded"}` before any byte is stored: the object counts what is stored plus what is in flight, so parallel uploads cannot slip past together. Deleting posts frees their space at once. `GET /feeds/:id/meta` reports `used` and `quota`.
+Each feed may hold `FEED_QUOTA_BYTES` of ciphertext, post bodies and attachments together (default 5 GiB; a `[vars]` entry in `wrangler.toml`). An upload that would pass it is refused with `507 quota-exceeded` before any byte is stored: the object counts what is stored plus what is in flight, so parallel uploads cannot slip past together. Deleting posts frees their space at once. `GET /feeds/:id/meta` reports `used` and `quota`.
 
 The cap is per feed, and a relay normally has one. It exists so that a runaway script, or someone who has learned the password, cannot fill your R2 bucket.
 
+## Logs
+
+`[observability]` is on in `wrangler.toml`, so the relay's logs are kept in the Cloudflare dashboard (Workers, the relay, Logs) and stream live with:
+
+```sh
+npx wrangler tail
+```
+
+The relay writes one JSON line per event worth knowing about: a failed or blocked sign-in (`auth-fail`, `auth-blocked`), a storage fault (`r2-put-failed`, `gc-deferred`, `purge-deferred`), a housekeeping run that found stray objects (`sweep-found`), a feed created or deleted (`feed-created`, `feed-deleted`), and any unexpected error with its route (`unhandled`). Lines carry the first six characters of the feed id, never a key, a body or a full address.
+
 ## Upgrading a deployed relay
 
-The feed object migrates its own tables the first time it wakes after a deploy; there is no step to run. Rows from before the upgrade keep their `seq`, get `rev 1`, and are neither pinned nor deleted.
+The relay's storage has a schema number, reported by `/health`. This version is schema 3 and does not read older feeds: a feed created by an earlier relay answers 401 as if it did not exist, and its storage is wiped when a channel with the same password is created again. Export anything you want to keep before you deploy, then run `nomnom init` again afterwards. Objects the old feed left in R2 are removed by the new feed's daily sweep.
 
-What does not carry over is the post format. Clients older than this version wrote a different header, and current clients skip posts they cannot open. If the channel holds posts from before the upgrade, they stay on the relay, invisible to current clients but still counted against the storage limit. No client command removes them. For a channel that only ever held test posts this does not matter; otherwise wipe the bucket as in [Upgrading from the URL-token relay](#upgrading-from-the-url-token-relay) and create the channel again.
+If the relay is ever rolled back to a version older than the data it holds, feeds refuse every request with `503 relay-outdated` instead of guessing at a newer layout.
 
 ## Rotating the relay HMAC
 
@@ -212,10 +251,10 @@ Sender authentication inside feeds is handled by nomnom's Ed25519 signatures, in
 ## Local development
 
 ```sh
-echo 'NOMNOM_HMAC_SECRET=dev-secret' > .dev.vars
+cp .dev.vars.example .dev.vars
 npx wrangler dev
 # serves at http://localhost:8787
-# you can hit /health without auth; everything else needs a signature
+# /health needs no auth; everything else needs a signature
 ```
 
 Point a CLI at it with `nomnom init --allow-private` (relay URL `http://localhost:8787`, secret `dev-secret`) and join from a second config dir with `nomnom join --relay http://localhost:8787 --allow-private`. Off Cloudflare's edge there is no `CF-Connecting-IP`, so every local client shares one limiter bucket.

@@ -10,7 +10,7 @@ import { MemoryPostStore, type PostChanges } from "../src/state/postStore";
 import { RelayError } from "../src/relay/errors";
 import { WS_RECONNECT_MIN_MS } from "../src/config";
 import type { FeedContext } from "../src/orchestration/feed-actions";
-import type { FeedClient, FeedFrame, SlotMeta } from "../src/relay/feed-client";
+import type { FeedClient, FeedFrame, PostRow } from "../src/relay/feed-client";
 import type { Post } from "../src/crypto/feeds";
 import type { Feed, FeedPost, Member } from "../src/types";
 
@@ -41,19 +41,19 @@ function makeFeed(): Feed {
   };
 }
 
-const row = (seq: number, slot_id: string, over: Partial<SlotMeta> = {}): SlotMeta => ({
-  seq, slot_id, created_at: 100, size: 10, rev: 1, pinned: 0, deleted: 0, ...over,
+const row = (seq: number, post_id: string, over: Partial<PostRow> = {}): PostRow => ({
+  seq, post_id, created_at: 100, size: 10, rev: 1, pinned: 0, deleted: 0, ...over,
 });
-const frame = (seq: number, slot_id: string, over: Partial<SlotMeta> = {}): FeedFrame => ({
-  type: "post", ...row(seq, slot_id, over),
+const frame = (seq: number, post_id: string, over: Partial<PostRow> = {}): FeedFrame => ({
+  type: "post", ...row(seq, post_id, over),
 });
 
 /** What the fake crypto worker "opens": by default a post from bob whose text
- * names its slot and revision; `bySlot` overrides per slot, `null` = unreadable. */
-function posts(bySlot: Record<string, Partial<Post> | null> = {}) {
+ * names its slot and revision; `byPost` overrides per slot, `null` = unreadable. */
+function posts(byPost: Record<string, Partial<Post> | null> = {}) {
   feedOpen.mockImplementation(async (req) => {
-    const sid = req.expectSlotId!;
-    const over = bySlot[sid];
+    const sid = req.expectPostId!;
+    const over = byPost[sid];
     if (over === null) throw new Error("feed post authentication failed");
     const rev = req.expectRev ?? 1;
     return {
@@ -116,22 +116,22 @@ interface Harness {
   source: ReturnType<typeof makeFrameSource>;
   store: MemoryPostStore;
   steps: PostChanges[];
-  getSlot: ReturnType<typeof vi.fn>;
-  listSlots: ReturnType<typeof vi.fn>;
+  getPostBody: ReturnType<typeof vi.fn>;
+  listPosts: ReturnType<typeof vi.fn>;
   listMembers: ReturnType<typeof vi.fn>;
   onRoster: ReturnType<typeof vi.fn>;
   pinPeer: ReturnType<typeof vi.fn>;
-  /** The posts as the device now holds them, by slot id. */
+  /** The posts as the device now holds them, by id. */
   held: () => Promise<Record<string, FeedPost>>;
   cursor: () => Promise<number>;
   stop: () => Promise<void>;
 }
 
 async function start(opts: {
-  backlog?: SlotMeta[] | Error;
+  backlog?: PostRow[] | Error;
   cached?: FeedPost[];
   cursor?: number;
-  getSlot?: (sid: string, rev: number) => Promise<ArrayBuffer | null>;
+  getPostBody?: (sid: string, rev: number) => Promise<ArrayBuffer | null>;
 } = {}): Promise<Harness> {
   vi.useFakeTimers();
   const feed = makeFeed();
@@ -143,13 +143,13 @@ async function start(opts: {
   const steps: PostChanges[] = [];
 
   const listMembers = vi.fn(() => Promise.resolve<Member[]>(feed.members_cache));
-  const listSlots = vi.fn(() =>
+  const listPosts = vi.fn(() =>
     opts.backlog instanceof Error ? Promise.reject(opts.backlog) : Promise.resolve(opts.backlog ?? []),
   );
-  const getSlot = vi.fn((_f: string, _k: Uint8Array, sid: string, o: { rev?: number }) =>
-    (opts.getSlot ?? (() => Promise.resolve(new ArrayBuffer(8))))(sid, o.rev ?? 1),
+  const getPostBody = vi.fn((_f: string, _k: Uint8Array, sid: string, o: { rev?: number }) =>
+    (opts.getPostBody ?? (() => Promise.resolve(new ArrayBuffer(8))))(sid, o.rev ?? 1),
   );
-  const client = { listMembers, listSlots, getSlot, watch: source.watch.bind(source) };
+  const client = { listMembers, listPosts, getPostBody, watch: source.watch.bind(source) };
   const ctx: FeedContext = {
     feed,
     identity: { name: "me", device_id: "dev", sig_priv: "00", sig_pub: SELF_PUB },
@@ -180,7 +180,7 @@ async function start(opts: {
   done.catch(() => {}); // tests that expect a rejection await it themselves
   await vi.advanceTimersByTimeAsync(0);
   return {
-    ac, done, source, store, steps, getSlot, listSlots, listMembers, onRoster, pinPeer,
+    ac, done, source, store, steps, getPostBody, listPosts, listMembers, onRoster, pinPeer,
     held: async () => Object.fromEntries((await store.load(FEED_ID)).posts.map((p) => [p.sid, p])),
     cursor: async () => (await store.load(FEED_ID)).cursor,
     stop: async () => {
@@ -203,7 +203,7 @@ describe("runSync: catching up", () => {
     posts({ s2: { smid: "me-member-id", sik: SELF_PUB, text: "mine" } });
     const h = await start({ backlog: [row(1, "s1"), row(2, "s2", { pinned: 1 }), row(5, "s3", { rev: 3 })] });
 
-    expect(h.listSlots).toHaveBeenCalledWith(FEED_ID, expect.anything(), expect.objectContaining({ since: 0 }));
+    expect(h.listPosts).toHaveBeenCalledWith(FEED_ID, expect.anything(), expect.objectContaining({ since: 0 }));
     expect(h.steps).toHaveLength(1);
     const held = await h.held();
     expect(Object.keys(held).sort()).toEqual(["s1", "s2", "s3"]);
@@ -211,8 +211,8 @@ describe("runSync: catching up", () => {
     expect(held.s2).toMatchObject({ senderName: "me", text: "mine", pinned: true });
     // An edited post is fetched, and must open, at its current revision.
     expect(held.s3).toMatchObject({ rev: 3, seq: 5, text: "s3 r3" });
-    expect(h.getSlot).toHaveBeenCalledWith(FEED_ID, expect.anything(), "s3", expect.objectContaining({ rev: 3 }));
-    expect(feedOpen).toHaveBeenCalledWith(expect.objectContaining({ expectSlotId: "s3", expectRev: 3 }));
+    expect(h.getPostBody).toHaveBeenCalledWith(FEED_ID, expect.anything(), "s3", expect.objectContaining({ rev: 3 }));
+    expect(feedOpen).toHaveBeenCalledWith(expect.objectContaining({ expectPostId: "s3", expectRev: 3 }));
     expect(await h.cursor()).toBe(5);
     expect(h.source.opens).toEqual([5]);
     await h.stop();
@@ -225,8 +225,8 @@ describe("runSync: catching up", () => {
     };
     posts();
     const h = await start({ cached: [cached], cursor: 7, backlog: [] });
-    expect(h.listSlots).toHaveBeenCalledWith(FEED_ID, expect.anything(), expect.objectContaining({ since: 7 }));
-    expect(h.getSlot).not.toHaveBeenCalled();
+    expect(h.listPosts).toHaveBeenCalledWith(FEED_ID, expect.anything(), expect.objectContaining({ since: 7 }));
+    expect(h.getPostBody).not.toHaveBeenCalled();
     expect(h.steps).toEqual([]);
     expect(h.source.opens).toEqual([7]);
     await h.stop();
@@ -239,7 +239,7 @@ describe("runSync: catching up", () => {
     };
     posts();
     const h = await start({ cached: [cached], cursor: 2, backlog: [row(9, "gone", { deleted: 1, size: 0 })] });
-    expect(h.getSlot).not.toHaveBeenCalled();
+    expect(h.getPostBody).not.toHaveBeenCalled();
     expect(await h.held()).toEqual({});
     expect(await h.cursor()).toBe(9);
     await h.stop();
@@ -252,7 +252,7 @@ describe("runSync: catching up", () => {
     };
     posts();
     const h = await start({ cached: [cached], cursor: 3, backlog: [row(4, "s1", { rev: 2, pinned: 1 })] });
-    expect(h.getSlot).not.toHaveBeenCalled();
+    expect(h.getPostBody).not.toHaveBeenCalled();
     expect((await h.held()).s1).toEqual({ ...cached, pinned: true, seq: 4 });
     await h.stop();
   });
@@ -269,7 +269,7 @@ describe("runSync: catching up", () => {
     posts();
     const h = await start({
       backlog: [row(1, "s1"), row(2, "s2"), row(3, "s3")],
-      getSlot: (sid) => (sid === "s2" ? Promise.reject(new Error("offline")) : Promise.resolve(new ArrayBuffer(8))),
+      getPostBody: (sid) => (sid === "s2" ? Promise.reject(new Error("offline")) : Promise.resolve(new ArrayBuffer(8))),
     });
     // s3 downloaded fine but is not applied ahead of s2.
     expect(Object.keys(await h.held())).toEqual(["s1"]);
@@ -290,7 +290,7 @@ describe("runSync: catching up", () => {
 
   it("a post that vanished between list and fetch is skipped, not retried", async () => {
     posts();
-    const h = await start({ backlog: [row(1, "s1")], getSlot: () => Promise.resolve(null) });
+    const h = await start({ backlog: [row(1, "s1")], getPostBody: () => Promise.resolve(null) });
     expect(await h.held()).toEqual({});
     expect(await h.cursor()).toBe(1);
     await h.stop();
@@ -312,7 +312,7 @@ describe("runSync: live", () => {
 
     h.source.push(frame(3, "s1", { rev: 2, pinned: 1 }));
     await tick();
-    expect(h.getSlot).toHaveBeenCalledTimes(2); // the pin needed no download
+    expect(h.getPostBody).toHaveBeenCalledTimes(2); // the pin needed no download
     expect((await h.held()).s1).toMatchObject({ rev: 2, seq: 3, pinned: true });
 
     h.source.push(frame(4, "s1", { rev: 2, deleted: 1, size: 0 }));
@@ -329,7 +329,7 @@ describe("runSync: live", () => {
     h.source.push(frame(2, "older"));
     h.source.push(frame(4, "new"));
     await tick();
-    expect(h.getSlot).toHaveBeenCalledTimes(1);
+    expect(h.getPostBody).toHaveBeenCalledTimes(1);
     expect(Object.keys(await h.held())).toEqual(["new"]);
     await h.stop();
   });
@@ -338,7 +338,7 @@ describe("runSync: live", () => {
     posts();
     let fail = true;
     const h = await start({
-      getSlot: () => (fail ? Promise.reject(new Error("network down")) : Promise.resolve(new ArrayBuffer(8))),
+      getPostBody: () => (fail ? Promise.reject(new Error("network down")) : Promise.resolve(new ArrayBuffer(8))),
     });
     expect(h.source.opens).toEqual([0]);
 
@@ -370,7 +370,7 @@ describe("runSync: live", () => {
     const h = await start({ cached: [mine] });
     h.source.push(frame(6, "mine"));
     await tick();
-    expect(h.getSlot).not.toHaveBeenCalled();
+    expect(h.getPostBody).not.toHaveBeenCalled();
     expect((await h.held()).mine).toEqual({ ...mine, seq: 6 });
     await h.stop();
   });
@@ -421,13 +421,13 @@ describe("runSync: a channel the relay does not know", () => {
     const feed = makeFeed();
     const source = makeFrameSource();
     const listMembers = vi.fn(() => Promise.reject(new RelayError(401, "unauthorized")));
-    const listSlots = vi.fn();
+    const listPosts = vi.fn();
     const ctx: FeedContext = {
       feed,
       identity: { name: "me", device_id: "dev", sig_priv: "00", sig_pub: SELF_PUB },
       authKey: new Uint8Array(32),
       feedKeyHex: "00".repeat(32),
-      client: { listMembers, listSlots, watch: source.watch.bind(source) } as unknown as FeedClient,
+      client: { listMembers, listPosts, watch: source.watch.bind(source) } as unknown as FeedClient,
     };
     await expect(
       runSync({
@@ -441,7 +441,7 @@ describe("runSync: a channel the relay does not know", () => {
         ctx,
       }),
     ).rejects.toMatchObject({ status: 401, reason: "unauthorized" });
-    expect(listSlots).not.toHaveBeenCalled();
+    expect(listPosts).not.toHaveBeenCalled();
     expect(source.opens).toEqual([]);
   });
 

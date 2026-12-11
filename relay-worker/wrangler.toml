@@ -8,11 +8,16 @@ routes = [
   { pattern = "relay.spencerjireh.com", custom_domain = true },
 ]
 
-# R2 holds ciphertext only: post bodies (feeds/<id>/slots/<slot_id>[.r<rev>])
-# and attachment blobs (feeds/<id>/blobs/<slot_id>/<blob_id>). The index that
-# says which bodies exist lives in the per-feed Durable Object below; nothing
-# ever lists the bucket. Do NOT attach a lifecycle rule: posts are kept until
-# deleted, and a bucket rule would delete blobs out from under live rows.
+# Logs: one structured line per fault or lockout (src/http.ts `log`). Read them
+# with `npx wrangler tail` or under Workers > nomnom-relay > Logs.
+[observability]
+enabled = true
+
+# R2 holds ciphertext only: post bodies (feeds/<id>/posts/<post_id>[.r<rev>])
+# and attachment blobs (feeds/<id>/blobs/<post_id>/<blob_id>). The index that
+# says which bodies exist lives in the per-feed Durable Object below. Do NOT
+# attach a lifecycle rule: posts are kept until deleted, and a bucket rule
+# would delete objects out from under live rows.
 # Create with: npx wrangler r2 bucket create nomnom-relay
 [[r2_buckets]]
 binding = "BUCKET"
@@ -20,7 +25,8 @@ bucket_name = "nomnom-relay"
 
 # One SQLite-backed Durable Object per feed (idFromName). It holds the post
 # index (seq cursor), the member roster, in-flight long-poll waiters for the
-# CLI, and hibernatable WebSockets for the web client.
+# CLI, and hibernatable WebSockets for the web client. Its daily alarm also
+# deletes R2 objects the index no longer accounts for (src/feed.ts).
 [[durable_objects.bindings]]
 name = "FEED"
 class_name = "Feed"
@@ -50,7 +56,16 @@ new_sqlite_classes = ["AuthLimiter"]
 # FEED_QUOTA_BYTES caps the ciphertext one feed may hold (post bodies plus
 # attachments). Past it, uploads get 507 until something is deleted. 5 GiB
 # default; R2's free tier is 10 GB across the whole bucket.
+#
+# CORS_ORIGINS lists the browser origins allowed to call the relay, comma
+# separated. For local development add http://localhost:5173 in .dev.vars
+# (see .dev.vars.example), not here.
+#
+# VERSION is reported by /health; the deploy workflow overrides it with the
+# release tag (`wrangler deploy --var VERSION:v2.0.0`).
 [vars]
+CORS_ORIGINS = "https://nomnom.spencerjireh.com"
+VERSION = "dev"
 AUTH_FAIL_LIMIT = "10"
 AUTH_FAIL_WINDOW_SEC = "600"
 AUTH_BLOCK_SEC = "900"
@@ -59,7 +74,7 @@ FEED_QUOTA_BYTES = "5368709120"
 # HMAC secret is set out-of-band. The fastest path is to let `nomnom relay init`
 # generate it for you — it prints the exact `wrangler secret put` and
 # `wrangler deploy` commands. Or generate one yourself, e.g.
-#   python3 -c 'import secrets; print(secrets.token_urlsafe(9))' \
+#   python3 -c 'import secrets; print(secrets.token_urlsafe(32))' \
 #     | npx wrangler secret put NOMNOM_HMAC_SECRET
 #
 # Do not check the secret into this file.

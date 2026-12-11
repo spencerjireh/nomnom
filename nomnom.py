@@ -2232,10 +2232,28 @@ def _feed_subkeys(feed_key: bytes) -> tuple[bytes, bytes]:
     return enc, mac
 
 
-def _feed_request_mac(auth_key: bytes, method: str, path: str, ts: int) -> str:
-    """Compute the per-request signature for /feeds/:id/* endpoints."""
-    msg = f"{method}\n{path}\n{ts}".encode("ascii")
-    return hmac.new(auth_key, msg, hashlib.sha256).hexdigest()
+def _canonical_query(query: str) -> str:
+    """The query string as the relay signs it: every parameter except `auth`,
+    as `k=v` pairs sorted by key then value, joined with `&`."""
+    pairs = [
+        (k, v) for k, v in urllib.parse.parse_qsl(query, keep_blank_values=True) if k != "auth"
+    ]
+    return "&".join(f"{k}={v}" for k, v in sorted(pairs))
+
+
+def _request_mac(key: bytes, method: str, path: str, ts: int, body: bytes | None = None) -> str:
+    """Sign one relay request.
+
+    The MAC covers the method, the path, the query, the timestamp and the
+    SHA-256 of the body (empty for a request without one), so a captured
+    signature cannot be replayed against another route or with other content.
+    `path` may carry a query string. Both auth schemes use this; they differ
+    only in the key (relay secret or the channel's auth key).
+    """
+    bare, _, query = path.partition("?")
+    body_hash = "" if body is None else hashlib.sha256(body).hexdigest()
+    msg = f"{method}\n{bare}\n{_canonical_query(query)}\n{ts}\n{body_hash}".encode()
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
 
 
 # A tag is `#` + a letter + letters/digits/`_`/`-`/`/`, not glued to the end of
@@ -2290,7 +2308,7 @@ def _check_attachment(att) -> dict:
 def _feed_sig_transcript(
     *,
     feed_id: str,
-    slot_id: str,
+    post_id: str,
     sender_member_id: str,
     sender_sig_pub_hex: str,
     posted_at: int,
@@ -2314,7 +2332,7 @@ def _feed_sig_transcript(
     parts = [
         _FEED_SIG_DOMAIN,
         feed_id.encode("ascii"),
-        slot_id.encode("ascii"),
+        post_id.encode("ascii"),
         sender_member_id.encode("ascii"),
         bytes.fromhex(sender_sig_pub_hex),
         posted_at.to_bytes(8, "big"),
@@ -2413,7 +2431,7 @@ def feed_seal(
     *,
     feed_key: bytes,
     feed_id: str,
-    slot_id: str,
+    post_id: str,
     sender_member_id: str,
     sender_sig_priv_hex: str,
     sender_sig_pub_hex: str,
@@ -2446,7 +2464,7 @@ def feed_seal(
         bytes.fromhex(sender_sig_priv_hex),
     ):
         raise ValueError("feed_seal: sig_pub does not match sig_priv")
-    if not _POST_ID_RE.match(slot_id):
+    if not _POST_ID_RE.match(post_id):
         raise ValueError("feed_seal: bad slot id")
     atts = [_check_attachment(a) for a in (attachments or [])]
     if len(atts) > _POST_MAX_ATTACHMENTS:
@@ -2459,7 +2477,7 @@ def feed_seal(
     when = posted_at if posted_at is not None else int(time.time())
     transcript = _feed_sig_transcript(
         feed_id=feed_id,
-        slot_id=slot_id,
+        post_id=post_id,
         sender_member_id=sender_member_id,
         sender_sig_pub_hex=sender_sig_pub_hex,
         posted_at=when,
@@ -2475,7 +2493,7 @@ def feed_seal(
     header = {
         "v": _POST_VERSION,
         "fid": feed_id,
-        "sid": slot_id,
+        "sid": post_id,
         "smid": sender_member_id,
         "sik": sender_sig_pub_hex,
         "pa": when,
@@ -2494,7 +2512,7 @@ def feed_open(
     feed_key: bytes,
     feed_id: str,
     blob: bytes,
-    expect_slot_id: str | None = None,
+    expect_post_id: str | None = None,
     expect_rev: int | None = None,
 ) -> dict:
     """Verify and decrypt a single feed post.
@@ -2502,7 +2520,7 @@ def feed_open(
     Returns the post as a dict: `sid`, `rev`, `smid`, `sik`, `pa`, `ea`,
     `text` (str) and `att` (validated attachment entries). Raises ValueError
     on tamper, signature mismatch, a malformed header, or a post that is not
-    the slot/revision the caller asked the relay for (`expect_slot_id`,
+    the slot/revision the caller asked the relay for (`expect_post_id`,
     `expect_rev`): without that check a relay could answer a request for one
     post with another validly signed one.
     """
@@ -2512,7 +2530,7 @@ def feed_open(
         raise ValueError(f"unsupported feed post version: {header.get('v')!r}")
     try:
         fid = header["fid"]
-        slot_id = header["sid"]
+        post_id = header["sid"]
         sender_member_id = header["smid"]
         sender_sig_pub_hex = header["sik"]
         posted_at = header["pa"]
@@ -2530,7 +2548,7 @@ def feed_open(
 
     if (
         not isinstance(fid, str)
-        or not isinstance(slot_id, str)
+        or not isinstance(post_id, str)
         or not isinstance(sender_member_id, str)
         or not isinstance(sender_sig_pub_hex, str)
         or not _uint(posted_at)
@@ -2545,9 +2563,9 @@ def feed_open(
         raise ValueError("feed header has wrong field types")
     if fid != feed_id:
         raise ValueError("feed post belongs to a different feed")
-    if not _POST_ID_RE.match(slot_id):
+    if not _POST_ID_RE.match(post_id):
         raise ValueError("feed post has a bad slot id")
-    if expect_slot_id is not None and slot_id != expect_slot_id:
+    if expect_post_id is not None and post_id != expect_post_id:
         raise ValueError("feed post is not the one asked for (slot mismatch)")
     if expect_rev is not None and rev != expect_rev:
         raise ValueError("feed post is not the revision asked for")
@@ -2574,7 +2592,7 @@ def feed_open(
     try:
         transcript = _feed_sig_transcript(
             feed_id=feed_id,
-            slot_id=slot_id,
+            post_id=post_id,
             sender_member_id=sender_member_id,
             sender_sig_pub_hex=sender_sig_pub_hex,
             posted_at=posted_at,
@@ -2594,7 +2612,7 @@ def feed_open(
     except UnicodeDecodeError as e:
         raise ValueError("feed post text is not UTF-8") from e
     return {
-        "sid": slot_id,
+        "sid": post_id,
         "rev": rev,
         "smid": sender_member_id,
         "sik": sender_sig_pub_hex,
@@ -3116,13 +3134,15 @@ def cascade_check(nodes: list[Node], idx: int, value: bool) -> None:
 # nomnom moves files through a Cloudflare Worker the user deploys to their
 # own account. The Worker is a blind board: each feed is an append-only index
 # of ciphertext posts with a monotonic `seq` cursor, kept until deleted. The CLI
-# long-polls `GET /feeds/:id/slots?since=<seq>&wait=` (the Worker holds the
+# long-polls `GET /feeds/:id/posts?since=<seq>&wait=` (the Worker holds the
 # request open for up to 30 seconds until a post lands), then fetches each
 # post body. The relay HMAC secret gates minting; a per-channel auth key
 # derived from the channel password signs everything else.
 
 _RELAY_AUTH_PREFIX = "NMNM-HMAC-SHA256 "
-_RELAY_MAX_BODY = 256 * 1024 * 1024  # 256 MiB; free tier caps at 100 MiB at edge
+# Largest upload or download. Cloudflare's edge caps request bodies at 100 MB
+# on the Free and Pro plans; the relay enforces the same number.
+_RELAY_MAX_BODY = 100 * 1024 * 1024
 _RELAY_DEFAULT_WAIT_MS = 30_000
 _RELAY_REQUEST_TIMEOUT = 35.0  # long-poll cap + a few seconds slack
 _RELAY_USER_AGENT = "nomnom-relay-client/1"
@@ -3242,23 +3262,30 @@ def _format_join_token(host: str, secret: str) -> str:
 # --- HMAC + HTTP ---
 
 
-def _relay_hmac_headers(secret: str, method: str, path: str) -> dict[str, str]:
-    """Authorization header for a single relay request.
+_BODY_HASH_HEADER = "X-Nomnom-Sha256"
 
-    The MAC covers (method, path-without-query, unix_ts). It does NOT cover
-    the request body — body integrity comes from the AEAD wrapper inside each
-    post. The relay's HMAC authenticates the client; it does not vouch for
-    the payload. The query string is stripped because it carries transient
-    hints (wait=..., since=...) that the Worker signs path-only.
-    """
-    bare_path = path.split("?", 1)[0]
-    ts = str(int(time.time()))
-    msg = f"{method}\n{bare_path}\n{ts}".encode()
-    mac = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
-    return {
-        "Authorization": f"{_RELAY_AUTH_PREFIX}{ts}:{mac}",
+
+def _signed_headers(
+    prefix: str, key: bytes, method: str, path: str, body: bytes | None
+) -> dict[str, str]:
+    """Headers that authenticate one request (see `_request_mac` for what the
+    signature covers). The body's hash travels in its own header so the relay
+    can check the signature before it has read the body."""
+    ts = int(time.time())
+    headers = {
+        "Authorization": f"{prefix}{ts}:{_request_mac(key, method, path, ts, body)}",
         "User-Agent": _RELAY_USER_AGENT,
     }
+    if body is not None:
+        headers[_BODY_HASH_HEADER] = hashlib.sha256(body).hexdigest()
+    return headers
+
+
+def _relay_hmac_headers(
+    secret: str, method: str, path: str, body: bytes | None = None
+) -> dict[str, str]:
+    """Sign with the relay secret: only `/auth` and creating a channel need it."""
+    return _signed_headers(_RELAY_AUTH_PREFIX, secret.encode("utf-8"), method, path, body)
 
 
 def _assert_relay_url_allowed(relay: dict) -> None:
@@ -3358,7 +3385,7 @@ def _relay_request(
     full_path = _relay_full_path(relay, path)
     headers: dict[str, str] = {}
     if signed:
-        headers.update(_relay_hmac_headers(relay["secret"], method, full_path))
+        headers.update(_relay_hmac_headers(relay["secret"], method, full_path, body))
     if extra_headers:
         headers.update(extra_headers)
     return _http_send(relay, method, full_path, body=body, headers=headers)
@@ -3380,22 +3407,12 @@ def _qs(**params: int) -> str:
 _FEED_AUTH_PREFIX = "NMNM-FEEDKEY-SHA256 "
 
 
-def _feed_auth_headers(auth_key: bytes, method: str, path: str) -> dict[str, str]:
-    """Authorization header for one /feeds/:id/* request.
-
-    Same shape as `_relay_hmac_headers` (method + path + unix_ts), keyed by
-    the channel's auth key, which the relay stored when the channel was
-    created. Query strings are stripped so the signed path matches the
-    Worker's `url.pathname`.
-    """
-    bare_path = path.split("?", 1)[0]
-    ts = str(int(time.time()))
-    msg = f"{method}\n{bare_path}\n{ts}".encode()
-    mac = hmac.new(auth_key, msg, hashlib.sha256).hexdigest()
-    return {
-        "Authorization": f"{_FEED_AUTH_PREFIX}{ts}:{mac}",
-        "User-Agent": _RELAY_USER_AGENT,
-    }
+def _feed_auth_headers(
+    auth_key: bytes, method: str, path: str, body: bytes | None = None
+) -> dict[str, str]:
+    """Sign with the channel's auth key, which the relay stored when the
+    channel was created: every `/feeds/:id/*` request."""
+    return _signed_headers(_FEED_AUTH_PREFIX, auth_key, method, path, body)
 
 
 def _feed_request(
@@ -3409,7 +3426,7 @@ def _feed_request(
 ) -> tuple[int, bytes]:
     """One-shot auth-key-signed request against `relay`. Returns (status, body)."""
     full_path = _relay_full_path(relay, path)
-    headers = _feed_auth_headers(auth_key, method, full_path)
+    headers = _feed_auth_headers(auth_key, method, full_path, body)
     return _http_send(
         relay,
         method,
@@ -3590,19 +3607,21 @@ def _relay_list_members(
     feed_id: str,
     auth_key: bytes,
     *,
-    since_ts: int = 0,
+    since: int = 0,
     wait_ms: int = 0,
 ) -> dict:
+    """The roster as `{members, cursor}`. Pass `cursor` back as `since` with
+    `wait_ms` to park until a device joins, renames or leaves."""
     return _feed_json(
         relay,
         auth_key,
         "GET",
-        f"/feeds/{feed_id}/members{_qs(wait=wait_ms, since=since_ts)}",
+        f"/feeds/{feed_id}/members{_qs(wait=wait_ms, since=since)}",
     )
 
 
-def _slot_path(feed_id: str, slot_id: str, rev: int = 1) -> str:
-    base = f"/feeds/{feed_id}/slots/{slot_id}"
+def _post_path(feed_id: str, post_id: str, rev: int = 1) -> str:
+    base = f"/feeds/{feed_id}/posts/{post_id}"
     return base if rev == 1 else f"{base}/rev/{rev}"
 
 
@@ -3640,34 +3659,34 @@ def _relay_get(relay: dict, auth_key: bytes, path: str) -> bytes | None:
         raise NomnomTransportError(str(e)) from e
 
 
-def _relay_put_feed_slot(
+def _relay_put_post(
     relay: dict,
     feed_id: str,
     auth_key: bytes,
-    slot_id: str,
+    post_id: str,
     body: bytes,
     rev: int = 1,
 ) -> None:
     """Upload a sealed post. `rev` 1 creates it; `rev` n > 1 replaces revision
     n - 1 (the relay refuses anything else with 409 rev-conflict)."""
-    _relay_put(relay, auth_key, _slot_path(feed_id, slot_id, rev), body)
+    _relay_put(relay, auth_key, _post_path(feed_id, post_id, rev), body)
 
 
-def _relay_get_feed_slot(
+def _relay_get_post(
     relay: dict,
     feed_id: str,
     auth_key: bytes,
-    slot_id: str,
+    post_id: str,
     rev: int = 1,
 ) -> bytes | None:
-    return _relay_get(relay, auth_key, _slot_path(feed_id, slot_id, rev))
+    return _relay_get(relay, auth_key, _post_path(feed_id, post_id, rev))
 
 
 def _relay_put_blob(
     relay: dict,
     feed_id: str,
     auth_key: bytes,
-    slot_id: str,
+    post_id: str,
     blob_id: str,
     body: bytes,
 ) -> None:
@@ -3675,7 +3694,7 @@ def _relay_put_blob(
     _relay_put(
         relay,
         auth_key,
-        f"/feeds/{feed_id}/slots/{slot_id}/blobs/{blob_id}",
+        f"/feeds/{feed_id}/posts/{post_id}/blobs/{blob_id}",
         body,
     )
 
@@ -3684,28 +3703,28 @@ def _relay_get_blob(
     relay: dict,
     feed_id: str,
     auth_key: bytes,
-    slot_id: str,
+    post_id: str,
     blob_id: str,
 ) -> bytes | None:
     return _relay_get(
         relay,
         auth_key,
-        f"/feeds/{feed_id}/slots/{slot_id}/blobs/{blob_id}",
+        f"/feeds/{feed_id}/posts/{post_id}/blobs/{blob_id}",
     )
 
 
-def _relay_delete_slot(
+def _relay_delete_post(
     relay: dict,
     feed_id: str,
     auth_key: bytes,
-    slot_id: str,
+    post_id: str,
 ) -> None:
     """Delete a post (and its attachments) for every device. Already gone is fine."""
     status, data = _feed_request(
         relay,
         auth_key,
         "DELETE",
-        _slot_path(feed_id, slot_id),
+        _post_path(feed_id, post_id),
     )
     if status in (204, 404):
         return
@@ -3716,21 +3735,21 @@ def _relay_set_pinned(
     relay: dict,
     feed_id: str,
     auth_key: bytes,
-    slot_id: str,
+    post_id: str,
     pinned: bool,
 ) -> None:
     status, data = _feed_request(
         relay,
         auth_key,
         "PUT" if pinned else "DELETE",
-        _slot_path(feed_id, slot_id) + "/pin",
+        _post_path(feed_id, post_id) + "/pin",
     )
     if status == 204:
         return
     _raise_feed_error(status, data)
 
 
-def _relay_list_feed_slots(
+def _relay_list_posts(
     relay: dict,
     feed_id: str,
     auth_key: bytes,
@@ -3739,7 +3758,7 @@ def _relay_list_feed_slots(
     wait_ms: int = 0,
 ) -> list:
     """Post rows changed since `since_seq`, oldest change first:
-    [{seq, slot_id, created_at, size, rev, pinned, deleted}].
+    [{seq, post_id, created_at, size, rev, pinned, deleted}].
 
     A row is re-listed (with a new, higher seq) whenever its post is edited,
     pinned, unpinned or deleted, so the cursor carries every kind of change.
@@ -3750,9 +3769,9 @@ def _relay_list_feed_slots(
         relay,
         auth_key,
         "GET",
-        f"/feeds/{feed_id}/slots{_qs(wait=wait_ms, since=since_seq)}",
+        f"/feeds/{feed_id}/posts{_qs(wait=wait_ms, since=since_seq)}",
     )
-    return parsed.get("slots") or []
+    return parsed.get("posts") or []
 
 
 def _relay_health(relay: dict) -> bool:
@@ -3760,7 +3779,12 @@ def _relay_health(relay: dict) -> bool:
         status, data = _relay_request(relay, "GET", "/health", signed=False)
     except NomnomError:
         return False
-    return status == 200 and data.strip() == b"ok"
+    if status != 200:
+        return False
+    try:
+        return json.loads(data).get("ok") is True
+    except (ValueError, AttributeError):
+        return False
 
 
 def _raise_relay_error(status: int, body: bytes) -> NoReturn:
@@ -3814,7 +3838,7 @@ def _relay_self_test(relay: dict) -> tuple[int, str]:
             relay,
             auth_key,
             "PUT",
-            f"/feeds/{feed_id}/slots/{slot}",
+            f"/feeds/{feed_id}/posts/{slot}",
             body=blob,
         )
         if status != 204:
@@ -3823,7 +3847,7 @@ def _relay_self_test(relay: dict) -> tuple[int, str]:
             relay,
             auth_key,
             "GET",
-            f"/feeds/{feed_id}/slots/{slot}",
+            f"/feeds/{feed_id}/posts/{slot}",
         )
         if status != 200:
             _raise_feed_error(status, got)
@@ -3900,7 +3924,7 @@ def _feed_post(
 
     Attachments are sealed and uploaded first, then the post that names them,
     so no device ever sees a post pointing at a file that is not there yet.
-    Returns (slot_id, number of other devices on the channel). Raises
+    Returns (post_id, number of other devices on the channel). Raises
     NomnomError on bad input or a relay failure; a failure part-way leaves
     only unreferenced attachments, which the relay collects after a day.
     """
@@ -3924,7 +3948,7 @@ def _feed_post(
     others = [m for m in roster if m.get("member_id") != target.member_id]
 
     ident = _load_identity()
-    slot_id = secrets.token_urlsafe(12)
+    post_id = secrets.token_urlsafe(12)
     attachments = []
     for name, data in files:
         att: dict[str, Any] = {
@@ -3938,7 +3962,7 @@ def _feed_post(
             relay,
             target.feed_id,
             auth_key,
-            slot_id,
+            post_id,
             att["bid"],
             blob_seal(feed_key=feed_key, data=data),
         )
@@ -3947,7 +3971,7 @@ def _feed_post(
         blob = feed_seal(
             feed_key=feed_key,
             feed_id=target.feed_id,
-            slot_id=slot_id,
+            post_id=post_id,
             sender_member_id=target.member_id,
             sender_sig_priv_hex=ident["sig_priv"],
             sender_sig_pub_hex=ident["sig_pub"],
@@ -3956,11 +3980,11 @@ def _feed_post(
         )
     except ValueError as e:
         raise NomnomError(str(e)) from e
-    _relay_put_feed_slot(relay, target.feed_id, auth_key, slot_id, blob)
-    _mark_seen(target, slot_id)
+    _relay_put_post(relay, target.feed_id, auth_key, post_id, blob)
+    _mark_seen(target, post_id)
     # Persist the roster refresh and the seen mark.
     _persist_members_cache(target)
-    return slot_id, len(others)
+    return post_id, len(others)
 
 
 def _feed_send_bytes(
@@ -3970,7 +3994,7 @@ def _feed_send_bytes(
 ) -> list[str]:
     """Send `data` to the channel as a post with one attachment. Returns
     status lines. Raises NomnomError on oversize input or a relay failure."""
-    _slot_id, others = _feed_post(target, "", [(filename, data)])
+    _post_id, others = _feed_post(target, "", [(filename, data)])
     lines: list[str] = []
     if not others:
         lines.append(
@@ -4069,14 +4093,14 @@ def _fetch_post(
     relay: dict,
     auth_key: bytes,
     feed_key: bytes,
-    slot_id: str,
+    post_id: str,
     rev: int = 1,
 ) -> dict | None:
     """Fetch and verify one post. None if it is gone from the relay.
 
     Raises NomnomError on tamper / signature failure / spoofed sender, and
     NomnomTransportError on a transient fetch failure."""
-    raw = _relay_get_feed_slot(relay, feed.feed_id, auth_key, slot_id, rev)
+    raw = _relay_get_post(relay, feed.feed_id, auth_key, post_id, rev)
     if raw is None:
         return None
     try:
@@ -4084,7 +4108,7 @@ def _fetch_post(
             feed_key=feed_key,
             feed_id=feed.feed_id,
             blob=raw,
-            expect_slot_id=slot_id,
+            expect_post_id=post_id,
             expect_rev=rev,
         )
     except ValueError as e:
@@ -4099,11 +4123,11 @@ def _fetch_attachment(
     relay: dict,
     auth_key: bytes,
     feed_key: bytes,
-    slot_id: str,
+    post_id: str,
     attachment: dict,
 ) -> bytes | None:
     """Fetch, decrypt and verify one attachment of a verified post."""
-    raw = _relay_get_blob(relay, feed.feed_id, auth_key, slot_id, attachment["bid"])
+    raw = _relay_get_blob(relay, feed.feed_id, auth_key, post_id, attachment["bid"])
     if raw is None:
         return None
     try:
@@ -4118,7 +4142,7 @@ def _receive_one_post(
     relay: dict,
     auth_key: bytes,
     feed_key: bytes,
-    slot_id: str,
+    post_id: str,
     rev: int = 1,
 ) -> dict | None:
     """Fetch and verify a single post and save its attachments to cwd.
@@ -4132,7 +4156,7 @@ def _receive_one_post(
         relay=relay,
         auth_key=auth_key,
         feed_key=feed_key,
-        slot_id=slot_id,
+        post_id=post_id,
         rev=rev,
     )
     if post is None or post["smid"] == feed.member_id:
@@ -4144,7 +4168,7 @@ def _receive_one_post(
             relay=relay,
             auth_key=auth_key,
             feed_key=feed_key,
-            slot_id=slot_id,
+            post_id=post_id,
             attachment=att,
         )
         if data is None:
@@ -4172,7 +4196,7 @@ def _receive_and_report(
     relay: dict,
     auth_key: bytes,
     feed_key: bytes,
-    slot_id: str,
+    post_id: str,
     rev: int = 1,
 ) -> bool:
     """Fetch/verify/write one post and narrate to stderr. True iff something
@@ -4192,7 +4216,7 @@ def _receive_and_report(
             relay=relay,
             auth_key=auth_key,
             feed_key=feed_key,
-            slot_id=slot_id,
+            post_id=post_id,
             rev=rev,
         )
     except (NomnomTransportError, NomnomAuthError, NomnomRateLimited):
@@ -4219,21 +4243,21 @@ def _receive_refresh_roster(feed: Feed, relay: dict, auth_key: bytes) -> None:
 
 
 def _new_posts(entries: list, last_seq: int):
-    """Yield (seq, slot_id, rev, fresh) for the rows past the cursor, in relay
+    """Yield (seq, post_id, rev, fresh) for the rows past the cursor, in relay
     order. `fresh` is False for a deleted post's tombstone.
 
     Shared by `cmd_receive` and the TUI's receive screen so the row shape
     and the at-or-below-cursor skip live in one place."""
     for entry in entries:
-        slot_id = entry.get("slot_id")
+        post_id = entry.get("post_id")
         seq = int(entry.get("seq") or 0)
-        if slot_id and seq > last_seq:
-            yield seq, slot_id, int(entry.get("rev") or 1), not entry.get("deleted")
+        if post_id and seq > last_seq:
+            yield seq, post_id, int(entry.get("rev") or 1), not entry.get("deleted")
 
 
-def _mark_seen(feed: Feed, slot_id: str) -> None:
-    if slot_id not in feed.seen_slots:
-        feed.seen_slots.append(slot_id)
+def _mark_seen(feed: Feed, post_id: str) -> None:
+    if post_id not in feed.seen_slots:
+        feed.seen_slots.append(post_id)
         del feed.seen_slots[:-_SEEN_SLOTS_MAX]
 
 
@@ -4273,7 +4297,7 @@ def cmd_receive(*, once: bool = False) -> int:
         # since the last one is known by the time its post is checked.
         _receive_refresh_roster(target, relay, auth_key)
         try:
-            slots = _relay_list_feed_slots(
+            slots = _relay_list_posts(
                 relay,
                 target.feed_id,
                 auth_key,
@@ -4291,17 +4315,17 @@ def cmd_receive(*, once: bool = False) -> int:
                 sys.stderr.write("no transfer (waited 30s)\n")
                 return 0 if received_any else 1
             continue
-        for seq, slot_id, rev, fresh in _new_posts(slots, last_seq):
+        for seq, post_id, rev, fresh in _new_posts(slots, last_seq):
             # A row comes round again when its post is edited or pinned; only
             # its first sighting is a delivery.
-            wanted = fresh and slot_id not in target.seen_slots
+            wanted = fresh and post_id not in target.seen_slots
             try:
                 landed = wanted and _receive_and_report(
                     feed=target,
                     relay=relay,
                     auth_key=auth_key,
                     feed_key=feed_key,
-                    slot_id=slot_id,
+                    post_id=post_id,
                     rev=rev,
                 )
             except NomnomTransportError as e:
@@ -4313,7 +4337,7 @@ def cmd_receive(*, once: bool = False) -> int:
             if landed:
                 received_any = True
             if fresh:
-                _mark_seen(target, slot_id)
+                _mark_seen(target, post_id)
             last_seq = seq
             _receive_persist_seq(target, last_seq)
             if once and landed:
@@ -4531,14 +4555,14 @@ def _is_inside_git_repo(root: Path) -> bool:
 # posts that can be edited, pinned and deleted from any device. For that the
 # device keeps its own copy of the feed in a small SQLite file, cache.db, next
 # to feeds.json, and keeps it equal to the relay's with the relay's change
-# counter (see `_relay_list_feed_slots`).
+# counter (see `_relay_list_posts`).
 #
 # The cache holds decrypted post text, so it is created 0600 like the other
 # config files. It holds no attachment bytes. It is only ever a copy: deleting
 # it loses nothing, the next sync rebuilds it. `nomnom reset` removes it with
 # the rest of the config dir, and joining a different channel drops it.
 
-_CACHE_SCHEMA = 1
+_CACHE_SCHEMA = 2
 _FEED_PAGE = 20  # posts `nomnom feed` prints unless told otherwise
 
 
@@ -4711,7 +4735,7 @@ def _sync_rows(
     refreshed = False
     complete = True
     for row in rows:
-        sid = row.get("slot_id")
+        sid = row.get("post_id")
         seq = int(row.get("seq") or 0)
         if not sid or seq <= cursor:
             continue
@@ -4732,7 +4756,7 @@ def _sync_rows(
                 relay=relay,
                 auth_key=auth_key,
                 feed_key=feed_key,
-                slot_id=sid,
+                post_id=sid,
                 rev=rev,
             )
             if post is not None and post["sender"] == "(unknown)" and not refreshed:
@@ -4766,7 +4790,7 @@ def _feed_sync(feed: Feed, db, posts: dict[str, dict], cursor: int) -> tuple[int
     if _refresh_roster(feed, relay, auth_key) is not None:
         _persist_members_cache(feed)
     while True:
-        rows = _relay_list_feed_slots(relay, feed.feed_id, auth_key, since_seq=cursor)
+        rows = _relay_list_posts(relay, feed.feed_id, auth_key, since_seq=cursor)
         if not rows:
             return cursor, True
         put, remove, new_cursor, complete = _sync_rows(
@@ -4806,7 +4830,7 @@ def _feed_edit(feed: Feed, post: dict, text: str) -> None:
         blob = feed_seal(
             feed_key=feed_key,
             feed_id=feed.feed_id,
-            slot_id=post["sid"],
+            post_id=post["sid"],
             sender_member_id=feed.member_id,
             sender_sig_priv_hex=ident["sig_priv"],
             sender_sig_pub_hex=ident["sig_pub"],
@@ -4818,7 +4842,7 @@ def _feed_edit(feed: Feed, post: dict, text: str) -> None:
         )
     except ValueError as e:
         raise NomnomError(str(e)) from e
-    _relay_put_feed_slot(relay, feed.feed_id, auth_key, post["sid"], blob, rev)
+    _relay_put_post(relay, feed.feed_id, auth_key, post["sid"], blob, rev)
 
 
 def _feed_set_pinned(feed: Feed, post: dict, pinned: bool) -> None:
@@ -4829,7 +4853,7 @@ def _feed_set_pinned(feed: Feed, post: dict, pinned: bool) -> None:
 def _feed_delete(feed: Feed, post: dict) -> None:
     """Delete a post and its attachments from the relay, for every device."""
     relay, auth_key, _ = _feed_ctx(feed)
-    _relay_delete_slot(relay, feed.feed_id, auth_key, post["sid"])
+    _relay_delete_post(relay, feed.feed_id, auth_key, post["sid"])
 
 
 def _feed_save_attachments(feed: Feed, post: dict, dest: Path) -> list[Path]:
@@ -4844,7 +4868,7 @@ def _feed_save_attachments(feed: Feed, post: dict, dest: Path) -> list[Path]:
             relay=relay,
             auth_key=auth_key,
             feed_key=feed_key,
-            slot_id=post["sid"],
+            post_id=post["sid"],
             attachment=att,
         )
         if data is None:
@@ -5019,7 +5043,7 @@ class ReceiveScreen(Screen):
         curses/decrypt work stays on the main (curses) thread."""
         while not self._stop.is_set():
             try:
-                slots = _relay_list_feed_slots(
+                slots = _relay_list_posts(
                     self.relay,
                     self.feed.feed_id,
                     self.auth_key,
@@ -5049,7 +5073,7 @@ class ReceiveScreen(Screen):
             # Hand the batch over and wait until the main thread has advanced
             # last_seq before re-listing, or we'd re-fetch the same posts.
             self._drained.clear()
-            self._queue.put(("slots", slots))
+            self._queue.put(("posts", slots))
             self._drained.wait()
 
     def _ensure_worker(self) -> None:  # pragma: no cover - curses I/O
@@ -5057,7 +5081,7 @@ class ReceiveScreen(Screen):
             self._thread = threading.Thread(target=self._poll_worker, daemon=True)
             self._thread.start()
 
-    def _handle_slot(self, slot_id: str, rev: int = 1) -> bool:  # pragma: no cover - curses I/O
+    def _handle_slot(self, post_id: str, rev: int = 1) -> bool:  # pragma: no cover - curses I/O
         """Fetch/verify/write one slot. Caller wraps this in redirect_stderr
         so narration stays off-screen.
 
@@ -5073,7 +5097,7 @@ class ReceiveScreen(Screen):
                 relay=self.relay,
                 auth_key=self.auth_key,
                 feed_key=self.feed_key,
-                slot_id=slot_id,
+                post_id=post_id,
                 rev=rev,
             )
         except (NomnomTransportError, NomnomAuthError, NomnomRateLimited) as e:
@@ -5118,14 +5142,14 @@ class ReceiveScreen(Screen):
                 if kind == "error":
                     self.status = f"relay error: {payload}"
                     continue
-                for seq, slot_id, rev, fresh in _new_posts(
+                for seq, post_id, rev, fresh in _new_posts(
                     payload, self.last_seq
-                ):  # kind == "slots"
-                    if fresh and slot_id not in self.feed.seen_slots:
-                        if not self._handle_slot(slot_id, rev):
+                ):  # kind == "posts"
+                    if fresh and post_id not in self.feed.seen_slots:
+                        if not self._handle_slot(post_id, rev):
                             break  # leave the cursor put; the worker re-lists
                     if fresh:
-                        _mark_seen(self.feed, slot_id)
+                        _mark_seen(self.feed, post_id)
                     self.last_seq = seq
         self._persist_seq()
         self._drained.set()
@@ -7464,7 +7488,7 @@ class FeedScreen(Screen):
             wait = 0  # the first ask returns at once, so "syncing" can clear
             while not self._stop.is_set():
                 try:
-                    rows = _relay_list_feed_slots(
+                    rows = _relay_list_posts(
                         relay,
                         self.feed.feed_id,
                         auth_key,

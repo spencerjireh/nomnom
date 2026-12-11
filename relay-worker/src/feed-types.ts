@@ -1,50 +1,40 @@
-// Types and constants shared by the Worker (worker.ts) and the per-feed
-// Durable Object (feed.ts). Kept separate so neither imports the other's
-// implementation.
+// Types and limits shared by the Worker and the Feed object.
 
 export const MAX_MEMBER_CARD_BYTES = 4096;
 export const MAX_MEMBER_NAME_LEN = 128;
-export const MAX_MEMBER_COUNT = 64; // bound roster size per feed
-
-// `last_used_at` is rewritten at most this often so an active feed costs one
-// row write per hour, not one per request.
+export const MAX_MEMBER_COUNT = 64;
+// `last_used_at` is informational; write it at most this often.
 export const TOUCH_THROTTLE_SEC = 3600;
-
-// A feed holds this much ciphertext (post bodies + attachment blobs) unless
-// FEED_QUOTA_BYTES says otherwise. Past it, uploads get 507 `quota-exceeded`.
+// Per-feed ciphertext cap when FEED_QUOTA_BYTES is unset.
 export const DEFAULT_QUOTA_BYTES = 5 * 1024 * 1024 * 1024;
-
-// An attachment blob whose post never landed (or was deleted under it) is
-// collected once it is this old.
-export const BLOB_ORPHAN_SEC = 24 * 3600;
-
-// `GET /slots` page size: the default and the most a caller may ask for.
+// An attachment whose post has not arrived after this long is collected, and
+// an R2 object no row accounts for is swept once it is this old.
+export const ORPHAN_AGE_SEC = 24 * 3600;
+// How often a feed's housekeeping alarm runs while it holds anything.
+export const SWEEP_INTERVAL_SEC = 24 * 3600;
 export const LIST_LIMIT_DEFAULT = 500;
 export const LIST_LIMIT_MAX = 1000;
 
-// R2 keys. The bucket holds ciphertext only and is never listed. Revision 1 of
-// a post keeps the bare key so posts made before revisions existed stay
-// readable; `.` cannot occur in a slot id, so the suffix cannot collide.
-export function slotKey(feedId: string, slotId: string, rev = 1): string {
-  const base = `feeds/${feedId}/slots/${slotId}`;
+// R2 keys. A post's first revision has no suffix; edits add `.r<rev>`.
+export function feedPrefix(feedId: string): string {
+  return `feeds/${feedId}/`;
+}
+
+export function postKey(feedId: string, postId: string, rev = 1): string {
+  const base = `${feedPrefix(feedId)}posts/${postId}`;
   return rev === 1 ? base : `${base}.r${rev}`;
 }
 
-export function blobKey(feedId: string, slotId: string, blobId: string): string {
-  return `feeds/${feedId}/blobs/${slotId}/${blobId}`;
+export function blobKey(feedId: string, postId: string, blobId: string): string {
+  return `${feedPrefix(feedId)}blobs/${postId}/${blobId}`;
 }
 
-// Body of a member card as posted by clients. `card` in the DB is the raw JSON
-// the client sent (re-served verbatim on list), the other columns are
-// denormalised copies for querying.
 export interface MemberCard {
   member_id: string;
   identity_pubkey: string;
   name: string;
 }
 
-// Row types are declared as type aliases (not interfaces) so they satisfy the
-// `Record<string, SqlStorageValue>` bound on `sql.exec<T>()`.
 export type MemberRow = {
   member_id: string;
   identity_pubkey: string;
@@ -52,12 +42,11 @@ export type MemberRow = {
   joined_at: number;
 };
 
-// One row per post, live or deleted. `seq` is the feed's change counter at the
-// row's last mutation (create, edit, pin, delete), so "rows with seq > cursor"
-// is everything a client has not seen. `pinned` and `deleted` are 0/1.
+// One post as the relay knows it: no content, only where it sits in the
+// change order and what state it is in.
 export type PostRow = {
   seq: number;
-  slot_id: string;
+  post_id: string;
   created_at: number;
   size: number;
   rev: number;
@@ -65,18 +54,14 @@ export type PostRow = {
   deleted: number;
 };
 
-// Frames pushed over the /ws socket. All JSON text frames. A `post` frame is
-// the row's whole current state; a deleted post arrives as `deleted: 1`.
 export type WsFrame =
   | ({ type: "post" } & PostRow)
-  | { type: "member"; action: "join" | "leave"; member: MemberRow };
+  | { type: "member"; action: "join" | "leave"; member: MemberRow; cursor: number };
 
-// RPC results cross the DO boundary as plain data. Errors thrown across RPC
-// lose their class, so expected failures travel as `{ok:false}` and throws are
-// reserved for genuine faults (the Worker maps those to 502).
-export type DoResult<T> =
-  | { ok: true; value: T }
-  | { ok: false; status: number; error: string };
+// What a Durable Object method returns for an expected outcome. Thrown errors
+// lose their class crossing RPC, so they are reserved for real faults, which
+// the Worker reports as 502.
+export type DoResult<T> = { ok: true; value: T } | { ok: false; status: number; error: string };
 
 export function ok<T>(value: T): DoResult<T> {
   return { ok: true, value };

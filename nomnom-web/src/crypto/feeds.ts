@@ -5,7 +5,7 @@
 // Every device derives the same symmetric feed key from the channel password
 // (channel.ts). The relay never sees it: requests are authenticated with a
 // separate auth key. Sender authenticity is separate again: each post carries
-// an Ed25519 signature over a transcript that binds the feed, the slot, the
+// an Ed25519 signature over a transcript that binds the feed, the post id, the
 // revision, the sender, the text, every attachment's name/size/hash, and the
 // AEAD nonce (so a signature can't be replayed against different ciphertext).
 //
@@ -52,7 +52,7 @@ export interface Attachment {
 
 /** A verified, decrypted post. */
 export interface Post {
-  sid: string; // slot id
+  sid: string; // post id
   rev: number; // revision, 1 = as first posted
   smid: string; // sender member id
   sik: string; // sender Ed25519 pubkey, hex
@@ -68,16 +68,6 @@ export function feedSubkeys(feedKey: Uint8Array): { encKey: Uint8Array; macKey: 
     encKey: hkdf(EMPTY, feedKey, FEED_ENC_INFO, 32),
     macKey: hkdf(EMPTY, feedKey, FEED_MAC_INFO, 32),
   };
-}
-
-/** Per-request signature for /feeds/:id/* endpoints (keyed by the auth key). */
-export function feedRequestMac(
-  authKey: Uint8Array,
-  method: string,
-  path: string,
-  ts: number,
-): string {
-  return bytesToHexDigest(hmacSha256(authKey, enc.encode(`${method}\n${path}\n${ts}`)));
 }
 
 function u64be(n: number): Uint8Array {
@@ -140,7 +130,7 @@ function checkAttachments(raw: readonly unknown[]): Attachment[] {
 
 export interface SigTranscriptParams {
   feedId: string;
-  slotId: string;
+  postId: string;
   senderMemberId: string;
   senderSigPubHex: string;
   postedAt: number;
@@ -159,7 +149,7 @@ export function feedSigTranscript(p: SigTranscriptParams): Uint8Array {
   const parts: Uint8Array[] = [
     FEED_SIG_DOMAIN,
     enc.encode(p.feedId),
-    enc.encode(p.slotId),
+    enc.encode(p.postId),
     enc.encode(p.senderMemberId),
     hexToBytes(p.senderSigPubHex),
     u64be(p.postedAt),
@@ -299,7 +289,7 @@ export async function blobOpen(p: BlobOpenParams): Promise<Uint8Array> {
 export interface FeedSealParams {
   feedKey: Uint8Array;
   feedId: string;
-  slotId: string;
+  postId: string;
   senderMemberId: string;
   senderSigPrivHex: string;
   senderSigPubHex: string;
@@ -321,7 +311,7 @@ export async function feedSeal(p: FeedSealParams): Promise<Uint8Array> {
   if (p.senderSigPubHex !== bytesToHexDigest(ed25519PubFromSeed(hexToBytes(p.senderSigPrivHex)))) {
     throw new Error("feedSeal: sig_pub does not match sig_priv");
   }
-  if (!POST_ID_RE.test(p.slotId)) throw new Error("feedSeal: bad slot id");
+  if (!POST_ID_RE.test(p.postId)) throw new Error("feedSeal: bad post id");
   const atts = checkAttachments(p.attachments ?? []);
   const rev = p.rev ?? 1;
   const editedAt = p.editedAt ?? 0;
@@ -334,7 +324,7 @@ export async function feedSeal(p: FeedSealParams): Promise<Uint8Array> {
   const textHash = sha256(body);
   const transcript = feedSigTranscript({
     feedId: p.feedId,
-    slotId: p.slotId,
+    postId: p.postId,
     senderMemberId: p.senderMemberId,
     senderSigPubHex: p.senderSigPubHex,
     postedAt: when,
@@ -352,7 +342,7 @@ export async function feedSeal(p: FeedSealParams): Promise<Uint8Array> {
   const header = {
     v: POST_VERSION,
     fid: p.feedId,
-    sid: p.slotId,
+    sid: p.postId,
     smid: p.senderMemberId,
     sik: p.senderSigPubHex,
     pa: when,
@@ -370,10 +360,10 @@ export interface FeedOpenParams {
   feedKey: Uint8Array;
   feedId: string;
   blob: Uint8Array;
-  /** The slot / revision the caller asked the relay for. Without these checks
+  /** The post / revision the caller asked the relay for. Without these checks
    * a relay could answer a request for one post with another validly signed
    * one. */
-  expectSlotId?: string;
+  expectPostId?: string;
   expectRev?: number;
   mutateInPlace?: boolean;
 }
@@ -402,9 +392,9 @@ export async function feedOpen(p: FeedOpenParams): Promise<Post> {
     throw new Error("feed header has wrong field types");
   }
   if (fid !== p.feedId) throw new Error("feed post belongs to a different feed");
-  if (!POST_ID_RE.test(sid)) throw new Error("feed post has a bad slot id");
-  if (p.expectSlotId !== undefined && sid !== p.expectSlotId) {
-    throw new Error("feed post is not the one asked for (slot mismatch)");
+  if (!POST_ID_RE.test(sid)) throw new Error("feed post has a bad post id");
+  if (p.expectPostId !== undefined && sid !== p.expectPostId) {
+    throw new Error("feed post is not the one asked for (id mismatch)");
   }
   if (p.expectRev !== undefined && rev !== p.expectRev) {
     throw new Error("feed post is not the revision asked for");
@@ -422,7 +412,7 @@ export async function feedOpen(p: FeedOpenParams): Promise<Post> {
   if (!isAscii(fid) || !isAscii(smid)) throw new Error("feed header has non-ASCII ids");
   const transcript = feedSigTranscript({
     feedId: p.feedId,
-    slotId: sid,
+    postId: sid,
     senderMemberId: smid,
     senderSigPubHex: sik,
     postedAt: pa,

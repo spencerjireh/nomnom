@@ -13,6 +13,10 @@ export default defineConfig({
           NOMNOM_HMAC_SECRET: "test-secret-do-not-use-in-prod",
           // Small enough for a test to fill; every feed gets its own.
           FEED_QUOTA_BYTES: "65536",
+          // Pinned here so a developer's .dev.vars cannot change what the
+          // CORS tests see.
+          CORS_ORIGINS: "https://nomnom.spencerjireh.com",
+          VERSION: "dev",
         },
       },
     }),

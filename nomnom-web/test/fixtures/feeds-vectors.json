@@ -339,11 +339,62 @@
       ]
     }
   ],
-  "requestMac": {
-    "method": "GET",
-    "path": "/feeds/HKHv7m8WL3aTxrqfmcE4dg/slots/abc123def456",
-    "ts": 1717459200,
-    "mac": "e13c017c8d4adc6c3fb4e61e7c15b8d05e30caf2f0311fe9ab3b330c001b2be3",
-    "authorization": "NMNM-FEEDKEY-SHA256 1717459200:e13c017c8d4adc6c3fb4e61e7c15b8d05e30caf2f0311fe9ab3b330c001b2be3"
-  }
+  "requests": [
+    {
+      "method": "GET",
+      "path": "/feeds/HKHv7m8WL3aTxrqfmcE4dg/meta",
+      "ts": 1717459200,
+      "bodyHex": null,
+      "mac": "ad9ec0b5976bc66355bb167353c587764e9535c3f89a71c5e6b867c82848cc89"
+    },
+    {
+      "method": "GET",
+      "path": "/feeds/HKHv7m8WL3aTxrqfmcE4dg/posts?since=12",
+      "ts": 1717459200,
+      "bodyHex": null,
+      "mac": "c3c93706f27d1cd4c935f3dd8110d82822730afd35a4dda665303d290d18e24d"
+    },
+    {
+      "method": "GET",
+      "path": "/feeds/HKHv7m8WL3aTxrqfmcE4dg/members?wait=30000&since=4",
+      "ts": 1717459200,
+      "bodyHex": null,
+      "mac": "ab54fd93e22a497244173a8fcfd9aabc48822733eb3ac01e1799feff42e25b6c"
+    },
+    {
+      "method": "GET",
+      "path": "/feeds/HKHv7m8WL3aTxrqfmcE4dg/ws?since=7&auth=ignored",
+      "ts": 1717459200,
+      "bodyHex": null,
+      "mac": "2093fc380dabb7a21f624f1aafe905718525ac7bfdbfb0b7f10ddf0785cd0e37"
+    },
+    {
+      "method": "PUT",
+      "path": "/feeds/HKHv7m8WL3aTxrqfmcE4dg/posts/abc123def456",
+      "ts": 1717459200,
+      "bodyHex": "7365616c6564206279746573",
+      "mac": "14548dadcb803cf38bf7e4b93df218b168e7382be301d4fd0f96d02d1eb98245"
+    },
+    {
+      "method": "PUT",
+      "path": "/feeds/HKHv7m8WL3aTxrqfmcE4dg/posts/abc123def456/pin",
+      "ts": 1717459200,
+      "bodyHex": null,
+      "mac": "930b5640a8bbd6ad72485a27d579103a0b5174f176bb7c22d313f0303910fd42"
+    },
+    {
+      "method": "PUT",
+      "path": "/feeds/HKHv7m8WL3aTxrqfmcE4dg/members/0123456789abcdef0123456789abcdef",
+      "ts": 1717459200,
+      "bodyHex": "7b226e616d65223a2264227d",
+      "mac": "6d8951f4dc6c4b78aa4ca7a9a4b96bc189972dc1326778774720e50ef2e9a92f"
+    },
+    {
+      "method": "PUT",
+      "path": "/feeds/HKHv7m8WL3aTxrqfmcE4dg/posts/empty",
+      "ts": 1717459200,
+      "bodyHex": "",
+      "mac": "7d4fad2276be4d392bfbc70f40bb49776cdf7071b482e234b9d54cf48ba2a97a"
+    }
+  ]
 }

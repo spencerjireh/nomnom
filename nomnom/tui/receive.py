@@ -24,7 +24,7 @@ from ..posting import (
 )
 from ..relay import (
     _RELAY_DEFAULT_WAIT_MS,
-    _relay_list_feed_slots,
+    _relay_list_posts,
     _the_channel,
 )
 from ..store import (
@@ -129,7 +129,7 @@ class ReceiveScreen(Screen):
         curses/decrypt work stays on the main (curses) thread."""
         while not self._stop.is_set():
             try:
-                slots = _relay_list_feed_slots(
+                slots = _relay_list_posts(
                     self.relay,
                     self.feed.feed_id,
                     self.auth_key,
@@ -159,7 +159,7 @@ class ReceiveScreen(Screen):
             # Hand the batch over and wait until the main thread has advanced
             # last_seq before re-listing, or we'd re-fetch the same posts.
             self._drained.clear()
-            self._queue.put(("slots", slots))
+            self._queue.put(("posts", slots))
             self._drained.wait()
 
     def _ensure_worker(self) -> None:  # pragma: no cover - curses I/O
@@ -167,7 +167,7 @@ class ReceiveScreen(Screen):
             self._thread = threading.Thread(target=self._poll_worker, daemon=True)
             self._thread.start()
 
-    def _handle_slot(self, slot_id: str, rev: int = 1) -> bool:  # pragma: no cover - curses I/O
+    def _handle_slot(self, post_id: str, rev: int = 1) -> bool:  # pragma: no cover - curses I/O
         """Fetch/verify/write one slot. Caller wraps this in redirect_stderr
         so narration stays off-screen.
 
@@ -183,7 +183,7 @@ class ReceiveScreen(Screen):
                 relay=self.relay,
                 auth_key=self.auth_key,
                 feed_key=self.feed_key,
-                slot_id=slot_id,
+                post_id=post_id,
                 rev=rev,
             )
         except (NomnomTransportError, NomnomAuthError, NomnomRateLimited) as e:
@@ -228,14 +228,14 @@ class ReceiveScreen(Screen):
                 if kind == "error":
                     self.status = f"relay error: {payload}"
                     continue
-                for seq, slot_id, rev, fresh in _new_posts(
+                for seq, post_id, rev, fresh in _new_posts(
                     payload, self.last_seq
-                ):  # kind == "slots"
-                    if fresh and slot_id not in self.feed.seen_slots:
-                        if not self._handle_slot(slot_id, rev):
+                ):  # kind == "posts"
+                    if fresh and post_id not in self.feed.seen_slots:
+                        if not self._handle_slot(post_id, rev):
                             break  # leave the cursor put; the worker re-lists
                     if fresh:
-                        _mark_seen(self.feed, slot_id)
+                        _mark_seen(self.feed, post_id)
                     self.last_seq = seq
         self._persist_seq()
         self._drained.set()

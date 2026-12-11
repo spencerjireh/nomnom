@@ -1,0 +1,3 @@
+# Copy to .dev.vars for `wrangler dev`. Never commit .dev.vars.
+NOMNOM_HMAC_SECRET=dev-secret-change-me
+CORS_ORIGINS=http://localhost:5173

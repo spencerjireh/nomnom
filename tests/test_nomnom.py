@@ -27,7 +27,7 @@ import pytest
 from ._target import nomnom
 
 # Sealed attachment blobs for tests that fake the relay's post functions:
-# (slot_id, blob_id) -> sealed bytes. `_file_post` fills it; the autouse
+# (post_id, blob_id) -> sealed bytes. `_file_post` fills it; the autouse
 # fixture below serves reads from it and captures uploads into it.
 _BLOB_STORE: dict = {}
 
@@ -37,10 +37,10 @@ def _blob_store(monkeypatch):
     _BLOB_STORE.clear()
     real_get = nomnom._relay_get_blob
 
-    def fake_get(relay, feed_id, auth_key, slot_id, blob_id):
-        if (slot_id, blob_id) in _BLOB_STORE:
-            return _BLOB_STORE[(slot_id, blob_id)]
-        return real_get(relay, feed_id, auth_key, slot_id, blob_id)
+    def fake_get(relay, feed_id, auth_key, post_id, blob_id):
+        if (post_id, blob_id) in _BLOB_STORE:
+            return _BLOB_STORE[(post_id, blob_id)]
+        return real_get(relay, feed_id, auth_key, post_id, blob_id)
 
     monkeypatch.setattr(nomnom, "_relay_get_blob", fake_get)
     yield
@@ -52,8 +52,8 @@ def _capture_blobs(monkeypatch) -> None:
     monkeypatch.setattr(
         nomnom,
         "_relay_put_blob",
-        lambda relay, fid, key, slot_id, blob_id, body: _BLOB_STORE.__setitem__(
-            (slot_id, blob_id), body
+        lambda relay, fid, key, post_id, blob_id, body: _BLOB_STORE.__setitem__(
+            (post_id, blob_id), body
         ),
     )
 
@@ -62,7 +62,7 @@ def _file_post(
     *,
     feed_key,
     feed_id,
-    slot_id,
+    post_id,
     sender_member_id,
     sender_sig_priv_hex,
     sender_sig_pub_hex,
@@ -80,11 +80,11 @@ def _file_post(
         "ch": nomnom.hashlib.sha256(body).hexdigest(),
         "mime": "application/octet-stream",
     }
-    _BLOB_STORE[(slot_id, att["bid"])] = nomnom.blob_seal(feed_key=feed_key, data=body)
+    _BLOB_STORE[(post_id, att["bid"])] = nomnom.blob_seal(feed_key=feed_key, data=body)
     return nomnom.feed_seal(
         feed_key=feed_key,
         feed_id=feed_id,
-        slot_id=slot_id,
+        post_id=post_id,
         sender_member_id=sender_member_id,
         sender_sig_priv_hex=sender_sig_priv_hex,
         sender_sig_pub_hex=sender_sig_pub_hex,
@@ -95,19 +95,19 @@ def _file_post(
 
 
 def _sent_file(post: dict, feed) -> tuple:
-    """Open a post captured from `_relay_put_feed_slot` and its one
+    """Open a post captured from `_relay_put_post` and its one
     attachment. Returns (opened post, filename, file bytes)."""
     opened = nomnom.feed_open(
         feed_key=_TEST_FEED_KEY,
         feed_id=feed.feed_id,
         blob=post["body"],
-        expect_slot_id=post["slot_id"],
+        expect_post_id=post["post_id"],
     )
     assert len(opened["att"]) == 1
     att = opened["att"][0]
     data = nomnom.blob_open(
         feed_key=_TEST_FEED_KEY,
-        blob=_BLOB_STORE[(post["slot_id"], att["bid"])],
+        blob=_BLOB_STORE[(post["post_id"], att["bid"])],
         attachment=att,
     )
     return opened, att["fn"], data
@@ -4284,11 +4284,11 @@ class TestCmdSendFeed:
         def fake_list_members(host, fid, fkey, *, since_ts=0, wait_ms=0):
             return {"members": feed.members_cache}
 
-        def fake_put_slot(host, fid, fkey, slot_id, body, rev=1):
-            posts.append({"slot_id": slot_id, "body": body, "feed_id": fid})
+        def fake_put_slot(host, fid, fkey, post_id, body, rev=1):
+            posts.append({"post_id": post_id, "body": body, "feed_id": fid})
 
         monkeypatch.setattr(nomnom, "_relay_list_members", fake_list_members)
-        monkeypatch.setattr(nomnom, "_relay_put_feed_slot", fake_put_slot)
+        monkeypatch.setattr(nomnom, "_relay_put_post", fake_put_slot)
         _capture_blobs(monkeypatch)
         return tmp_path, feed, posts
 
@@ -4308,7 +4308,7 @@ class TestCmdSendFeed:
         assert opened["att"][0]["mime"] == "text/plain"
         assert opened["smid"] == feed.member_id
         # The sender will not download its own post back.
-        assert posts[0]["slot_id"] in nomnom._the_channel().seen_slots
+        assert posts[0]["post_id"] in nomnom._the_channel().seen_slots
 
     def test_send_warns_on_lonely_channel(self, env, capsys):
         tmp_path, feed, _ = env
@@ -4360,9 +4360,9 @@ class TestSendDestination:
         )
         monkeypatch.setattr(
             nomnom,
-            "_relay_put_feed_slot",
-            lambda host, fid, fkey, slot_id, body, rev=1: posts.append(
-                {"slot_id": slot_id, "body": body, "feed_id": fid},
+            "_relay_put_post",
+            lambda host, fid, fkey, post_id, body, rev=1: posts.append(
+                {"post_id": post_id, "body": body, "feed_id": fid},
             ),
         )
         _capture_blobs(monkeypatch)
@@ -4473,7 +4473,7 @@ class TestReceiveOnePostSkipsOwn:
         )
         feed_key = _TEST_FEED_KEY
         blob = _file_post(
-            slot_id="s1",
+            post_id="s1",
             feed_key=feed_key,
             feed_id=feed.feed_id,
             sender_member_id=member_id,
@@ -4482,14 +4482,14 @@ class TestReceiveOnePostSkipsOwn:
             filename="mine.txt",
             body=b"loopback",
         )
-        monkeypatch.setattr(nomnom, "_relay_get_feed_slot", lambda *a, **k: blob)
+        monkeypatch.setattr(nomnom, "_relay_get_post", lambda *a, **k: blob)
         monkeypatch.chdir(tmp_path)
         res = nomnom._receive_one_post(
             feed=feed,
             relay={"url": "https://relay.example.com"},
             auth_key=b"a" * 32,
             feed_key=feed_key,
-            slot_id="s1",
+            post_id="s1",
         )
         assert res is None
         # Nothing written back to disk.
@@ -4527,7 +4527,7 @@ class TestCmdReceiveFeed:
 
         feed_key = _TEST_FEED_KEY
         bob_post = _file_post(
-            slot_id="slot-1",
+            post_id="slot-1",
             feed_key=feed_key,
             feed_id=token,
             sender_member_id=bob_member,
@@ -4537,7 +4537,7 @@ class TestCmdReceiveFeed:
             body=b"hello alice",
         )
 
-        slots: list = [{"seq": 2, "slot_id": "slot-1", "created_at": 1, "body": bob_post}]
+        slots: list = [{"seq": 2, "post_id": "slot-1", "created_at": 1, "body": bob_post}]
 
         def fake_list_slots(host, fid, fkey, *, since_seq=0, wait_ms=0):
             fresh = sorted(
@@ -4548,18 +4548,18 @@ class TestCmdReceiveFeed:
                 # Simulate a 30s timeout returning empty (avoid actually sleeping).
                 return []
             return [
-                {"seq": s["seq"], "slot_id": s["slot_id"], "created_at": s["created_at"]}
+                {"seq": s["seq"], "post_id": s["post_id"], "created_at": s["created_at"]}
                 for s in fresh
             ]
 
-        def fake_get_slot(host, fid, fkey, slot_id, rev=1):
+        def fake_get_slot(host, fid, fkey, post_id, rev=1):
             for s in slots:
-                if s["slot_id"] == slot_id:
+                if s["post_id"] == post_id:
                     return s["body"]
             return None
 
-        monkeypatch.setattr(nomnom, "_relay_list_feed_slots", fake_list_slots)
-        monkeypatch.setattr(nomnom, "_relay_get_feed_slot", fake_get_slot)
+        monkeypatch.setattr(nomnom, "_relay_list_posts", fake_list_slots)
+        monkeypatch.setattr(nomnom, "_relay_get_post", fake_get_slot)
         return tmp_path, feed, slots
 
     def test_receive_once_decodes_post(self, env, capsys, monkeypatch):
@@ -4579,7 +4579,7 @@ class TestCmdReceiveFeed:
         alice_ident = nomnom._load_identity()
         feed_key = _TEST_FEED_KEY
         alice_post = _file_post(
-            slot_id="slot-0",
+            post_id="slot-0",
             feed_key=feed_key,
             feed_id=feed.feed_id,
             sender_member_id=feed.member_id,
@@ -4588,7 +4588,7 @@ class TestCmdReceiveFeed:
             filename="echo.txt",
             body=b"my own",
         )
-        slots.insert(0, {"seq": 1, "slot_id": "slot-0", "created_at": 1, "body": alice_post})
+        slots.insert(0, {"seq": 1, "post_id": "slot-0", "created_at": 1, "body": alice_post})
         rc = nomnom.cmd_receive(once=True)
         assert rc == 0
         # Only bob's file was written; alice's echo was skipped.
@@ -4616,39 +4616,39 @@ class TestCmdReceiveFeed:
         nomnom._save_feeds_config(cfg)
         monkeypatch.setattr(
             nomnom,
-            "_relay_list_feed_slots",
+            "_relay_list_posts",
             lambda *a, **k: [],
         )
         rc = nomnom.cmd_receive(once=True)
         assert rc == 1
         assert "no transfer" in capsys.readouterr().err
 
-    def test_relay_get_feed_slot_maps_5xx_to_transient(self, monkeypatch):
+    def test_relay_get_post_maps_5xx_to_transient(self, monkeypatch):
         monkeypatch.setattr(
             nomnom,
             "_feed_request",
             lambda *a, **k: (503, b'{"error":"boom"}'),
         )
         with pytest.raises(nomnom.NomnomTransportError):
-            nomnom._relay_get_feed_slot("h", "fid", b"k" * 32, "slot-1")
+            nomnom._relay_get_post("h", "fid", b"k" * 32, "slot-1")
 
-    def test_relay_get_feed_slot_maps_network_error_to_transient(self, monkeypatch):
+    def test_relay_get_post_maps_network_error_to_transient(self, monkeypatch):
         def boom(*a, **k):
             raise nomnom.NomnomError("relay request failed: connection reset")
 
         monkeypatch.setattr(nomnom, "_feed_request", boom)
         with pytest.raises(nomnom.NomnomTransportError):
-            nomnom._relay_get_feed_slot("h", "fid", b"k" * 32, "slot-1")
+            nomnom._relay_get_post("h", "fid", b"k" * 32, "slot-1")
 
-    def test_relay_get_feed_slot_404_is_none(self, monkeypatch):
+    def test_relay_get_post_404_is_none(self, monkeypatch):
         monkeypatch.setattr(nomnom, "_feed_request", lambda *a, **k: (404, b""))
-        assert nomnom._relay_get_feed_slot("h", "fid", b"k" * 32, "slot-1") is None
+        assert nomnom._relay_get_post("h", "fid", b"k" * 32, "slot-1") is None
 
     def test_receive_and_report_propagates_transient(self, monkeypatch):
         def boom(*a, **k):
             raise nomnom.NomnomTransportError("relay returned HTTP 503")
 
-        monkeypatch.setattr(nomnom, "_relay_get_feed_slot", boom)
+        monkeypatch.setattr(nomnom, "_relay_get_post", boom)
         feed = nomnom.Feed(
             name="home",
             feed_id="tok",
@@ -4663,7 +4663,7 @@ class TestCmdReceiveFeed:
                 relay={"url": "https://h"},
                 auth_key=b"a" * 32,
                 feed_key=b"k" * 32,
-                slot_id="s",
+                post_id="s",
             )
 
     def test_receive_and_report_swallows_permanent(self, monkeypatch, capsys):
@@ -4672,7 +4672,7 @@ class TestCmdReceiveFeed:
         # which the loops treat as advance-safe.
         monkeypatch.setattr(
             nomnom,
-            "_relay_get_feed_slot",
+            "_relay_get_post",
             lambda *a, **k: b"not-a-feed-blob",
         )
         feed = nomnom.Feed(
@@ -4688,7 +4688,7 @@ class TestCmdReceiveFeed:
             relay={"url": "https://h"},
             auth_key=b"a" * 32,
             feed_key=b"k" * 32,
-            slot_id="s",
+            post_id="s",
         )
         assert landed is False
         assert "warning" in capsys.readouterr().err
@@ -4702,13 +4702,13 @@ class TestCmdReceiveFeed:
         real_body = slots[0]["body"]
         calls = {"n": 0}
 
-        def flaky_get_slot(host, fid, fkey, slot_id, rev=1):
+        def flaky_get_slot(host, fid, fkey, post_id, rev=1):
             calls["n"] += 1
             if calls["n"] == 1:
                 raise nomnom.NomnomTransportError("relay returned HTTP 503")
             return real_body
 
-        monkeypatch.setattr(nomnom, "_relay_get_feed_slot", flaky_get_slot)
+        monkeypatch.setattr(nomnom, "_relay_get_post", flaky_get_slot)
         rc = nomnom.cmd_receive(once=True)
         assert rc == 0
         # The post was retried, not skipped.
@@ -4733,7 +4733,7 @@ class TestCmdReceiveFeed:
         # under the same member id is not possible, so reuse alice's echo as a
         # skip-safe second entry: it must NOT be processed before slot-1 lands.
         alice_post = _file_post(
-            slot_id="slot-2",
+            post_id="slot-2",
             feed_key=feed_key,
             feed_id=feed.feed_id,
             sender_member_id=feed.member_id,
@@ -4743,17 +4743,17 @@ class TestCmdReceiveFeed:
             body=b"my own",
         )
         del bob_member, bob_pub
-        slots.append({"seq": 3, "slot_id": "slot-2", "created_at": 2, "body": alice_post})
-        real_bodies = {s["slot_id"]: s["body"] for s in slots}
+        slots.append({"seq": 3, "post_id": "slot-2", "created_at": 2, "body": alice_post})
+        real_bodies = {s["post_id"]: s["body"] for s in slots}
         fetched: list = []
 
-        def flaky_get_slot(host, fid, fkey, slot_id, rev=1):
-            fetched.append(slot_id)
+        def flaky_get_slot(host, fid, fkey, post_id, rev=1):
+            fetched.append(post_id)
             if len(fetched) == 1:
                 raise nomnom.NomnomTransportError("relay returned HTTP 503")
-            return real_bodies[slot_id]
+            return real_bodies[post_id]
 
-        monkeypatch.setattr(nomnom, "_relay_get_feed_slot", flaky_get_slot)
+        monkeypatch.setattr(nomnom, "_relay_get_post", flaky_get_slot)
         rc = nomnom.cmd_receive(once=True)
         assert rc == 0
         # First attempt failed on slot-1 and stopped the batch; the re-list
@@ -4795,7 +4795,7 @@ class TestCmdReceiveContinuous:
         nomnom._save_feeds_config(cfg)
         feed_key = _TEST_FEED_KEY
         bob_post = _file_post(
-            slot_id="slot-1",
+            post_id="slot-1",
             feed_key=feed_key,
             feed_id=token,
             sender_member_id=bob_member,
@@ -4811,8 +4811,8 @@ class TestCmdReceiveContinuous:
         )
         monkeypatch.setattr(
             nomnom,
-            "_relay_get_feed_slot",
-            lambda h, f, k, slot_id, rev=1: bob_post,
+            "_relay_get_post",
+            lambda h, f, k, post_id, rev=1: bob_post,
         )
         return tmp_path, feed, bob_post
 
@@ -4820,7 +4820,7 @@ class TestCmdReceiveContinuous:
         tmp_path, feed, _ = env
         monkeypatch.chdir(tmp_path)
         seen_since: list[int] = []
-        batches = [[{"seq": 5, "slot_id": "slot-1", "created_at": 1}]]
+        batches = [[{"seq": 5, "post_id": "slot-1", "created_at": 1}]]
 
         def fake_list(host, fid, fkey, *, since_seq=0, wait_ms=0):
             seen_since.append(since_seq)
@@ -4828,7 +4828,7 @@ class TestCmdReceiveContinuous:
                 return batches.pop(0)
             raise KeyboardInterrupt  # the user stops the watch
 
-        monkeypatch.setattr(nomnom, "_relay_list_feed_slots", fake_list)
+        monkeypatch.setattr(nomnom, "_relay_list_posts", fake_list)
         rc = nomnom.cmd_receive()
         assert rc == 0  # received something → clean exit
         assert (tmp_path / "from-bob.txt").read_bytes() == b"hello alice"
@@ -4845,8 +4845,8 @@ class TestCmdReceiveContinuous:
         tmp_path, feed, _ = env
         monkeypatch.chdir(tmp_path)
         batches = [
-            [{"seq": 5, "slot_id": "slot-1", "created_at": 1, "rev": 1}],
-            [{"seq": 6, "slot_id": "slot-1", "created_at": 1, "rev": 1, "pinned": 1}],
+            [{"seq": 5, "post_id": "slot-1", "created_at": 1, "rev": 1}],
+            [{"seq": 6, "post_id": "slot-1", "created_at": 1, "rev": 1, "pinned": 1}],
         ]
 
         def fake_list(host, fid, fkey, *, since_seq=0, wait_ms=0):
@@ -4854,7 +4854,7 @@ class TestCmdReceiveContinuous:
                 return batches.pop(0)
             raise KeyboardInterrupt
 
-        monkeypatch.setattr(nomnom, "_relay_list_feed_slots", fake_list)
+        monkeypatch.setattr(nomnom, "_relay_list_posts", fake_list)
         assert nomnom.cmd_receive() == 0
         assert sorted(p.name for p in tmp_path.glob("from-bob*")) == ["from-bob.txt"]
         assert nomnom._the_channel().last_seq == 6
@@ -4865,17 +4865,17 @@ class TestCmdReceiveContinuous:
         fetched: list[str] = []
         monkeypatch.setattr(
             nomnom,
-            "_relay_get_feed_slot",
-            lambda h, f, k, slot_id, rev=1: fetched.append(slot_id),
+            "_relay_get_post",
+            lambda h, f, k, post_id, rev=1: fetched.append(post_id),
         )
-        batches = [[{"seq": 9, "slot_id": "gone", "created_at": 1, "deleted": 1}]]
+        batches = [[{"seq": 9, "post_id": "gone", "created_at": 1, "deleted": 1}]]
 
         def fake_list(host, fid, fkey, *, since_seq=0, wait_ms=0):
             if batches:
                 return batches.pop(0)
             raise KeyboardInterrupt
 
-        monkeypatch.setattr(nomnom, "_relay_list_feed_slots", fake_list)
+        monkeypatch.setattr(nomnom, "_relay_list_posts", fake_list)
         assert nomnom.cmd_receive() == 130
         assert fetched == []
         assert nomnom._the_channel().last_seq == 9
@@ -4893,7 +4893,7 @@ class TestCmdReceiveContinuous:
         note = nomnom.feed_seal(
             feed_key=_TEST_FEED_KEY,
             feed_id=feed.feed_id,
-            slot_id="note-1",
+            post_id="note-1",
             sender_member_id="c" * 32,
             sender_sig_priv_hex=seed.hex(),
             sender_sig_pub_hex=pub.hex(),
@@ -4901,13 +4901,13 @@ class TestCmdReceiveContinuous:
         )
         monkeypatch.setattr(
             nomnom,
-            "_relay_get_feed_slot",
-            lambda h, f, k, slot_id, rev=1: note,
+            "_relay_get_post",
+            lambda h, f, k, post_id, rev=1: note,
         )
         monkeypatch.setattr(
             nomnom,
-            "_relay_list_feed_slots",
-            lambda *a, **k: [{"seq": 7, "slot_id": "note-1", "created_at": 1}],
+            "_relay_list_posts",
+            lambda *a, **k: [{"seq": 7, "post_id": "note-1", "created_at": 1}],
         )
         assert nomnom.cmd_receive(once=True) == 0
         out = capsys.readouterr()
@@ -4923,15 +4923,15 @@ class TestCmdReceiveContinuous:
         nomnom._save_feeds_config(cfg)
         fetched: list[str] = []
 
-        def counting_get(host, fid, fkey, slot_id, rev=1):
-            fetched.append(slot_id)
+        def counting_get(host, fid, fkey, post_id, rev=1):
+            fetched.append(post_id)
             return b""
 
-        monkeypatch.setattr(nomnom, "_relay_get_feed_slot", counting_get)
+        monkeypatch.setattr(nomnom, "_relay_get_post", counting_get)
         batches = [
             [
-                {"seq": 4, "slot_id": "old", "created_at": 1},
-                {"seq": 5, "slot_id": "cur", "created_at": 1},
+                {"seq": 4, "post_id": "old", "created_at": 1},
+                {"seq": 5, "post_id": "cur", "created_at": 1},
             ]
         ]
 
@@ -4940,7 +4940,7 @@ class TestCmdReceiveContinuous:
                 return batches.pop(0)
             raise KeyboardInterrupt
 
-        monkeypatch.setattr(nomnom, "_relay_list_feed_slots", fake_list)
+        monkeypatch.setattr(nomnom, "_relay_list_posts", fake_list)
         rc = nomnom.cmd_receive()
         assert rc == 130  # nothing received → SIGINT status
         assert fetched == []
@@ -4988,7 +4988,7 @@ class TestRelayConfig:
 
 class TestRelayHmac:
     def test_headers_have_expected_shape(self):
-        h = nomnom._relay_hmac_headers("secret-xyz", "PUT", "/slots/abc")
+        h = nomnom._relay_hmac_headers("secret-xyz", "PUT", "/posts/abc")
         assert h["User-Agent"].startswith("nomnom-relay-client/")
         auth = h["Authorization"]
         assert auth.startswith("NMNM-HMAC-SHA256 ")
@@ -5002,8 +5002,9 @@ class TestRelayHmac:
         # Pin time so the timestamp is stable, then check the MAC matches a
         # hand-computed value.
         monkeypatch.setattr(nomnom.time, "time", lambda: 1_700_000_000)
-        h = nomnom._relay_hmac_headers("topsecret", "GET", "/slots/foo")
-        msg = b"GET\n/slots/foo\n1700000000"
+        h = nomnom._relay_hmac_headers("topsecret", "GET", "/posts/foo?wait=5&since=2")
+        # method, path, sorted query, timestamp, empty body hash
+        msg = b"GET\n/posts/foo\nsince=2&wait=5\n1700000000\n"
         import hashlib as _h
         import hmac as _hmac
 
@@ -5019,7 +5020,7 @@ class _MockRelay:
     auth schemes the way the real Worker does (relay HMAC on POST /feeds and
     GET /auth; the auth key registered at mint everywhere else, with one 401
     for both an unknown feed and a wrong key), keeps feeds + posts in
-    dicts, and serves the long-poll on /feeds/:id/slots. Used by integration
+    dicts, and serves the long-poll on /feeds/:id/posts. Used by integration
     tests to exercise the Python HTTP client without touching Cloudflare."""
 
     def __init__(self, secret: str = "test-secret"):
@@ -5036,8 +5037,8 @@ class _MockRelay:
         # Set to a byte count to make attachment uploads above it fail 507.
         self.quota = None
         # feed_id -> {"created_at", "members": {mid: card}, "seq",
-        #   "rows": {slot_id: {seq, slot_id, created_at, size, rev, pinned, deleted}},
-        #   "bodies": {(slot_id, rev): bytes}, "blobs": {(slot_id, blob_id): bytes}}
+        #   "rows": {post_id: {seq, post_id, created_at, size, rev, pinned, deleted}},
+        #   "bodies": {(post_id, rev): bytes}, "blobs": {(post_id, blob_id): bytes}}
         self.feeds: dict = {}
         self.lock = _t.Lock()
         self.post_event = _t.Event()
@@ -5062,8 +5063,15 @@ class _MockRelay:
             if abs(int(_time.time()) - ts_int) > 300:
                 handler.send_error(401, "clock-skew")
                 return False
-            path_only = handler.path.split("?", 1)[0]
-            msg = f"{handler.command}\n{path_only}\n{ts}".encode()
+            path_only, _, query = handler.path.partition("?")
+            pairs = sorted(
+                tuple(kv.split("=", 1))
+                for kv in query.split("&")
+                if "=" in kv and kv[:5] != "auth="
+            )
+            canon = "&".join(f"{k}={v}" for k, v in pairs)
+            body_hash = handler.headers.get("X-Nomnom-Sha256", "")
+            msg = f"{handler.command}\n{path_only}\n{canon}\n{ts}\n{body_hash}".encode()
             expected = _hm.new(key, msg, _h.sha256).hexdigest()
             if not _hm.compare_digest(expected, mac.lower()):
                 body = b'{"error":"unauthorized"}'
@@ -5107,7 +5115,7 @@ class _MockRelay:
             def _feed(self):
                 """Verify the feed-key MAC and return (feed_id, feed, subpath) or None."""
                 path = self.path.split("?", 1)[0]
-                m = re.match(r"^/feeds/([A-Za-z0-9_-]{8,32})(/.*)?$", path)
+                m = re.match(r"^/feeds/([A-Za-z0-9_-]{22})(/.*)?$", path)
                 if not m:
                     self.send_error(404, "not-found")
                     return None
@@ -5124,11 +5132,7 @@ class _MockRelay:
             def do_GET(self):
                 path = self.path.split("?", 1)[0]
                 if path == "/health":
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/plain")
-                    self.send_header("Content-Length", "2")
-                    self.end_headers()
-                    self.wfile.write(b"ok")
+                    self._json(200, {"ok": True, "version": "test", "schema": 3})
                     return
                 if path == "/auth":
                     if _check_mac(self, relay.secret.encode(), "NMNM-HMAC-SHA256 "):
@@ -5146,9 +5150,9 @@ class _MockRelay:
                 if sub == "/members":
                     with relay.lock:
                         members = list(feed["members"].values())
-                    self._json(200, {"members": members, "fresh": []})
+                    self._json(200, {"members": members, "cursor": len(members)})
                     return
-                if sub == "/slots":
+                if sub == "/posts":
                     q = self._query()
                     since = q.get("since", 0)
                     deadline = _time.time() + q.get("wait", 0) / 1000.0
@@ -5159,14 +5163,14 @@ class _MockRelay:
                                 key=lambda r: r["seq"],
                             )
                         if fresh or _time.time() >= deadline:
-                            self._json(200, {"slots": fresh})
+                            self._json(200, {"posts": fresh})
                             return
                         relay.post_event.wait(0.1)
                         relay.post_event.clear()
-                m = re.match(r"^/slots/([A-Za-z0-9_-]{1,128})()$", sub) or re.match(
-                    r"^/slots/([A-Za-z0-9_-]{1,128})/rev/(\d+)$", sub
+                m = re.match(r"^/posts/([A-Za-z0-9_-]{1,128})()$", sub) or re.match(
+                    r"^/posts/([A-Za-z0-9_-]{1,128})/rev/(\d+)$", sub
                 )
-                mb = re.match(r"^/slots/([A-Za-z0-9_-]{1,128})/blobs/([A-Za-z0-9_-]{1,64})$", sub)
+                mb = re.match(r"^/posts/([A-Za-z0-9_-]{1,128})/blobs/([A-Za-z0-9_-]{1,64})$", sub)
                 if m or mb:
                     with relay.lock:
                         if mb:
@@ -5227,6 +5231,11 @@ class _MockRelay:
                 feed_id, feed, sub = got
                 clen = int(self.headers.get("Content-Length", "0"))
                 body = self.rfile.read(clen) if clen > 0 else b""
+                # The signature covered the declared hash; the body must match it.
+                declared = self.headers.get("X-Nomnom-Sha256", "")
+                if (body or declared) and _h.sha256(body).hexdigest() != declared:
+                    self._json(400, {"error": "body-hash-mismatch"})
+                    return
                 m = re.match(r"^/members/([A-Za-z0-9_-]{8,64})$", sub)
                 if m:
                     try:
@@ -5238,7 +5247,7 @@ class _MockRelay:
                         feed["members"][m.group(1)] = dict(card, joined_at=int(_time.time()))
                     self._empty(204)
                     return
-                m = re.match(r"^/slots/([A-Za-z0-9_-]{1,128})$", sub)
+                m = re.match(r"^/posts/([A-Za-z0-9_-]{1,128})$", sub)
                 if m:
                     if clen > 256 * 1024 * 1024:
                         self._json(413, {"error": "payload-too-large"})
@@ -5246,13 +5255,13 @@ class _MockRelay:
                     sid = m.group(1)
                     with relay.lock:
                         if sid in feed["rows"]:
-                            self._json(409, {"error": "slot-occupied"})
+                            self._json(409, {"error": "post-exists"})
                             return
                         feed["bodies"][(sid, 1)] = body
                         feed["seq"] += 1
                         feed["rows"][sid] = {
                             "seq": feed["seq"],
-                            "slot_id": sid,
+                            "post_id": sid,
                             "created_at": int(_time.time()),
                             "size": len(body),
                             "rev": 1,
@@ -5262,7 +5271,7 @@ class _MockRelay:
                     relay.post_event.set()
                     self._empty(204)
                     return
-                m = re.match(r"^/slots/([A-Za-z0-9_-]{1,128})/rev/(\d+)$", sub)
+                m = re.match(r"^/posts/([A-Za-z0-9_-]{1,128})/rev/(\d+)$", sub)
                 if m:
                     sid, rev = m.group(1), int(m.group(2))
                     with relay.lock:
@@ -5280,11 +5289,11 @@ class _MockRelay:
                     relay.post_event.set()
                     self._empty(204)
                     return
-                m = re.match(r"^/slots/([A-Za-z0-9_-]{1,128})/pin$", sub)
+                m = re.match(r"^/posts/([A-Za-z0-9_-]{1,128})/pin$", sub)
                 if m:
                     self._pin(feed, m.group(1), 1)
                     return
-                m = re.match(r"^/slots/([A-Za-z0-9_-]{1,128})/blobs/([A-Za-z0-9_-]{1,64})$", sub)
+                m = re.match(r"^/posts/([A-Za-z0-9_-]{1,128})/blobs/([A-Za-z0-9_-]{1,64})$", sub)
                 if m:
                     key = (m.group(1), m.group(2))
                     with relay.lock:
@@ -5327,11 +5336,11 @@ class _MockRelay:
                         feed["members"].pop(m.group(1), None)
                     self._empty(204)
                     return
-                m = re.match(r"^/slots/([A-Za-z0-9_-]{1,128})/pin$", sub)
+                m = re.match(r"^/posts/([A-Za-z0-9_-]{1,128})/pin$", sub)
                 if m:
                     self._pin(feed, m.group(1), 0)
                     return
-                m = re.match(r"^/slots/([A-Za-z0-9_-]{1,128})$", sub)
+                m = re.match(r"^/posts/([A-Za-z0-9_-]{1,128})$", sub)
                 if m:
                     sid = m.group(1)
                     with relay.lock:
@@ -5411,23 +5420,23 @@ class TestRelayHttp:
         cfg = mock_relay.cfg()
         fid, key = _mint(cfg)
         st, _ = nomnom._feed_request(
-            cfg, key, "PUT", f"/feeds/{fid}/slots/abc-xyz", body=b"hello world"
+            cfg, key, "PUT", f"/feeds/{fid}/posts/abc-xyz", body=b"hello world"
         )
         assert st == 204
-        st, got = nomnom._feed_request(cfg, key, "GET", f"/feeds/{fid}/slots/abc-xyz")
+        st, got = nomnom._feed_request(cfg, key, "GET", f"/feeds/{fid}/posts/abc-xyz")
         assert (st, got) == (200, b"hello world")
         # Broadcast model: a second GET still finds it.
-        st, got = nomnom._feed_request(cfg, key, "GET", f"/feeds/{fid}/slots/abc-xyz")
+        st, got = nomnom._feed_request(cfg, key, "GET", f"/feeds/{fid}/posts/abc-xyz")
         assert (st, got) == (200, b"hello world")
 
     def test_put_conflict_is_409(self, mock_relay):
         cfg = mock_relay.cfg()
         fid, key = _mint(cfg)
         assert (
-            nomnom._feed_request(cfg, key, "PUT", f"/feeds/{fid}/slots/dupe", body=b"first")[0]
+            nomnom._feed_request(cfg, key, "PUT", f"/feeds/{fid}/posts/dupe", body=b"first")[0]
             == 204
         )
-        st, body = nomnom._feed_request(cfg, key, "PUT", f"/feeds/{fid}/slots/dupe", body=b"second")
+        st, body = nomnom._feed_request(cfg, key, "PUT", f"/feeds/{fid}/posts/dupe", body=b"second")
         assert st == 409
         with pytest.raises(nomnom.NomnomError):
             nomnom._raise_feed_error(st, body)
@@ -5465,7 +5474,7 @@ class TestRelayHttp:
 
     def test_oversized_body_rejected_client_side(self, mock_relay):
         with pytest.raises(nomnom.NomnomError) as exc:
-            nomnom._relay_put_feed_slot(
+            nomnom._relay_put_post(
                 {"url": "http://127.0.0.1"},
                 "feedfeedfeed",
                 b"k" * 32,
@@ -5498,34 +5507,34 @@ class TestRelayHttp:
 
         def receiver():
             st, body = nomnom._feed_request(
-                cfg, key, "GET", f"/feeds/{fid}/slots?since=0&wait=3000"
+                cfg, key, "GET", f"/feeds/{fid}/posts?since=0&wait=3000"
             )
-            result_q.append((st, json.loads(body)["slots"]))
+            result_q.append((st, json.loads(body)["posts"]))
 
         t = threading.Thread(target=receiver, daemon=True)
         t.start()
         time.sleep(0.2)  # let the poller establish
-        nomnom._feed_request(cfg, key, "PUT", f"/feeds/{fid}/slots/lp", body=b"delivered")
+        nomnom._feed_request(cfg, key, "PUT", f"/feeds/{fid}/posts/lp", body=b"delivered")
         t.join(timeout=2.0)
         assert len(result_q) == 1
         st, slots = result_q[0]
         assert st == 200
-        assert [s["slot_id"] for s in slots] == ["lp"]
+        assert [s["post_id"] for s in slots] == ["lp"]
         assert slots[0]["seq"] == 1
 
     def test_slots_long_poll_timeout_returns_empty(self, mock_relay):
         cfg = mock_relay.cfg()
         fid, key = _mint(cfg)
-        st, body = nomnom._feed_request(cfg, key, "GET", f"/feeds/{fid}/slots?since=0&wait=300")
-        assert st == 200 and json.loads(body)["slots"] == []
+        st, body = nomnom._feed_request(cfg, key, "GET", f"/feeds/{fid}/posts?since=0&wait=300")
+        assert st == 200 and json.loads(body)["posts"] == []
 
     def test_delete_post_then_404(self, mock_relay):
         cfg = mock_relay.cfg()
         fid, key = _mint(cfg)
-        nomnom._feed_request(cfg, key, "PUT", f"/feeds/{fid}/slots/gone", body=b"x")
-        assert nomnom._feed_request(cfg, key, "DELETE", f"/feeds/{fid}/slots/gone")[0] == 204
-        assert nomnom._feed_request(cfg, key, "DELETE", f"/feeds/{fid}/slots/gone")[0] == 404
-        assert nomnom._feed_request(cfg, key, "GET", f"/feeds/{fid}/slots/gone")[0] == 404
+        nomnom._feed_request(cfg, key, "PUT", f"/feeds/{fid}/posts/gone", body=b"x")
+        assert nomnom._feed_request(cfg, key, "DELETE", f"/feeds/{fid}/posts/gone")[0] == 204
+        assert nomnom._feed_request(cfg, key, "DELETE", f"/feeds/{fid}/posts/gone")[0] == 404
+        assert nomnom._feed_request(cfg, key, "GET", f"/feeds/{fid}/posts/gone")[0] == 404
 
 
 class TestFeedOverHttp:
@@ -5591,33 +5600,33 @@ class TestFeedOverHttp:
             [("a.txt", b"alpha"), ("photo.png", b"\x89PNG....")],
         )
         assert others == 1
-        rows = nomnom._relay_list_feed_slots(cfg, alice.feed_id, key)
-        assert [(r["slot_id"], r["rev"], r["deleted"]) for r in rows] == [(slot, 1, 0)]
+        rows = nomnom._relay_list_posts(cfg, alice.feed_id, key)
+        assert [(r["post_id"], r["rev"], r["deleted"]) for r in rows] == [(slot, 1, 0)]
 
         out = tmp_path / "inbox"
         out.mkdir()
         monkeypatch.chdir(out)
-        res = nomnom._receive_one_post(**self._ctx(cfg, key, bob), slot_id=slot)
+        res = nomnom._receive_one_post(**self._ctx(cfg, key, bob), post_id=slot)
         assert res["sender"] == "alice"
         assert res["text"] == "see attached #work"
         assert [(fn, n) for fn, n, _ in res["files"]] == [("a.txt", 5), ("photo.png", 8)]
         assert (out / "a.txt").read_bytes() == b"alpha"
         assert (out / "photo.png").read_bytes() == b"\x89PNG...."
         # The sender never downloads its own post.
-        assert nomnom._receive_one_post(**self._ctx(cfg, key, alice), slot_id=slot) is None
+        assert nomnom._receive_one_post(**self._ctx(cfg, key, alice), post_id=slot) is None
         # The relay holds ciphertext only.
         assert all(b"alpha" not in v for v in mock_relay_bytes(cfg))
 
     def test_edit_pin_and_delete_travel_through_the_cursor(self, pair):
         cfg, key, alice, bob, ident = pair
         slot, _ = nomnom._feed_post(alice, "first draft", [("a.txt", b"alpha")])
-        post = nomnom._fetch_post(**self._ctx(cfg, key, bob), slot_id=slot)
-        cursor = nomnom._relay_list_feed_slots(cfg, alice.feed_id, key)[-1]["seq"]
+        post = nomnom._fetch_post(**self._ctx(cfg, key, bob), post_id=slot)
+        cursor = nomnom._relay_list_posts(cfg, alice.feed_id, key)[-1]["seq"]
 
         edited = nomnom.feed_seal(
             feed_key=_TEST_FEED_KEY,
             feed_id=alice.feed_id,
-            slot_id=slot,
+            post_id=slot,
             sender_member_id=alice.member_id,
             sender_sig_priv_hex=ident["sig_priv"],
             sender_sig_pub_hex=ident["sig_pub"],
@@ -5627,37 +5636,37 @@ class TestFeedOverHttp:
             posted_at=post["pa"],
             edited_at=post["pa"] + 60,
         )
-        nomnom._relay_put_feed_slot(cfg, alice.feed_id, key, slot, edited, rev=2)
-        (row,) = nomnom._relay_list_feed_slots(cfg, alice.feed_id, key, since_seq=cursor)
-        assert (row["slot_id"], row["rev"]) == (slot, 2)
-        again = nomnom._fetch_post(**self._ctx(cfg, key, bob), slot_id=slot, rev=2)
+        nomnom._relay_put_post(cfg, alice.feed_id, key, slot, edited, rev=2)
+        (row,) = nomnom._relay_list_posts(cfg, alice.feed_id, key, since_seq=cursor)
+        assert (row["post_id"], row["rev"]) == (slot, 2)
+        again = nomnom._fetch_post(**self._ctx(cfg, key, bob), post_id=slot, rev=2)
         assert (again["text"], again["pa"], again["ea"]) == ("final", post["pa"], post["pa"] + 60)
         # The attachment is untouched by a text edit.
         assert (
             nomnom._fetch_attachment(
                 **self._ctx(cfg, key, bob),
-                slot_id=slot,
+                post_id=slot,
                 attachment=again["att"][0],
             )
             == b"alpha"
         )
         # The old revision is gone, and asking for it is not an error.
-        assert nomnom._fetch_post(**self._ctx(cfg, key, bob), slot_id=slot, rev=1) is None
+        assert nomnom._fetch_post(**self._ctx(cfg, key, bob), post_id=slot, rev=1) is None
 
         # A second device still on revision 1 loses the race, and is told so.
         with pytest.raises(nomnom.NomnomError, match="changed on another device"):
-            nomnom._relay_put_feed_slot(cfg, alice.feed_id, key, slot, edited, rev=2)
+            nomnom._relay_put_post(cfg, alice.feed_id, key, slot, edited, rev=2)
 
         nomnom._relay_set_pinned(cfg, alice.feed_id, key, slot, True)
         nomnom._relay_set_pinned(cfg, alice.feed_id, key, slot, True)  # no-op
-        rows = nomnom._relay_list_feed_slots(cfg, alice.feed_id, key, since_seq=row["seq"])
+        rows = nomnom._relay_list_posts(cfg, alice.feed_id, key, since_seq=row["seq"])
         assert [(r["pinned"], r["seq"]) for r in rows] == [(1, row["seq"] + 1)]
 
-        nomnom._relay_delete_slot(cfg, alice.feed_id, key, slot)
-        nomnom._relay_delete_slot(cfg, alice.feed_id, key, slot)  # already gone: fine
-        (tomb,) = nomnom._relay_list_feed_slots(cfg, alice.feed_id, key, since_seq=rows[0]["seq"])
+        nomnom._relay_delete_post(cfg, alice.feed_id, key, slot)
+        nomnom._relay_delete_post(cfg, alice.feed_id, key, slot)  # already gone: fine
+        (tomb,) = nomnom._relay_list_posts(cfg, alice.feed_id, key, since_seq=rows[0]["seq"])
         assert (tomb["deleted"], tomb["size"], tomb["pinned"]) == (1, 0, 0)
-        assert nomnom._fetch_post(**self._ctx(cfg, key, bob), slot_id=slot, rev=2) is None
+        assert nomnom._fetch_post(**self._ctx(cfg, key, bob), post_id=slot, rev=2) is None
         assert nomnom._relay_get_blob(cfg, alice.feed_id, key, slot, post["att"][0]["bid"]) is None
         with pytest.raises(nomnom.NomnomError, match="not found"):
             nomnom._relay_set_pinned(cfg, alice.feed_id, key, slot, True)
@@ -5668,7 +5677,7 @@ class TestFeedOverHttp:
         with pytest.raises(nomnom.NomnomError, match="channel is full"):
             nomnom._feed_post(alice, "", [("big.bin", b"x" * 100)])
         # Nothing was published.
-        assert nomnom._relay_list_feed_slots(cfg, alice.feed_id, key) == []
+        assert nomnom._relay_list_posts(cfg, alice.feed_id, key) == []
 
     def test_post_needs_something_and_caps_attachments(self, pair):
         _cfg, _key, alice, _bob, _ = pair
@@ -5680,7 +5689,7 @@ class TestFeedOverHttp:
     def test_a_swapped_attachment_is_rejected(self, pair, mock_relay):
         cfg, key, alice, bob, _ = pair
         slot, _ = nomnom._feed_post(alice, "", [("a.txt", b"alpha")])
-        post = nomnom._fetch_post(**self._ctx(cfg, key, bob), slot_id=slot)
+        post = nomnom._fetch_post(**self._ctx(cfg, key, bob), post_id=slot)
         # A relay (or anyone with the password) swaps in another valid blob.
         feed = mock_relay.feeds[alice.feed_id]
         bkey = (slot, post["att"][0]["bid"])
@@ -5688,7 +5697,7 @@ class TestFeedOverHttp:
         with pytest.raises(nomnom.NomnomError, match="attachment rejected"):
             nomnom._fetch_attachment(
                 **self._ctx(cfg, key, bob),
-                slot_id=slot,
+                post_id=slot,
                 attachment=post["att"][0],
             )
 
@@ -5724,7 +5733,7 @@ class TestSharedFixtures:
                     feed_key=key,
                     feed_id=vectors["feedId"],
                     blob=blob,
-                    expect_slot_id=post["sid"],
+                    expect_post_id=post["sid"],
                     expect_rev=post["rev"],
                 )
                 == post
@@ -5733,7 +5742,7 @@ class TestSharedFixtures:
                 nomnom.feed_seal(
                     feed_key=key,
                     feed_id=vectors["feedId"],
-                    slot_id=post["sid"],
+                    post_id=post["sid"],
                     sender_member_id=post["smid"],
                     sender_sig_priv_hex=vectors["senderSigPrivHex"],
                     sender_sig_pub_hex=post["sik"],
@@ -5875,7 +5884,7 @@ class TestDefenseInDepth:
 
         monkeypatch.setattr(nomnom, "_relay_open", lambda _r: _BadConn())
         with pytest.raises(nomnom.NomnomError, match="oversized body"):
-            nomnom._relay_request(cfg, "GET", "/slots/x")
+            nomnom._relay_request(cfg, "GET", "/posts/x")
 
 
 class TestCmdReset:
@@ -6125,13 +6134,23 @@ class TestChannelKdf:
         with pytest.raises(nomnom.NomnomError, match="hashlib.scrypt"):
             nomnom._derive_channel("hunter2hunter2", "https://r.example")
 
-    def test_request_mac_matches_worker_scheme(self):
+    def test_request_mac_covers_method_path_query_time_and_body(self):
         key = b"\x01" * 32
-        mac1 = nomnom._feed_request_mac(key, "GET", "/feeds/abc/meta", 100)
-        mac2 = nomnom._feed_request_mac(key, "GET", "/feeds/abc/meta", 100)
-        assert mac1 == mac2
-        mac3 = nomnom._feed_request_mac(key, "GET", "/feeds/abc/meta", 101)
-        assert mac3 != mac1
+        base = nomnom._request_mac(key, "PUT", "/feeds/abc/posts/p?x=1", 100, b"body")
+        assert base == nomnom._request_mac(key, "PUT", "/feeds/abc/posts/p?x=1", 100, b"body")
+        for other in (
+            nomnom._request_mac(key, "GET", "/feeds/abc/posts/p?x=1", 100, b"body"),
+            nomnom._request_mac(key, "PUT", "/feeds/abc/posts/q?x=1", 100, b"body"),
+            nomnom._request_mac(key, "PUT", "/feeds/abc/posts/p?x=2", 100, b"body"),
+            nomnom._request_mac(key, "PUT", "/feeds/abc/posts/p?x=1", 101, b"body"),
+            nomnom._request_mac(key, "PUT", "/feeds/abc/posts/p?x=1", 100, b"other"),
+            nomnom._request_mac(key, "PUT", "/feeds/abc/posts/p?x=1", 100, None),
+        ):
+            assert other != base
+        # Parameter order does not matter, and `auth` is never signed.
+        assert nomnom._request_mac(key, "GET", "/p?b=2&a=1", 1) == nomnom._request_mac(
+            key, "GET", "/p?a=1&b=2&auth=zzz", 1
+        )
 
     def test_auth_and_rate_limit_errors_are_typed(self):
         with pytest.raises(nomnom.NomnomAuthError):
@@ -6150,7 +6169,7 @@ class TestChannelKdf:
             lambda *a, **k: (401, b'{"error":"unauthorized"}'),
         )
         with pytest.raises(nomnom.NomnomAuthError):
-            nomnom._relay_get_feed_slot({"url": "https://h"}, "fid", b"k" * 32, "s")
+            nomnom._relay_get_post({"url": "https://h"}, "fid", b"k" * 32, "s")
 
 
 class TestFeedSeal:
@@ -6164,7 +6183,7 @@ class TestFeedSeal:
         kw = dict(
             feed_key=_TEST_FEED_KEY,
             feed_id=self.FID,
-            slot_id="slot-1",
+            post_id="slot-1",
             sender_member_id="m" * 32,
             text="hello *world*",
             **(keys or self._keys()),
@@ -6252,7 +6271,7 @@ class TestFeedSeal:
                 feed_key=_TEST_FEED_KEY,
                 feed_id=self.FID,
                 blob=blob,
-                expect_slot_id="slot-2",
+                expect_post_id="slot-2",
             )
         with pytest.raises(ValueError, match="revision"):
             nomnom.feed_open(
@@ -7209,7 +7228,7 @@ class TestFeedSync:
         broken = {s2}
 
         def flaky(**kw):
-            if kw["slot_id"] in broken:
+            if kw["post_id"] in broken:
                 raise nomnom.NomnomTransportError("network down")
             return real(**kw)
 
@@ -7233,7 +7252,7 @@ class TestFeedSync:
         real = nomnom._fetch_post
 
         def tampered(**kw):
-            if kw["slot_id"] == s1:
+            if kw["post_id"] == s1:
                 raise nomnom.NomnomError("feed post rejected: authentication failed")
             return real(**kw)
 
@@ -7264,9 +7283,9 @@ class TestFeedSync:
         monkeypatch.setattr(nomnom, "_fetch_post", lambda **kw: pytest.fail("fetched"))
         held = {"s1": _cached("s1", rev=2, seq=5)}
         rows = [
-            {"seq": 4, "slot_id": "old", "rev": 1, "pinned": 0, "deleted": 0},
-            {"seq": 5, "slot_id": "s1", "rev": 2, "pinned": 0, "deleted": 0},
-            {"seq": 6, "slot_id": "s1", "rev": 2, "pinned": 1, "deleted": 0},
+            {"seq": 4, "post_id": "old", "rev": 1, "pinned": 0, "deleted": 0},
+            {"seq": 5, "post_id": "s1", "rev": 2, "pinned": 0, "deleted": 0},
+            {"seq": 6, "post_id": "s1", "rev": 2, "pinned": 1, "deleted": 0},
         ]
         put, remove, cursor, complete = nomnom._sync_rows(
             bob,
@@ -7429,15 +7448,13 @@ class TestCmdFeedAndPost:
         # With the relay unreachable the cached feed still prints.
         monkeypatch.setattr(
             nomnom,
-            "_relay_list_feed_slots",
+            "_relay_list_posts",
             lambda *a, **k: (_ for _ in ()).throw(nomnom.NomnomError("relay down")),
         )
         assert self._feed("--all") == 0
         cap = capsys.readouterr()
         assert cap.out.count("note ") == 3 and "as last synced" in cap.err
-        monkeypatch.setattr(
-            nomnom, "_relay_list_feed_slots", lambda *a, **k: pytest.fail("contacted")
-        )
+        monkeypatch.setattr(nomnom, "_relay_list_posts", lambda *a, **k: pytest.fail("contacted"))
         monkeypatch.setattr(nomnom, "_relay_list_members", lambda *a, **k: pytest.fail("contacted"))
         assert self._feed("--offline") == 0
         assert capsys.readouterr().out.count("note ") == 3

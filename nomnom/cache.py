@@ -18,7 +18,7 @@ from .posting import (
     _refresh_roster,
 )
 from .relay import (
-    _relay_list_feed_slots,
+    _relay_list_posts,
 )
 from .store import (
     Feed,
@@ -34,14 +34,14 @@ from .store import (
 # posts that can be edited, pinned and deleted from any device. For that the
 # device keeps its own copy of the feed in a small SQLite file, cache.db, next
 # to feeds.json, and keeps it equal to the relay's with the relay's change
-# counter (see `_relay_list_feed_slots`).
+# counter (see `_relay_list_posts`).
 #
 # The cache holds decrypted post text, so it is created 0600 like the other
 # config files. It holds no attachment bytes. It is only ever a copy: deleting
 # it loses nothing, the next sync rebuilds it. `nomnom reset` removes it with
 # the rest of the config dir, and joining a different channel drops it.
 
-_CACHE_SCHEMA = 1
+_CACHE_SCHEMA = 2
 _FEED_PAGE = 20  # posts `nomnom feed` prints unless told otherwise
 
 
@@ -214,7 +214,7 @@ def _sync_rows(
     refreshed = False
     complete = True
     for row in rows:
-        sid = row.get("slot_id")
+        sid = row.get("post_id")
         seq = int(row.get("seq") or 0)
         if not sid or seq <= cursor:
             continue
@@ -235,7 +235,7 @@ def _sync_rows(
                 relay=relay,
                 auth_key=auth_key,
                 feed_key=feed_key,
-                slot_id=sid,
+                post_id=sid,
                 rev=rev,
             )
             if post is not None and post["sender"] == "(unknown)" and not refreshed:
@@ -269,7 +269,7 @@ def _feed_sync(feed: Feed, db, posts: dict[str, dict], cursor: int) -> tuple[int
     if _refresh_roster(feed, relay, auth_key) is not None:
         _persist_members_cache(feed)
     while True:
-        rows = _relay_list_feed_slots(relay, feed.feed_id, auth_key, since_seq=cursor)
+        rows = _relay_list_posts(relay, feed.feed_id, auth_key, since_seq=cursor)
         if not rows:
             return cursor, True
         put, remove, new_cursor, complete = _sync_rows(

@@ -1,7 +1,7 @@
 // Publishing: create a post (markdown text and/or files), and edit one.
 //
 // CREATE: each file is sealed and uploaded as an attachment blob under the
-// new post's slot, then the post that names them is sealed and PUT. Blobs go
+// new post's id, then the post that names them is sealed and PUT. Blobs go
 // first on purpose: a post is what other devices are told about, so by the
 // time they see it its files are there. If an upload dies in between, the
 // relay discards the orphaned blobs after a day. Mirrors nomnom.py _feed_post.
@@ -72,7 +72,7 @@ export async function runPost(p: PostParams): Promise<FeedPost> {
     if (p.signal.aborted) throw e;
   }
 
-  const slotId = randomToken(12);
+  const postId = randomToken(12);
   const total = p.files.reduce((n, f) => n + f.size, 0) || 1;
   let before = 0;
   const attachments: Attachment[] = [];
@@ -95,7 +95,7 @@ export async function runPost(p: PostParams): Promise<FeedPost> {
       ch: sealed.ch,
       mime: cleanMime(f.mime),
     };
-    await ctx.client.putBlob(feedId, ctx.authKey, slotId, att.bid, new Uint8Array(sealed.blob), p.signal);
+    await ctx.client.putBlob(feedId, ctx.authKey, postId, att.bid, new Uint8Array(sealed.blob), p.signal);
     attachments.push(att);
     before += span;
     p.onProgress(0.95 * before);
@@ -105,7 +105,7 @@ export async function runPost(p: PostParams): Promise<FeedPost> {
   const sealedPost = await cryptoClient.feedSeal({
     feedKeyHex: ctx.feedKeyHex,
     feedId,
-    slotId,
+    postId,
     senderMemberId: ctx.feed.member_id,
     senderSigPrivHex: p.identity.sig_priv,
     senderSigPubHex: p.identity.sig_pub,
@@ -113,10 +113,10 @@ export async function runPost(p: PostParams): Promise<FeedPost> {
     attachments,
     postedAt,
   });
-  await ctx.client.putSlot(feedId, ctx.authKey, slotId, new Uint8Array(sealedPost), { signal: p.signal });
+  await ctx.client.putPost(feedId, ctx.authKey, postId, new Uint8Array(sealedPost), { signal: p.signal });
   p.onProgress(1);
   return {
-    sid: slotId,
+    sid: postId,
     rev: 1,
     seq: 0,
     smid: ctx.feed.member_id,
@@ -152,7 +152,7 @@ export async function runEdit(p: EditParams): Promise<FeedPost> {
   const sealed = await cryptoClient.feedSeal({
     feedKeyHex: ctx.feedKeyHex,
     feedId: ctx.feed.feed_id,
-    slotId: p.post.sid,
+    postId: p.post.sid,
     senderMemberId: ctx.feed.member_id,
     senderSigPrivHex: p.identity.sig_priv,
     senderSigPubHex: p.identity.sig_pub,
@@ -162,7 +162,7 @@ export async function runEdit(p: EditParams): Promise<FeedPost> {
     postedAt: p.post.pa,
     editedAt,
   });
-  await ctx.client.putSlot(ctx.feed.feed_id, ctx.authKey, p.post.sid, new Uint8Array(sealed), {
+  await ctx.client.putPost(ctx.feed.feed_id, ctx.authKey, p.post.sid, new Uint8Array(sealed), {
     rev,
     signal: p.signal,
   });

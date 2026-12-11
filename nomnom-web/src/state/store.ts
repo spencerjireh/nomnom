@@ -41,7 +41,7 @@ interface Store {
   channel: Feed | null;
   peers: PeerStore;
   transfer: TransferSlice;
-  /** The channel's posts, by slot id. */
+  /** The channel's posts, by id. */
   posts: Record<string, FeedPost>;
   /** Posts on their way out, newest first. Session only. */
   pending: PendingPost[];

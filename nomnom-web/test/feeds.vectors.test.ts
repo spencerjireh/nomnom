@@ -19,7 +19,6 @@ import {
   deriveChannelKeysSync,
   normalizePassword,
   feedSubkeys,
-  feedRequestMac,
   feedSeal,
   feedOpen,
   feedPackHeader,
@@ -30,7 +29,9 @@ import {
   streamXorInPlace,
   hmacSha256,
   FEED_MAGIC,
-  feedAuthHeader,
+  feedHeaders,
+  bodyHashHex,
+  requestMac,
 } from "../src/crypto";
 
 const hex = (b: Uint8Array) => bytesToHexDigest(b);
@@ -135,7 +136,7 @@ describe("feed post (seal/open)", () => {
         feedKey,
         feedId: v.feedId,
         blob: hexToBytes(s.blobHex),
-        expectSlotId: s.post.sid,
+        expectPostId: s.post.sid,
         expectRev: s.post.rev,
       });
       expect(post).toEqual(s.post);
@@ -147,7 +148,7 @@ describe("feed post (seal/open)", () => {
       const out = await feedSeal({
         feedKey,
         feedId: v.feedId,
-        slotId: s.post.sid,
+        postId: s.post.sid,
         senderMemberId: v.senderMemberId,
         senderSigPrivHex: v.senderSigPrivHex,
         senderSigPubHex: v.senderSigPubHex,
@@ -178,8 +179,8 @@ describe("feed post (seal/open)", () => {
   it("rejects a post that is not the slot or revision asked for", async () => {
     const blob = hexToBytes(first.blobHex);
     await expect(
-      feedOpen({ feedKey, feedId: v.feedId, blob, expectSlotId: "another-slot" }),
-    ).rejects.toThrow("slot mismatch");
+      feedOpen({ feedKey, feedId: v.feedId, blob, expectPostId: "another-slot" }),
+    ).rejects.toThrow("id mismatch");
     await expect(
       feedOpen({ feedKey, feedId: v.feedId, blob, expectRev: 2 }),
     ).rejects.toThrow("not the revision asked for");
@@ -257,18 +258,18 @@ describe("feed post (seal/open)", () => {
     }
   });
 
-  it("refuses to seal with a mismatched key pair, a bad slot id or duplicate attachments", async () => {
+  it("refuses to seal with a mismatched key pair, a bad post id or duplicate attachments", async () => {
     const base = {
       feedKey,
       feedId: v.feedId,
-      slotId: "s1",
+      postId: "s1",
       senderMemberId: v.senderMemberId,
       senderSigPrivHex: v.senderSigPrivHex,
       senderSigPubHex: v.senderSigPubHex,
       text: "x",
     };
     await expect(feedSeal({ ...base, senderSigPubHex: "11".repeat(32) })).rejects.toThrow("does not match");
-    await expect(feedSeal({ ...base, slotId: "no/slash" })).rejects.toThrow("bad slot id");
+    await expect(feedSeal({ ...base, postId: "no/slash" })).rejects.toThrow("bad post id");
     const a = v.blobs[0].attachment;
     await expect(feedSeal({ ...base, attachments: [a, a] })).rejects.toThrow("repeats an attachment id");
   });
@@ -324,16 +325,19 @@ describe("tags", () => {
   }
 });
 
-describe("feed request auth", () => {
-  it("reproduces the request MAC", () => {
-    const rm = v.requestMac;
-    expect(feedRequestMac(hexToBytes(v.authKeyHex), rm.method, rm.path, rm.ts)).toBe(rm.mac);
-  });
-  it("builds the Authorization header and strips the query string", () => {
-    const rm = v.requestMac;
-    expect(feedAuthHeader(hexToBytes(v.authKeyHex), rm.method, rm.path, rm.ts)).toBe(rm.authorization);
-    expect(
-      feedAuthHeader(hexToBytes(v.authKeyHex), rm.method, rm.path + "?wait=30000", rm.ts),
-    ).toBe(rm.authorization);
+describe("request signing", () => {
+  for (const r of v.requests) {
+    it(`matches the CLI on ${r.method} ${r.path.replace(v.feedId, ":id")}${r.bodyHex === null ? "" : " with a body"}`, async () => {
+      const hash = r.bodyHex === null ? "" : await bodyHashHex(hexToBytes(r.bodyHex));
+      expect(requestMac(hexToBytes(v.authKeyHex), r.method, r.path, r.ts, hash)).toBe(r.mac);
+    });
+  }
+  it("covers the body: the headers carry its hash and the MAC changes with it", async () => {
+    const key = hexToBytes(v.authKeyHex);
+    const a = await feedHeaders(key, "PUT", "/feeds/x/posts/p", "one");
+    const b = await feedHeaders(key, "PUT", "/feeds/x/posts/p", "two");
+    expect(a["X-Nomnom-Sha256"]).toMatch(/^[0-9a-f]{64}$/);
+    expect(a["X-Nomnom-Sha256"]).not.toBe(b["X-Nomnom-Sha256"]);
+    expect((await feedHeaders(key, "GET", "/feeds/x/meta"))["X-Nomnom-Sha256"]).toBeUndefined();
   });
 });

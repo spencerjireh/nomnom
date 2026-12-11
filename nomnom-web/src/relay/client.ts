@@ -3,7 +3,7 @@
 // goes through FeedClient (feed-client.ts); feed minting through mintFeed there.
 
 import type { RelayConfig } from "../types";
-import { relayAuthHeader } from "../crypto/relay-auth";
+import { relayHeaders } from "../crypto/relay-auth";
 
 /** Result of an authenticated passphrase probe — see `verifyAuth`. */
 export type AuthCheck = "ok" | "rejected" | "skew" | "unreachable";
@@ -38,7 +38,7 @@ export class RelayClient {
     try {
       const res = await fetch(this.url(path), {
         method: "GET",
-        headers: { Authorization: relayAuthHeader(this.config.secret, "GET", path) },
+        headers: await relayHeaders(this.config.secret, "GET", path),
         signal,
       });
       // Fail closed: only 204 means "ok"; 401 distinguishes skew vs reject;

@@ -1,14 +1,14 @@
-// Per-client throttle for failed feed authentication.
+// Failed-auth throttle: one small Durable Object per client address.
 //
-// The feed id is derived from the channel password, so every request to an
-// unknown feed (or with a wrong MAC) is a password guess. One object per
-// client address counts those failures; past the limit the address is blocked
-// for a while, and the Worker answers 429 to everything it has not already
-// proven it may access, including a guess that happens to be right, so a
-// blocked client learns nothing.
+// A feed's id and auth key are both derived from the channel password, so a
+// request to an unknown feed or with a wrong MAC is a password guess. Each
+// address may make `limit` failures per `windowSec`; one more blocks it for
+// `blockSec`. While blocked, every feed request from that address gets 429,
+// including one that would have succeeded, so a blocked client cannot learn
+// that a guess was right.
 //
-// State lives in storage (an evicted object must not forget a block) and an
-// alarm deletes it once it can no longer matter, so addresses are not kept.
+// The object stores one record and deletes itself (alarm) once the window and
+// any block have passed, so idle addresses cost nothing.
 
 import { DurableObject } from "cloudflare:workers";
 
@@ -30,12 +30,22 @@ interface State {
 }
 
 const KEY = "s";
+const OPEN: LimiterVerdict = { blocked: false, retryAfter: 0 };
 
 export class AuthLimiter extends DurableObject {
-  // Record one authentication outcome and say whether this client is blocked.
-  // A success never clears the count: it may be for a different feed than the
-  // one being guessed at.
-  async hit(ok: boolean, policy: LimiterPolicy): Promise<LimiterVerdict> {
+  // Is this address blocked right now? Reads only.
+  async check(): Promise<LimiterVerdict> {
+    const s = await this.ctx.storage.get<State>(KEY);
+    const now = Math.floor(Date.now() / 1000);
+    if (s !== undefined && s.blockedUntil > now) {
+      return { blocked: true, retryAfter: s.blockedUntil - now };
+    }
+    return OPEN;
+  }
+
+  // Record one failed attempt. Returns blocked when this failure crossed the
+  // limit (or the address was already blocked).
+  async fail(policy: LimiterPolicy): Promise<LimiterVerdict> {
     const now = Math.floor(Date.now() / 1000);
     const s = (await this.ctx.storage.get<State>(KEY)) ?? {
       count: 0,
@@ -45,14 +55,12 @@ export class AuthLimiter extends DurableObject {
     if (s.blockedUntil > now) {
       return { blocked: true, retryAfter: s.blockedUntil - now };
     }
-    if (ok) return { blocked: false, retryAfter: 0 };
-
     if (now - s.windowStart >= policy.windowSec) {
       s.count = 0;
       s.windowStart = now;
     }
     s.count += 1;
-    let verdict: LimiterVerdict = { blocked: false, retryAfter: 0 };
+    let verdict = OPEN;
     if (s.count > policy.limit) {
       s.count = 0;
       s.windowStart = now;

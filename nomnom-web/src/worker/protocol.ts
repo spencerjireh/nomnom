@@ -17,7 +17,7 @@ export interface FeedSealReq {
   senderMemberId: string;
   senderSigPrivHex: string;
   senderSigPubHex: string;
-  slotId: string;
+  postId: string;
   text: string;
   attachments: Attachment[];
   rev?: number;
@@ -29,7 +29,7 @@ export interface FeedOpenReq {
   feedKeyHex: string;
   feedId: string;
   blob: ArrayBuffer; // transferred in
-  expectSlotId?: string;
+  expectPostId?: string;
   expectRev?: number;
 }
 

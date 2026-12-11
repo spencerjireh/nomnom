@@ -11,7 +11,7 @@ function streamedRequest(headers: Record<string, string>): Request {
       c.close();
     },
   });
-  return new Request("https://relay.test/feeds/f/slots/s", {
+  return new Request("https://relay.test/feeds/f/posts/s", {
     method: "PUT",
     headers,
     body,
@@ -59,7 +59,7 @@ describe("rejectBody", () => {
   });
 
   it("400 when Content-Length is valid but there is no body", () => {
-    const req = new Request("https://relay.test/feeds/f/slots/s", {
+    const req = new Request("https://relay.test/feeds/f/posts/s", {
       method: "PUT",
       headers: { "Content-Length": "0" },
     });
