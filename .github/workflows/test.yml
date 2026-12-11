@@ -93,7 +93,11 @@ jobs:
       - name: Build
         run: npm run build
       - name: Install Playwright browser
-        run: npx playwright install --with-deps chromium
+        # The runner image lists Microsoft's apt repository, which nothing
+        # here needs and which sometimes answers 403, failing `apt-get update`.
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+          npx playwright install --with-deps chromium
       # The browser tests start a local relay (`wrangler dev`) for the
       # two-device tests; it needs the relay's own dependencies.
       - name: Install relay dependencies
