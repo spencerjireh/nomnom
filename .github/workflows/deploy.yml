@@ -1,0 +1,82 @@
+name: deploy
+
+# Deploys the relay and the web app to Cloudflare when a version tag (v2.0.0)
+# is pushed. The whole test suite runs first; nothing deploys unless it passes
+# and the tag matches the version in the code.
+#
+# Needs the repository secret CLOUDFLARE_API_TOKEN (and CLOUDFLARE_ACCOUNT_ID
+# if the token can see more than one account). See docs/operations.md.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+# One deploy at a time, and never cancel one half way.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ github.ref_name }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: The tag matches the version in the code
+        run: |
+          version="v$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' nomnom/version.py)"
+          if [ "$version" != "$TAG" ]; then
+            echo "tag $TAG does not match nomnom/version.py ($version)" >&2
+            exit 1
+          fi
+
+      - name: A Cloudflare token is configured
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "the CLOUDFLARE_API_TOKEN repository secret is not set; see docs/operations.md" >&2
+            exit 1
+          fi
+
+      # The relay first: the web app may rely on a relay change, never the
+      # other way round.
+      - name: Deploy the relay
+        working-directory: relay-worker
+        run: |
+          npm ci
+          npx wrangler deploy --var "VERSION:$TAG"
+
+      - name: The relay reports the new version
+        run: |
+          host="$(sed -n 's/.*pattern = "\([^"]*\)".*/\1/p' relay-worker/wrangler.toml | head -1)"
+          for attempt in 1 2 3 4 5 6; do
+            got="$(curl -fsS "https://$host/health" || true)"
+            echo "$got"
+            case "$got" in *"\"version\":\"$TAG\""*) exit 0 ;; esac
+            sleep 10
+          done
+          echo "https://$host/health does not report $TAG" >&2
+          exit 1
+
+      - name: Build and deploy the web app
+        working-directory: nomnom-web
+        env:
+          VITE_APP_VERSION: ${{ github.ref_name }}
+        run: |
+          npm ci
+          npm run build
+          npx wrangler deploy

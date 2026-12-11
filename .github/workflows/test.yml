@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The deploy workflow runs this whole suite before it deploys.
+  workflow_call:
 
 # All jobs only read the repo; scope the token to least privilege.
 permissions:

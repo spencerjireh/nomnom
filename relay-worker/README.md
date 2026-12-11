@@ -1,13 +1,15 @@
 # nomnom-relay
 
-A Cloudflare Worker that brokers encrypted file transfers for [nomnom](../README.md).
+The relay for [nomnom](../README.md): a Cloudflare Worker that stores and forwards a channel's encrypted posts and files.
+
+This page is the relay's reference: its protocol, limits and storage rules. For deploying and running it day to day, see [docs/operations.md](../docs/operations.md); for the security model, [docs/security.md](../docs/security.md).
 
 The Worker is a blind board. Each feed is one **SQLite-backed Durable Object** holding the key its requests are signed with, one row per post, the member roster, and the live connections. Posts are kept until deleted, and can be edited and pinned; every such change stamps the post's row with the next value of a feed-wide change counter (`seq`), so a device that remembers the last `seq` it saw can ask for exactly what changed since. Ciphertext lives in **R2** (post bodies under `feeds/<id>/posts/<post_id>`, attachments under `feeds/<id>/blobs/<post_id>/<blob_id>`). The CLI long-polls the rows; the browser client holds a hibernatable **WebSocket** that the object pushes `post` / `member` frames over. All cryptography (identity keys, feed keys, AEAD ciphertext) happens client-side; the Worker only sees ciphertext and opaque ids. A second, tiny Durable Object class (`AuthLimiter`, one per client address) throttles failed channel lookups.
 
 ## Prerequisites
 
 - A Cloudflare account (free tier is enough for personal use — see [limits](#cost-and-limits)).
-- Node.js 20+ and `npx` (no global `wrangler` install needed).
+- Node.js 22.19+ and `npx` (no global `wrangler` install needed).
 - `python3` (already required by nomnom).
 
 ## Deploy

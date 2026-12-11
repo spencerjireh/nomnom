@@ -2,6 +2,10 @@
 // password. Production is relay.spencerjireh.com (see relay-worker/wrangler.toml
 // and the connect-src in public/_headers). For local work, put
 // VITE_RELAY_URL=http://localhost:8787 in .env.development.local.
+/** The release this build was made from (the deploy workflow sets it to the
+ * tag); "dev" for anything built by hand. Shown in Settings. */
+export const APP_VERSION: string = import.meta.env.VITE_APP_VERSION || "dev";
+
 export const DEFAULT_RELAY_URL: string =
   import.meta.env.VITE_RELAY_URL || "https://relay.spencerjireh.com";
 
