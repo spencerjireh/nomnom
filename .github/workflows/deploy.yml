@@ -1,8 +1,9 @@
 name: deploy
 
 # Deploys the relay and the web app to Cloudflare when a version tag (v2.0.0)
-# is pushed. The whole test suite runs first; nothing deploys unless it passes
-# and the tag matches the version in the code.
+# is pushed. The test suite runs first, on Linux only (macOS is covered on
+# every pull request); nothing deploys unless it passes and the tag matches
+# the version in the code.
 #
 # Needs the repository secret CLOUDFLARE_API_TOKEN (and CLOUDFLARE_ACCOUNT_ID
 # if the token can see more than one account). See docs/operations.md.
@@ -22,6 +23,8 @@ concurrency:
 jobs:
   test:
     uses: ./.github/workflows/test.yml
+    with:
+      os: '["ubuntu-24.04"]'
 
   deploy:
     needs: test
