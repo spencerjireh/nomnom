@@ -1,40 +1,21 @@
-// Authorization header for /feeds/:id/* requests. Mirrors nomnom.py
-// `_feed_auth_headers` and is verified by relay-worker/src/feed-auth.ts.
-//
-//   Authorization: NMNM-FEEDKEY-SHA256 <unix_ts>:<hex_mac>
-//   mac = HMAC-SHA256(auth_key, method + "\n" + bare_path + "\n" + unix_ts)
-//
-// The query string is stripped so the signed path matches the Worker's
-// url.pathname. The Worker allows +/-300s clock skew.
+// Auth for /feeds/:id/* requests: signed with the channel's auth key, which
+// the relay stored when the channel was created. See request-auth.ts for what
+// the signature covers.
 
-import { feedRequestMac } from "./feeds";
 import { FEED_AUTH_PREFIX } from "./constants";
+import { authEnvelope, signedHeaders } from "./request-auth";
 
-/**
- * Build the auth-key Authorization header for one request. `path` must be the
- * full pathname the Worker will see; any query string is stripped before
- * signing. `nowSeconds` is injectable for deterministic fixtures.
- */
-export function feedAuthHeader(
+export function feedHeaders(
   authKey: Uint8Array,
   method: string,
   path: string,
-  nowSeconds?: number,
-): string {
-  return `${FEED_AUTH_PREFIX}${feedAuthEnvelope(authKey, method, path, nowSeconds)}`;
+  body?: Uint8Array | string,
+): Promise<Record<string, string>> {
+  return signedHeaders(FEED_AUTH_PREFIX, authKey, method, path, body);
 }
 
-/**
- * The bare `<ts>:<mac>` envelope, without the scheme prefix. The WebSocket
- * endpoint takes it as `?auth=` because a browser socket can't set headers.
- */
-export function feedAuthEnvelope(
-  authKey: Uint8Array,
-  method: string,
-  path: string,
-  nowSeconds?: number,
-): string {
-  const ts = nowSeconds ?? Math.floor(Date.now() / 1000);
-  const barePath = path.split("?", 1)[0];
-  return `${ts}:${feedRequestMac(authKey, method, barePath, ts)}`;
+/** The `?auth=` value for the WebSocket, where a browser cannot set headers.
+ * `path` must include the socket's own query (`?since=`), which is signed. */
+export function feedAuthEnvelope(authKey: Uint8Array, path: string, nowSeconds?: number): string {
+  return authEnvelope(authKey, "GET", path, "", nowSeconds);
 }

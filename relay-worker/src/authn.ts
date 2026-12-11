@@ -89,7 +89,10 @@ export async function countFailure(env: Env, req: Request, what: string): Promis
   const client = clientKey(req);
   const limiter = env.AUTH_LIMITER.get(env.AUTH_LIMITER.idFromName(client));
   const verdict = await limiter.fail(limiterPolicy(env));
-  if (!verdict.blocked) return null;
+  if (!verdict.blocked) {
+    log("auth-fail", { what });
+    return null;
+  }
   log("auth-blocked", { what, retry_after: verdict.retryAfter });
   return blockedResponse(verdict);
 }

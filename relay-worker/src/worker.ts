@@ -87,7 +87,10 @@ async function createFeed(env: Env, req: Request): Promise<Response> {
   const feedId = body.feed_id;
   const stub = env.FEED.get(env.FEED.idFromName(feedId));
   const r = await stub.create(feedId, body.auth_key, parsed.card, parsed.json);
-  if (r.ok) return jsonResponse({ feed_id: feedId, created_at: r.value.created_at }, 201);
+  if (r.ok) {
+    log("feed-created", { feed: feedTag(feedId) });
+    return jsonResponse({ feed_id: feedId, created_at: r.value.created_at }, 201);
+  }
   // "Already exists" tells the caller that a password is in use, so it is
   // throttled like any other guess.
   if (r.error === "feed-exists") {

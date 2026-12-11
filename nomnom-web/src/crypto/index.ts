@@ -15,3 +15,4 @@ export * from "./channel";
 export * from "./feeds";
 export * from "./feed-auth";
 export * from "./relay-auth";
+export * from "./request-auth";

@@ -6,7 +6,7 @@ import type { Attachment } from "./crypto/feeds";
 import type { FeedPost } from "./types";
 
 /** Newest first, by when a post was written (an edit or a pin does not move
- * it). The slot id breaks ties so the order is stable. */
+ * it). The post id breaks ties so the order is stable. */
 export function sortPosts(posts: Iterable<FeedPost>): FeedPost[] {
   return [...posts].sort((a, b) => b.pa - a.pa || (a.sid < b.sid ? 1 : a.sid > b.sid ? -1 : 0));
 }

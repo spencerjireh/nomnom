@@ -55,7 +55,7 @@ export type OnProgress = (fraction: number) => void;
  * of its newest revision, plus what the relay says about it.
  */
 export interface FeedPost {
-  sid: string; // slot id: the post's identity, stable across edits
+  sid: string; // post id: the post's identity, stable across edits
   rev: number; // revision, 1 = as first posted
   seq: number; // the relay's change counter when this post last changed
   smid: string; // author's member id

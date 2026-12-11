@@ -21,7 +21,9 @@ import {
 import {
   MAX_BODY_BYTES,
   errorResponse,
+  feedTag,
   jsonResponse,
+  log,
   parseCount,
   readSignedJson,
   rejectBody,
@@ -116,6 +118,7 @@ const ROUTES: Route[] = [
       DELETE: async (c) => {
         const r = await c.stub.purge();
         forgetFeed(c.feedId);
+        if (r.ok) log("feed-deleted", { feed: feedTag(c.feedId) });
         return fromResult(r, 204);
       },
     },

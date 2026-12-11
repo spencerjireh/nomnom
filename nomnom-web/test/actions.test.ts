@@ -62,7 +62,7 @@ function post(sid: string, over: Partial<FeedPost> = {}): FeedPost {
 const client = {
   getMeta: vi.fn(),
   setPinned: vi.fn(),
-  deleteSlot: vi.fn(),
+  deletePost: vi.fn(),
   getBlob: vi.fn(),
 };
 
@@ -82,7 +82,7 @@ beforeEach(async () => {
   });
   client.getMeta.mockResolvedValue({ created_at: 1, last_used_at: 1, used: 2048, quota: 5_000_000 });
   client.setPinned.mockResolvedValue(undefined);
-  client.deleteSlot.mockResolvedValue(undefined);
+  client.deletePost.mockResolvedValue(undefined);
 });
 
 /** Put posts on screen and in the cache, as a finished sync would have. */
@@ -213,7 +213,7 @@ describe("edit, pin, delete", () => {
     await seed(post("s1", { att: [ATT] }), post("s2"));
     await postStore.putBlob(FEED_ID, "s1", "b1", new ArrayBuffer(3));
 
-    client.deleteSlot.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    client.deletePost.mockRejectedValueOnce(new TypeError("Failed to fetch"));
     await expect(deletePost("s1")).rejects.toThrow();
     expect(onScreen()).toEqual(["s1", "s2"]);
 

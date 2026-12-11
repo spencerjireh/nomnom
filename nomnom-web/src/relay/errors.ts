@@ -1,4 +1,4 @@
-// Relay error mapping. Mirrors nomnom.py's handling: GET 404 on a slot means
+// Relay error mapping. Mirrors nomnom.py's handling: GET 404 on a post means
 // "not on the relay" (returned as null, not thrown); 409/413/401 are hard errors.
 
 export class RelayError extends Error {
@@ -49,7 +49,10 @@ export function friendlyRelayMessage(e: unknown): string {
       }
       return "a post with that id already exists on the relay. retry.";
     case 413:
-      return "payload too large for the relay.";
+      return "that is too large for the relay (100 MB at most).";
+    case 502:
+    case 503:
+      return "the relay is having trouble. try again in a moment.";
     case 507:
       return "the channel is full: the relay's storage limit for it is reached. delete some posts to make room.";
     default:

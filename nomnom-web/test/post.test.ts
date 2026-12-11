@@ -41,13 +41,13 @@ function file(name: string, size: number, mime = ""): PostFile {
 function harness() {
   const order: string[] = [];
   const putBlob = vi.fn(async (_f: string, _k: Uint8Array, _s: string, bid: string) => void order.push(`blob:${bid}`));
-  const putSlot = vi.fn(async () => void order.push("post"));
+  const putPost = vi.fn(async () => void order.push("post"));
   const ctx: FeedContext = {
     feed,
     identity,
     authKey: new Uint8Array(32),
     feedKeyHex: "00".repeat(32),
-    client: { putBlob, putSlot } as unknown as FeedContext["client"],
+    client: { putBlob, putPost } as unknown as FeedContext["client"],
   };
   const progress: number[] = [];
   const base = {
@@ -58,7 +58,7 @@ function harness() {
     signal: new AbortController().signal,
     ctx,
   };
-  return { order, putBlob, putSlot, progress, base };
+  return { order, putBlob, putPost, progress, base };
 }
 
 beforeEach(() => {
@@ -82,7 +82,7 @@ describe("runPost", () => {
 
     const req = feedSeal.mock.calls[0][0];
     expect(req.text).toBe("see attached #work");
-    expect(req.slotId).toBe(post.sid);
+    expect(req.postId).toBe(post.sid);
     expect(req.attachments).toEqual([
       { bid: expect.stringMatching(/^[A-Za-z0-9_-]{12}$/), fn: "a.txt", fs: 16, ch: "ab".repeat(32), mime: "text/plain" },
       { bid: expect.stringMatching(/^[A-Za-z0-9_-]{12}$/), fn: "b.png", fs: 48, ch: "ab".repeat(32), mime: "image/png" },
@@ -125,7 +125,7 @@ describe("runPost", () => {
     await expect(runPost({ ...h.base, text: "x", files: [file("a.bin", 10)] })).rejects.toMatchObject({
       status: 507,
     });
-    expect(h.putSlot).not.toHaveBeenCalled();
+    expect(h.putPost).not.toHaveBeenCalled();
   });
 
   it("refuses an empty post, too many files, an oversized file, and a file that changed", async () => {
@@ -141,7 +141,7 @@ describe("runPost", () => {
       runPost({ ...h.base, text: "", files: [{ name: "gone.txt", size: 10, read: async () => new ArrayBuffer(0) }] }),
     ).rejects.toThrow("choose it again");
     expect(h.putBlob).not.toHaveBeenCalled();
-    expect(h.putSlot).not.toHaveBeenCalled();
+    expect(h.putPost).not.toHaveBeenCalled();
   });
 
   it("drops an absurd media type instead of failing the post", async () => {
@@ -154,7 +154,7 @@ describe("runPost", () => {
     const h = harness();
     mockedRefresh.mockRejectedValueOnce(new Error("offline"));
     await runPost({ ...h.base, text: "x", files: [] });
-    expect(h.putSlot).toHaveBeenCalledTimes(1);
+    expect(h.putPost).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -172,11 +172,11 @@ describe("runEdit", () => {
 
     const req = feedSeal.mock.calls[0][0];
     expect(req).toMatchObject({
-      slotId: "slot-1", rev: 3, postedAt: original.pa, text: "after", attachments: original.att,
+      postId: "slot-1", rev: 3, postedAt: original.pa, text: "after", attachments: original.att,
       senderMemberId: "me",
     });
     expect(req.editedAt).toBeGreaterThanOrEqual(original.pa);
-    expect(h.putSlot).toHaveBeenCalledWith(
+    expect(h.putPost).toHaveBeenCalledWith(
       "feedtoken01", expect.anything(), "slot-1", expect.anything(), expect.objectContaining({ rev: 3 }),
     );
     // The new revision is this device's; the pin and seq are the relay's.
@@ -188,7 +188,7 @@ describe("runEdit", () => {
 
   it("passes the relay's conflict through and changes nothing", async () => {
     const h = harness();
-    h.putSlot.mockRejectedValueOnce(new RelayError(409, "rev-conflict"));
+    h.putPost.mockRejectedValueOnce(new RelayError(409, "rev-conflict"));
     await expect(
       runEdit({ feed, identity, post: original, text: "after", ctx: h.base.ctx }),
     ).rejects.toMatchObject({ status: 409, reason: "rev-conflict" });
@@ -201,6 +201,6 @@ describe("runEdit", () => {
     ).rejects.toThrow("needs text or a file");
     // Emptying the text of a post with files is fine.
     await runEdit({ feed, identity, post: original, text: "", ctx: h.base.ctx });
-    expect(h.putSlot).toHaveBeenCalledTimes(1);
+    expect(h.putPost).toHaveBeenCalledTimes(1);
   });
 });

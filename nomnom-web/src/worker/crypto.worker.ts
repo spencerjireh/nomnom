@@ -47,7 +47,7 @@ async function handle(req: RequestMessage): Promise<{ result: unknown; transfer:
       const blob = await feedSeal({
         feedKey: hexToBytes(p.feedKeyHex),
         feedId: p.feedId,
-        slotId: p.slotId,
+        postId: p.postId,
         senderMemberId: p.senderMemberId,
         senderSigPrivHex: p.senderSigPrivHex,
         senderSigPubHex: p.senderSigPubHex,
@@ -67,7 +67,7 @@ async function handle(req: RequestMessage): Promise<{ result: unknown; transfer:
         feedKey: hexToBytes(p.feedKeyHex),
         feedId: p.feedId,
         blob: new Uint8Array(p.blob),
-        expectSlotId: p.expectSlotId,
+        expectPostId: p.expectPostId,
         expectRev: p.expectRev,
         // The blob was transferred into this worker: we own it exclusively and
         // discard it after this case, so decrypt in place instead of copying.
