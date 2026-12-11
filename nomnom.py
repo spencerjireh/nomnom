@@ -523,41 +523,6 @@ def _extension_table(name: str):
     return globals()[name]
 
 
-# ========== nomnom/tui/screen.py ==========
-# The Screen base class every TUI screen implements.
-
-# ---------- TUI app shell ----------
-
-
-class ScreenAction(enum.Enum):
-    CONTINUE = "continue"
-    BACK = "back"
-    QUIT = "quit"
-
-
-class Screen:
-    """Base class for TUI screens. Subclasses override render/handle_key.
-
-    Returning another Screen instance from handle_key pushes it onto the
-    stack. ScreenAction.BACK pops, ScreenAction.QUIT exits the app,
-    ScreenAction.CONTINUE redraws."""
-
-    title: str = "nomnom"
-    help_lines: list[str] = []
-
-    def render(self, stdscr) -> None:  # pragma: no cover - curses I/O
-        raise NotImplementedError
-
-    def handle_key(self, ch: int, stdscr=None) -> ScreenAction | Screen:  # pragma: no cover
-        raise NotImplementedError
-
-    def on_idle(self, stdscr) -> ScreenAction | Screen:  # pragma: no cover
-        """Called when getch() times out (the screen set a non-blocking
-        timeout). Screens that poll (e.g. the receiver) do their work here;
-        the default is a no-op redraw."""
-        return ScreenAction.CONTINUE
-
-
 # ========== nomnom/tui/state.py ==========
 # Whether the curses TUI currently owns the terminal.
 
@@ -678,6 +643,133 @@ def _wrap(text: str, width: int) -> list[str]:
                     out.append(line)
                 line = word
         out.append(line)
+    return out
+
+
+class TextBuffer:
+    """Text being typed, with a cursor: what every input on a TUI screen uses.
+
+    `key` applies one `getch()` value and says whether it used it, so a screen
+    can offer its own keys (publish, cancel) for the rest. Editing keys:
+    arrows, home / end (ctrl-a for home), backspace, delete, ctrl-w (word
+    back), ctrl-u (to line start), ctrl-k (to line end). In a multiline
+    buffer, enter adds a line and up / down move between lines."""
+
+    def __init__(self, text: str = "", *, multiline: bool = False) -> None:
+        self.text = text
+        self.pos = len(text)
+        self.multiline = multiline
+        self._pending = b""
+
+    def set(self, text: str) -> None:
+        self.text, self.pos, self._pending = text, len(text), b""
+
+    def insert(self, text: str) -> None:
+        self.text = self.text[: self.pos] + text + self.text[self.pos :]
+        self.pos += len(text)
+
+    def _line_start(self, pos: int | None = None) -> int:
+        return self.text.rfind("\n", 0, self.pos if pos is None else pos) + 1
+
+    def _line_end(self, pos: int | None = None) -> int:
+        end = self.text.find("\n", self.pos if pos is None else pos)
+        return len(self.text) if end < 0 else end
+
+    def _delete(self, start: int, end: int) -> None:
+        self.text = self.text[:start] + self.text[end:]
+        self.pos = start
+
+    def _vertical(self, down: bool) -> None:
+        col = self.pos - self._line_start()
+        if down:
+            end = self._line_end()
+            if end == len(self.text):
+                self.pos = end
+                return
+            start = end + 1
+        else:
+            here = self._line_start()
+            if here == 0:
+                self.pos = 0
+                return
+            start = self._line_start(here - 1)
+        self.pos = min(start + col, self._line_end(start))
+
+    def key(self, ch: int) -> bool:
+        if ch in (curses.KEY_BACKSPACE, 127, 8):
+            if self.pos:
+                self._delete(self.pos - 1, self.pos)
+        elif ch == curses.KEY_DC:
+            if self.pos < len(self.text):
+                self._delete(self.pos, self.pos + 1)
+        elif ch in (curses.KEY_LEFT, 2):
+            self.pos = max(0, self.pos - 1)
+        elif ch in (curses.KEY_RIGHT, 6):
+            self.pos = min(len(self.text), self.pos + 1)
+        elif ch in (curses.KEY_HOME, 1):
+            self.pos = self._line_start()
+        elif ch == curses.KEY_END:
+            self.pos = self._line_end()
+        elif ch == 11:  # ctrl-k
+            self._delete(self.pos, self._line_end())
+        elif ch == 21:  # ctrl-u
+            self._delete(self._line_start(), self.pos)
+        elif ch == 23:  # ctrl-w
+            start = self.pos
+            while start > 0 and self.text[start - 1].isspace():
+                start -= 1
+            while start > 0 and not self.text[start - 1].isspace():
+                start -= 1
+            self._delete(start, self.pos)
+        elif self.multiline and ch in (10, 13):
+            self.insert("\n")
+        elif self.multiline and ch == 9:
+            self.insert("  ")
+        elif self.multiline and ch == curses.KEY_UP:
+            self._vertical(False)
+        elif self.multiline and ch == curses.KEY_DOWN:
+            self._vertical(True)
+        elif 32 <= ch < 127:
+            self.insert(chr(ch))
+        elif 128 <= ch < 256:
+            self._pending, text = _utf8_key(self._pending, ch)
+            if text:
+                self.insert(text)
+        else:
+            return False
+        return True
+
+    def layout(self, width: int) -> tuple[list[str], int, int]:
+        """The text broken into rows of at most `width` characters, and the
+        cursor's (row, column) among them. Long lines break at the column, not
+        at a word, so the cursor always maps to exactly one cell."""
+        width = max(1, width)
+        rows: list[str] = []
+        cur = (0, 0)
+        offset = 0
+        for line in self.text.split("\n"):
+            chunks = [line[i : i + width] for i in range(0, len(line), width)] or [""]
+            if line and len(line) % width == 0:
+                chunks.append("")  # room for a cursor after a full row
+            for n, chunk in enumerate(chunks):
+                start = offset + n * width
+                last = n == len(chunks) - 1
+                if start <= self.pos <= start + len(chunk) and (last or self.pos < start + width):
+                    cur = (len(rows), self.pos - start)
+                rows.append(chunk)
+            offset += len(line) + 1
+        return rows, cur[0], cur[1]
+
+
+def _fit_footer(parts: list[str], width: int, sep: str = "  ") -> str:
+    """As many key hints as fit in `width`, in order. Put the ones that matter
+    most first; the rest are in the `?` help."""
+    out = ""
+    for part in parts:
+        cand = part if not out else out + sep + part
+        if len(cand) > width:
+            break
+        out = cand
     return out
 
 
@@ -1921,6 +2013,115 @@ def _persist_members_cache(feed: Feed) -> None:
         if existing is not None:
             existing.members_cache = feed.members_cache
             _save_feeds_config(cfg)
+
+
+# ========== nomnom/tui/screen.py ==========
+# The Screen base class every TUI screen implements.
+
+class ScreenAction(enum.Enum):
+    CONTINUE = "continue"
+    BACK = "back"
+    QUIT = "quit"
+
+
+class Screen:
+    """Base class for TUI screens. Subclasses override render/handle_key.
+
+    Returning another Screen instance from handle_key pushes it onto the
+    stack. ScreenAction.BACK pops, ScreenAction.QUIT exits the app,
+    ScreenAction.CONTINUE redraws."""
+
+    title: str = "nomnom"
+    help_lines: list[str] = []
+    # Where the terminal cursor belongs after a render, as (row, column), or
+    # None to hide it. Set by screens that have a text input open.
+    cursor_at: tuple[int, int] | None = None
+
+    @property
+    def typing(self) -> bool:
+        """True while keys are going into a text input. The driver then sends
+        every key to the screen, `?` included, instead of opening help."""
+        return False
+
+    def render(self, stdscr) -> None:  # pragma: no cover - curses I/O
+        raise NotImplementedError
+
+    def handle_key(self, ch: int, stdscr=None) -> ScreenAction | Screen:  # pragma: no cover
+        raise NotImplementedError
+
+    def on_idle(self, stdscr) -> ScreenAction | Screen:  # pragma: no cover
+        """Called when getch() times out (the screen set a non-blocking
+        timeout). Screens with background work collect its results here; the
+        default is a no-op redraw."""
+        return ScreenAction.CONTINUE
+
+    def on_resume(self) -> None:
+        """Called when a screen this one opened has closed and this one is on
+        top again. Override to pick up what the other screen changed."""
+
+
+class _Jobs:
+    """Runs a screen's relay and password work off the curses thread, one job
+    at a time, so the screen keeps drawing while the network is slow.
+
+    The real driver sets `threaded` (screens do it in `render`) and calls
+    `drain` from `on_idle`; the job's callbacks then run on the curses thread.
+    Without `threaded` (tests, which never render) a job runs where it is
+    called. `busy` is what the running job is doing, for the status line."""
+
+    _SPINNER = "|/-\\"
+
+    def __init__(self) -> None:
+        self.busy = ""
+        self.threaded = False
+        self._done: queue.Queue = queue.Queue()
+
+    def run(self, doing: str, fn, ok=None, failed=None) -> bool:
+        """Start `fn`. `ok(result)` or `failed(message)` is called when it
+        ends. Returns False, starting nothing, if a job is still running."""
+        if self.busy:
+            return False
+
+        def work():
+            with contextlib.redirect_stderr(io.StringIO()):
+                return fn()
+
+        if not self.threaded:
+            try:
+                result = work()
+            except (NomnomError, OSError) as e:
+                if failed is not None:
+                    failed(str(e))
+                return True
+            if ok is not None:
+                ok(result)
+            return True
+
+        def threaded() -> None:  # pragma: no cover - background thread
+            try:
+                self._done.put((ok, work()))
+            except (NomnomError, OSError) as e:
+                self._done.put((failed, str(e)))
+            except Exception as e:  # never lose the TUI to a job
+                self._done.put((failed, f"unexpected: {e}"))
+
+        self.busy = doing
+        threading.Thread(target=threaded, daemon=True).start()
+        return True
+
+    def drain(self) -> None:
+        """Deliver finished jobs' results. Call on the curses thread."""
+        while True:
+            try:
+                callback, value = self._done.get_nowait()
+            except queue.Empty:
+                return
+            self.busy = ""
+            if callback is not None:
+                callback(value)
+
+    def status(self, tick: int) -> str:
+        return f"{self.busy} {self._SPINNER[tick % len(self._SPINNER)]}" if self.busy else ""
 
 
 # ========== nomnom/bundler/rebuild.py ==========
@@ -7397,180 +7598,124 @@ def cmd_export(args) -> int:
     return 0
 
 
-# ========== nomnom/tui/feed.py ==========
-# The Feed screen.
+# ========== nomnom/tui/channel.py ==========
+# The Channel screen: this device's channel, its devices, joining and leaving.
 
-class FeedScreen(Screen):
-    """The channel as a feed: read, search, write, edit, pin, delete, save.
+class ChannelScreen(Screen):
+    """The channel on this device: its relay and devices, with the actions
+    that change them.
 
-    Opens on the device's cached copy, so it shows at once and works without
-    the relay. A background thread long-polls the relay for changes, turns
-    them into cache steps (`_sync_rows`) and queues them; `on_idle` applies
-    them to the list and the cache on the curses thread. Things this device
-    does (post, edit, pin, delete) go straight to the relay and come back
-    through that same path, so the list only ever shows what the relay holds.
+    With no channel it opens on the password prompt, so a new device can join
+    without leaving the TUI. Anything that asks the relay, and the password
+    stretch on joining, runs through `_Jobs`, so the screen never freezes.
     """
 
-    title = "Feed"
+    title = "Channel"
     help_lines = [
-        "j / k        move            g / G     first / last",
-        "enter        open the post   esc       back",
-        "n            new post        e         edit the post's text",
-        "p            pin / unpin     d         delete (asks first)",
-        "s            save the post's files into the current directory",
-        "/            search the text, file names and authors",
-        "writing:  enter = new line, ctrl-d = publish, esc = cancel",
-        "          ctrl-t = attach a file (new posts)",
+        "j / k        move through the devices",
+        "r            refresh the device list from the relay",
+        "p            type the channel password (join, or join again)",
+        "n            rename this device",
+        "x            remove the selected device from the channel",
+        "l            leave the channel on this device (asks first)",
+        "esc / q      back",
     ]
     _TICK_MS = 250
-    _RETRY_S = 2.0
-    _THROTTLED_S = 60.0
 
     def __init__(self) -> None:
         self.feed = _the_channel()
-        self.posts: dict[str, dict] = {}
-        self.cursor = 0
-        self.db = None
-        self.mode = "list"  # list | detail | compose | edit | attach | confirm
-        self.sel = 0
-        self.scroll = 0  # first visible line in detail mode
-        self.query = ""
-        self.searching = False
-        self.buf = ""  # text being written (compose / edit)
-        self.draft = ""  # an abandoned new post, offered back on `n`
-        self.attach: list[str] = []
-        self.path_buf = ""
-        self.editing: dict | None = None
-        self.status = ""
+        self.jobs = _Jobs()
         self.error = ""
-        self._pending = b""
-        self._jump_to: str | None = None  # a post just written here; select it on arrival
-        self._queue: queue.Queue = queue.Queue()
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-        if self.feed is None:
-            self.error = _no_channel_hint()
-            return
-        try:
-            self.db = _cache_open()
-            self.posts, self.cursor = _cache_load(self.db, self.feed.feed_id)
-        except Exception as e:  # a broken cache must not take the feed down
-            self.db = None
-            self.status = f"cache unavailable ({e}); nothing will be kept offline"
-        if not self.status:
-            self.status = "syncing..."
+        self.message = ""
+        self.input = TextBuffer()
+        # view | join | rename | leave | remove
+        self.mode = "view" if self.feed is not None else "join"
+        self.devices: list[dict] = list(self.feed.members_cache) if self.feed else []
+        self.sel = 0
+        self.cursor_at = None
+        self._tick = 0
+
+    @property
+    def typing(self) -> bool:
+        return self.mode in ("join", "rename")
+
+    def _selected(self) -> dict | None:
+        if not self.devices:
+            return None
+        self.sel = max(0, min(self.sel, len(self.devices) - 1))
+        return self.devices[self.sel]
+
+    def _is_me(self, member: dict) -> bool:
+        return self.feed is not None and member.get("member_id") == self.feed.member_id
 
     # ----- what is on screen -----
 
-    def visible(self) -> list[dict]:
-        return _feed_filter(_feed_sorted(self.posts.values()), self.query)
-
-    def current(self) -> dict | None:
-        posts = self.visible()
-        if not posts:
-            return None
-        self.sel = max(0, min(self.sel, len(posts) - 1))
-        return posts[self.sel]
-
-    def _select(self, sid: str | None) -> None:
-        """Keep the cursor on the same post when the list changes under it."""
-        if sid is None:
-            return
-        for i, p in enumerate(self.visible()):
-            if p["sid"] == sid:
-                self.sel = i
-                return
-
-    def _detail_lines(self, post: dict, width: int) -> list[str]:
-        who = "you" if post["smid"] == self.feed.member_id else post["sender"]
-        head = f"{who} · {_fmt_when(post['pa'])}"
-        if post["ea"]:
-            head += f" · edited {_fmt_when(post['ea'])}"
-        if post["pinned"]:
-            head += " · pinned"
-        lines = [head, ""]
-        for para in post["text"].split("\n"):
-            lines += _wrap(para, width) if para.strip() else [""]
-        if post["att"]:
-            lines.append("")
-            lines += [f"+ {a['fn']} ({_fmt_size(a['fs'])})" for a in post["att"]]
-        return lines
+    def _footer(self, w: int) -> str:
+        if self.mode == "join":
+            return _fit_footer(["enter:join", "esc:cancel"], w)
+        if self.mode == "rename":
+            return _fit_footer(["enter:rename", "esc:cancel"], w)
+        if self.mode == "leave":
+            return _clip("leave the channel on this device?  y:leave  n:stay", w)
+        if self.mode == "remove":
+            name = (self._selected() or {}).get("name", "?")
+            return _clip(f"remove {name} from the channel?  y:remove  n:keep", w)
+        return _fit_footer(
+            ["esc:back", "?:help", "r:refresh", "n:rename", "x:remove", "p:password", "l:leave"],
+            w,
+        )
 
     def view(self, h: int, w: int) -> list[tuple[str, str]]:
-        """The screen as rows of (text, style) for an h x w terminal, top to
-        bottom. Style is a `_setup_theme` key or "". Pure, so it is testable
-        without curses; `render` only paints it."""
+        """The screen as rows of (text, style), like `FeedScreen.view`."""
         w = max(20, w)
-        rows: list[tuple[str, str]] = []
-        posts = self.visible()
-        count = f"{len(posts)} of {len(self.posts)}" if self.query else f"{len(self.posts)}"
-        title = f" {self.title} · {count} post{'' if len(self.posts) == 1 else 's'}"
-        if self.query or self.searching:
-            title += f" · /{self.query}{'_' if self.searching else ''}"
-        rows.append((title, "filter"))
-        body_h = max(1, h - 3)
-
-        if self.feed is None:
-            rows += [("", "")] + [(ln, "dim") for ln in _wrap(self.error, w - 4)]
-        elif self.mode in ("compose", "edit", "attach"):
-            what = "new post" if self.mode != "edit" else "edit post"
-            rows.append((f" {what}: enter = new line, ctrl-d = publish, esc = cancel", "dim"))
-            text_lines = (self.buf + "_").split("\n")
-            wrapped: list[str] = []
-            for ln in text_lines:
-                wrapped += _wrap(ln, w - 4) if ln.strip() else [ln]
-            room = max(1, body_h - 2 - len(self.attach) - (2 if self.mode == "attach" else 0))
-            rows += [("  " + ln, "") for ln in wrapped[-room:]]
-            rows += [(f"  + {Path(p).name}", "dim") for p in self.attach]
-            if self.mode == "attach":
-                rows += [("", ""), (f"  file to attach: {self.path_buf}_", "cursor")]
-        elif self.mode in ("detail", "confirm") and self.current() is not None:
-            lines = self._detail_lines(self.current(), w - 4)
-            self.scroll = max(0, min(self.scroll, max(0, len(lines) - body_h)))
-            rows += [("  " + ln, "") for ln in lines[self.scroll : self.scroll + body_h]]
-        elif not posts:
-            empty = (
-                "no posts match."
-                if self.posts
-                else "nothing here yet. press n to write the first post."
-            )
-            rows += [("", ""), ("  " + empty, "dim")]
+        self.cursor_at = None
+        rows: list[tuple[str, str]] = [(f" {self.title}", "filter"), ("", "")]
+        if self.mode == "join":
+            rows.append(("  type your channel password, then enter:", "dim"))
+            rows.append(("", ""))
+            rows.append(("  " + "*" * len(self.input.text), ""))
+            self.cursor_at = (len(rows) - 1, 2 + self.input.pos)
+            if self.feed is None:
+                rows += [("", "")]
+                rows += [
+                    ("  " + ln, "dim")
+                    for ln in _wrap(
+                        "no channel yet? create one with `nomnom init`, then join it "
+                        "from your other devices with the same password.",
+                        w - 4,
+                    )
+                ]
+        elif self.mode == "rename":
+            rows.append(("  new name for this device:", "dim"))
+            rows.append(("", ""))
+            rows.append(("  " + self.input.text, ""))
+            self.cursor_at = (len(rows) - 1, 2 + self.input.pos)
         else:
-            self.sel = max(0, min(self.sel, len(posts) - 1))
-            # Keep the selection on screen: scroll the window, not the list.
-            top = max(0, min(self.sel - body_h // 2, len(posts) - body_h))
-            for i, p in enumerate(posts[top : top + body_h], start=top):
-                who = "you" if p["smid"] == self.feed.member_id else p["sender"]
-                mark = "*" if p["pinned"] else " "
-                line = f"{mark} {_fmt_when(p['pa'])}  {_clip(who, 12):<12}  {_post_summary(p)}"
-                rows.append((_clip(" " + line, w - 1), "cursor" if i == self.sel else ""))
-
+            rows.append(("  relay", "dim"))
+            rows.append(("  " + (self.feed.relay_url if self.feed else ""), ""))
+            rows += [("", ""), (f"  devices ({len(self.devices)})", "dim")]
+            self._selected()  # clamp
+            room = max(1, h - 2 - len(rows))
+            top = max(0, min(self.sel - room // 2, len(self.devices) - room))
+            for i, m in enumerate(self.devices[top : top + room], start=top):
+                sig_pub = m.get("identity_pubkey", "")
+                fp = _ik_fingerprint(sig_pub) if sig_pub else "?"
+                mine = "  (this device)" if self._is_me(m) else ""
+                line = f"  {_clip(str(m.get('name', '?')), 22):<22}  {fp}{mine}"
+                rows.append((line, "cursor" if i == self.sel else ""))
         rows = [(_clip(text, w - 1), style) for text, style in rows]
         while len(rows) < h - 2:
             rows.append(("", ""))
         del rows[max(1, h - 2) :]
-        message = self.error if self.feed is not None and self.error else self.status
+        message = self.jobs.status(self._tick) or self.error or self.message
         rows.append((_clip(" " + message, w - 1), "dim"))
-        if self.feed is None:
-            footer = "esc/q:back"
-        elif self.mode == "confirm":
-            footer = "delete this post from every device?  y:delete  n:keep"
-        elif self.mode in ("compose", "edit"):
-            footer = "ctrl-d:publish  esc:cancel" + (
-                "  ctrl-t:attach" if self.mode == "compose" else ""
-            )
-        elif self.mode == "attach":
-            footer = "enter:attach  esc:cancel"
-        elif self.searching:
-            footer = "enter:keep filter  esc:clear"
-        elif self.mode == "detail":
-            footer = "j/k:scroll  e:edit  p:pin  d:delete  s:save files  esc:back"
-        else:
-            footer = "enter:open  n:new  e:edit  p:pin  d:delete  s:save  /:search  ?:help  q:back"
-        rows.append((_clip(footer, w - 1), "dim"))
+        rows.append((self._footer(w - 1), "dim"))
+        if self.cursor_at is not None and self.cursor_at[1] >= w - 1:
+            self.cursor_at = (self.cursor_at[0], w - 2)
         return rows
 
     def render(self, stdscr) -> None:  # pragma: no cover - curses I/O
+        self.jobs.threaded = True
         theme = _setup_theme()
         try:
             stdscr.timeout(self._TICK_MS)
@@ -7585,456 +7730,133 @@ class FeedScreen(Screen):
             except curses.error:
                 pass
 
-    # ----- sync -----
-
-    def _sync_worker(
-        self, held: dict[str, dict], cursor: int
-    ) -> None:  # pragma: no cover - background thread/IO
-        """Long-poll for changes and queue them as cache steps. Network and
-        crypto only; the list and the cache are touched on the curses thread."""
-        relay, auth_key, feed_key = _feed_ctx(self.feed)
-        with contextlib.redirect_stderr(io.StringIO()):
-            _refresh_roster(self.feed, relay, auth_key)
-            wait = 0  # the first ask returns at once, so "syncing" can clear
-            while not self._stop.is_set():
-                try:
-                    rows = _relay_list_posts(
-                        relay,
-                        self.feed.feed_id,
-                        auth_key,
-                        since_seq=cursor,
-                        wait_ms=wait,
-                    )
-                    put, remove, cursor, complete = _sync_rows(
-                        self.feed,
-                        relay,
-                        auth_key,
-                        feed_key,
-                        rows,
-                        cursor,
-                        held,
-                    )
-                except NomnomAuthError as e:
-                    self._queue.put(("fatal", str(e)))
-                    return
-                except NomnomRateLimited as e:
-                    self._queue.put(("error", str(e)))
-                    if self._stop.wait(self._THROTTLED_S):
-                        return
-                    continue
-                except NomnomError as e:
-                    self._queue.put(("error", f"offline: {e}"))
-                    if self._stop.wait(self._RETRY_S):
-                        return
-                    continue
-                except Exception as e:  # keep the TUI alive on unexpected faults
-                    self._queue.put(("fatal", str(e)))
-                    return
-                for sid in remove:
-                    held.pop(sid, None)
-                for p in put:
-                    held[p["sid"]] = p
-                self._queue.put(("changes", (put, remove, cursor, bool(rows))))
-                wait = _RELAY_DEFAULT_WAIT_MS if not rows or complete else 0
-                if not complete and self._stop.wait(self._RETRY_S):
-                    return
-
-    def apply_changes(self, put: list[dict], remove: list[str], cursor: int) -> None:
-        """Fold one sync step into the list and the cache."""
-        keep = (self.current() or {}).get("sid")
-        for sid in remove:
-            self.posts.pop(sid, None)
-        for p in put:
-            self.posts[p["sid"]] = p
-        self.cursor = max(self.cursor, cursor)
-        if self.db is not None:
-            try:
-                _cache_apply(self.db, self.feed.feed_id, put=put, remove=remove, cursor=cursor)
-            except Exception as e:
-                self.status = f"could not write the cache: {e}"
-        if self._jump_to is not None and any(p["sid"] == self._jump_to for p in put):
-            keep, self._jump_to = self._jump_to, None
-        self._select(keep)
-        if self.mode in ("detail", "confirm") and keep in remove:
-            self.mode = "list"
-            self.status = "that post was deleted on another device"
-        if self.editing is not None and self.editing["sid"] in remove:
-            self.status = "the post you are editing was deleted on another device"
-
     def on_idle(self, stdscr) -> ScreenAction:  # pragma: no cover - curses I/O
-        if self.feed is None:
-            return ScreenAction.CONTINUE
-        if self._thread is None and not self._stop.is_set():
-            self._thread = threading.Thread(
-                target=self._sync_worker,
-                args=(dict(self.posts), self.cursor),
-                daemon=True,
-            )
-            self._thread.start()
-        while True:
-            try:
-                kind, payload = self._queue.get_nowait()
-            except queue.Empty:
-                break
-            if kind == "changes":
-                put, remove, cursor, had_rows = payload
-                self.apply_changes(put, remove, cursor)
-                self.error = ""
-                if self.status.startswith(("syncing", "offline")) or had_rows:
-                    self.status = "up to date"
-            else:
-                self.error = payload
+        self._tick += 1
+        self.jobs.drain()
         return ScreenAction.CONTINUE
+
+    # ----- actions -----
+
+    def _run(self, doing: str, fn, ok) -> None:
+        def failed(message: str) -> None:
+            self.error = message
+
+        self.error = self.message = ""
+        self.jobs.run(doing, fn, ok, failed)
+
+    def _set_devices(self, devices: list[dict], message: str) -> None:
+        self.devices = list(devices)
+        self.message = message
+
+    def _join(self, password: str) -> None:
+        def joined(feed) -> None:
+            self.feed = feed
+            self.mode = "view"
+            self._set_devices(feed.members_cache, f"joined ({len(feed.members_cache)} device(s))")
+
+        self._run("joining (stretching the password)", lambda: _join_channel(password), joined)
+
+    def _rename(self, name: str) -> None:
+        def renamed(new_name: str) -> None:
+            self.mode = "view"
+            devices = self.feed.members_cache if self.feed else []
+            self._set_devices(devices, f"this device is now {new_name}")
+
+        self._run("renaming", lambda: _rename_device(self.feed, name), renamed)
+
+    def _leave(self) -> None:
+        def left(_result) -> None:
+            self.feed, self.devices = None, []
+            self.message = "left the channel; type its password to join again"
+            self.mode = "join"
+
+        feed = self.feed
+        if feed is not None:
+            self._run("leaving", lambda: _leave_channel(feed), left)
+
+    def _remove(self, member: dict) -> None:
+        def removed(devices: list[dict]) -> None:
+            name = member.get("name", "?")
+            self._set_devices(devices, f"removed {name} (it can join again with the password)")
+
+        feed = self.feed
+        if feed is None:
+            return
+
+        def work() -> list[dict]:
+            _remove_device(feed, member)
+            return _refresh_channel_roster(feed)
+
+        self._run("removing", work, removed)
 
     # ----- keys -----
 
-    def _act(self, what: str, fn) -> bool:
-        """Run a relay action, turning failure into a line on screen."""
-        self.error = ""
-        try:
-            with contextlib.redirect_stderr(io.StringIO()):
-                fn()
-        except (NomnomError, OSError) as e:
-            self.error = str(e)
-            return False
-        self.status = what
-        return True
-
-    def _leave(self, stdscr) -> ScreenAction:
-        self._stop.set()
-        if self.db is not None:
-            try:
-                self.db.close()
-            except Exception:
-                pass
-            self.db = None
-        if stdscr is not None:
-            try:
-                stdscr.timeout(-1)
-            except curses.error:
-                pass
-        return ScreenAction.BACK
-
-    def _type(self, ch: int, buf: str) -> str:
-        """Apply a typing key to a one-line or multi-line buffer."""
-        if ch in (curses.KEY_BACKSPACE, 127, 8):
-            return buf[:-1]
-        if 32 <= ch < 127:
-            return buf + chr(ch)
-        if 128 <= ch < 256:
-            self._pending, text = _utf8_key(self._pending, ch)
-            return buf + text
-        return buf
-
-    def _publish(self) -> None:
-        text = self.buf.strip()
-        if self.mode == "edit":
-            post = self.editing
-            if text == post["text"]:
-                self.mode, self.editing, self.status = "list", None, "no changes"
-                return
-            if self._act("saved", lambda: _feed_edit(self.feed, post, text)):
-                self.mode, self.editing, self.buf = "list", None, ""
-            return
-        files: list[tuple[str, bytes]] = []
-        try:
-            for p in self.attach:
-                files.append((Path(p).name, Path(p).read_bytes()))
-        except OSError as e:
-            self.error = f"cannot read {p}: {e}"
-            return
-        if not text and not files:
-            self.error = "nothing to post yet."
-            return
-        made: list = []
-        if self._act("posted", lambda: made.append(_feed_post(self.feed, text, files))):
-            self.mode, self.buf, self.draft, self.attach = "list", "", "", []
-            self._jump_to = made[0][0]
-
-    def _key_writing(self, ch: int) -> ScreenAction:
-        if self.mode == "attach":
-            if ch == 27:
-                self.mode, self.path_buf = "compose", ""
-            elif ch in (10, 13):
-                p = Path(self.path_buf.strip()).expanduser()
-                if not self.path_buf.strip():
-                    self.mode = "compose"
-                elif not p.is_file():
-                    self.error = f"not a file: {p}"
-                elif len(self.attach) >= _POST_MAX_ATTACHMENTS:
-                    self.error = f"a post holds at most {_POST_MAX_ATTACHMENTS} files."
-                else:
-                    self.attach.append(str(p))
-                    self.mode, self.path_buf, self.error = "compose", "", ""
-            else:
-                self.path_buf = self._type(ch, self.path_buf)
-            return ScreenAction.CONTINUE
-        if ch == 27:
-            if self.mode == "compose":
-                self.draft = self.buf  # offered back by the next `n`
-                self.status = "draft kept; n to continue it" if self.buf.strip() else ""
-            self.mode, self.editing, self.buf, self.error = "list", None, "", ""
-        elif ch == 4:  # ctrl-d
-            self._publish()
-        elif ch == 20 and self.mode == "compose":  # ctrl-t
-            self.mode, self.path_buf = "attach", ""
-        elif ch in (10, 13):
-            self.buf += "\n"
-        elif ch == 9:
-            self.buf += "  "
-        else:
-            self.buf = self._type(ch, self.buf)
-        return ScreenAction.CONTINUE
-
-    def handle_key(self, ch: int, stdscr=None):
-        if self.feed is None:
-            return self._leave(stdscr) if ch in (ord("q"), 3, 27) else ScreenAction.CONTINUE
-        if self.mode in ("compose", "edit", "attach"):
-            return self._key_writing(ch)
-        if self.searching:
-            if 128 <= ch < 256:
-                self.query = self._type(ch, self.query)
-            else:
-                self.searching, self.query = _apply_filter_key(ch, True, self.query)
-            self.sel = 0
-            return ScreenAction.CONTINUE
-        post = self.current()
-        if self.mode == "confirm":
-            if ch in (ord("y"), ord("Y")) and post is not None:
-                if self._act("deleted", lambda: _feed_delete(self.feed, post)):
-                    # Do not wait for the relay to say so: it is gone.
-                    self.apply_changes([], [post["sid"]], self.cursor)
-                    self.status = "deleted"
-            self.mode = "list"
-            return ScreenAction.CONTINUE
-        if ch in (3, ord("q")):
-            return self._leave(stdscr)
-        if ch == 27:
-            if self.mode == "detail":
-                self.mode, self.scroll = "list", 0
-            elif self.query:
-                self.query, self.sel = "", 0
-            else:
-                return self._leave(stdscr)
-            return ScreenAction.CONTINUE
-        self.error = ""
-        if ch == ord("n"):
-            self.mode, self.buf, self.editing = "compose", self.draft, None
-        elif ch == ord("/"):
-            self.mode, self.searching, self.scroll = "list", True, 0
-        elif ch in (curses.KEY_DOWN, ord("j")):
-            if self.mode == "detail":
-                self.scroll += 1
-            else:
-                self.sel += 1
-        elif ch in (curses.KEY_UP, ord("k")):
-            if self.mode == "detail":
-                self.scroll = max(0, self.scroll - 1)
-            else:
-                self.sel = max(0, self.sel - 1)
-        elif ch == ord("g") and self.mode == "list":
-            self.sel = 0
-        elif ch == ord("G") and self.mode == "list":
-            self.sel = max(0, len(self.visible()) - 1)
-        elif post is None:
-            pass
-        elif ch in (10, 13) and self.mode == "list":
-            self.mode, self.scroll = "detail", 0
-        elif ch == ord("e"):
-            self.mode, self.editing, self.buf = "edit", post, post["text"]
-        elif ch == ord("p"):
-            want = not post["pinned"]
-            self._act(
-                "pinned" if want else "unpinned",
-                lambda: _feed_set_pinned(self.feed, post, want),
-            )
-        elif ch == ord("d"):
-            self.mode = "confirm"
-        elif ch == ord("s"):
-            if not post["att"]:
-                self.status = "this post has no files"
-            else:
-                saved: list[Path] = []
-                if self._act(
-                    "",
-                    lambda: saved.extend(
-                        _feed_save_attachments(self.feed, post, Path.cwd()),
-                    ),
-                ):
-                    self.status = "saved " + ", ".join(p.name for p in saved)
-        self.current()  # clamp the selection
-        return ScreenAction.CONTINUE
-
-
-# ========== nomnom/tui/channel.py ==========
-# The Channel screen.
-
-class ChannelScreen(Screen):
-    """Show the channel's relay + devices, and pair this device from the TUI.
-
-    When no channel exists, the screen opens straight into 'join' mode so a
-    freshly-installed device can type the channel password without dropping
-    to the shell. With a channel configured it shows the relay, the device
-    roster, and a re-pair / leave action.
-    """
-
-    title = "Channel"
-    help_lines = [
-        "r            refresh the device list from the relay",
-        "j            type the channel password to (re-)pair this device",
-        "l            leave the channel on this device",
-        "esc / q      back to the picker",
-    ]
-
-    def __init__(self) -> None:
-        self.feed = _the_channel()
-        self.error = ""
-        self.message = ""
-        self.buf = ""
-        # No channel yet → go straight to the password prompt so the TUI can
-        # bootstrap a new device on its own.
-        self.mode = "view" if self.feed is not None else "join"
-        self.devices: list[dict] = list(self.feed.members_cache) if self.feed else []
-
-    def render(self, stdscr) -> None:  # pragma: no cover - curses I/O
-        theme = _setup_theme()
-        h, w = stdscr.getmaxyx()
-        try:
-            stdscr.addstr(
-                0,
-                0,
-                f" {self.title} ".ljust(max(1, w - 1)),
-                theme["filter"],
-            )
-        except curses.error:
-            pass
-        if self.mode == "join":
-            self._render_join(stdscr, theme, h, w)
-        else:
-            self._render_view(stdscr, theme, h, w)
-        if self.error:
-            try:
-                stdscr.addstr(
-                    h - 3,
-                    0,
-                    ("error: " + self.error)[: max(1, w - 1)],
-                    theme["filter"],
-                )
-            except curses.error:
-                pass
-        if self.message:
-            try:
-                stdscr.addstr(
-                    h - 2,
-                    0,
-                    self.message[: max(1, w - 1)],
-                    theme["dim"],
-                )
-            except curses.error:
-                pass
-        footer = (
-            "enter:join  esc:cancel"
-            if self.mode == "join"
-            else "r:refresh  j:re-pair  l:leave  esc/q:back"
-        )
-        try:
-            stdscr.addstr(h - 1, 0, footer[: max(1, w - 1)], theme["dim"])
-        except curses.error:
-            pass
-
-    def _render_join(self, stdscr, theme, h, w):  # pragma: no cover
-        prompt = "type your channel password, then Enter:"
-        masked = "*" * len(self.buf)
-        try:
-            stdscr.addstr(2, 2, prompt[: max(1, w - 4)], theme["dim"])
-            stdscr.addstr(4, 2, masked[-(w - 4) :][: max(1, w - 4)], 0)
-        except curses.error:
-            pass
-
-    def _render_view(self, stdscr, theme, h, w):  # pragma: no cover
-        try:
-            stdscr.addstr(2, 2, "relay (add a device with `nomnom join`):"[: w - 4], theme["dim"])
-            stdscr.addstr(
-                3,
-                2,
-                (self.feed.relay_url if self.feed else "")[: w - 4],
-                0,
-            )
-            stdscr.addstr(5, 2, f"devices ({len(self.devices)}):"[: w - 4], 0)
-        except curses.error:
-            pass
-        for i, m in enumerate(self.devices):
-            row = 6 + i
-            if row >= h - 3:
-                break
-            name = m.get("name", "?")
-            sig_pub = m.get("identity_pubkey", "")
-            fp = _ik_fingerprint(sig_pub) if sig_pub else "?"
-            mine = " (you)" if (self.feed and m.get("member_id") == self.feed.member_id) else ""
-            line = f"  {name:<22}  {fp}{mine}"
-            try:
-                stdscr.addstr(row, 0, line[: max(1, w - 1)], 0)
-            except curses.error:
-                pass
-
-    def _handle_join_key(self, ch: int):
-        if ch in (3, 27):  # Esc / Ctrl-C cancels
-            self.buf = ""
-            if self.feed is not None:
-                self.mode = "view"
-                return ScreenAction.CONTINUE
-            return ScreenAction.BACK
-        if ch in (10, 13):  # Enter submits
-            password = self.buf  # verbatim: a password is not trimmed
-            self.buf = ""
-            if not password:
-                return ScreenAction.CONTINUE
-            try:
-                self.feed = _join_channel(password)
-            except NomnomError as e:
-                self.error = str(e)
-                return ScreenAction.CONTINUE
-            self.devices = list(self.feed.members_cache)
-            self.error = ""
-            self.message = f"joined ({len(self.devices)} device(s))"
+    def _key_input(self, ch: int):
+        if ch in (3, 27):  # esc / ctrl-c cancels
+            self.input.set("")
+            if self.mode == "join" and self.feed is None:
+                return ScreenAction.BACK
             self.mode = "view"
-            return ScreenAction.CONTINUE
-        if ch in (curses.KEY_BACKSPACE, 127, 8):
-            self.buf = self.buf[:-1]
-            return ScreenAction.CONTINUE
-        if 32 <= ch < 127:
-            # ASCII only: curses hands over other input a byte at a time. A
-            # password with other characters goes through `nomnom join`.
-            self.buf += chr(ch)
+        elif ch in (10, 13):
+            text = self.input.text
+            self.input.set("")
+            if self.mode == "join":
+                if text:  # verbatim: a password is not trimmed
+                    self._join(text)
+            elif text.strip():
+                self._rename(text.strip())
+            else:
+                self.mode = "view"
+        else:
+            self.input.key(ch)
         return ScreenAction.CONTINUE
 
     def handle_key(self, ch: int, stdscr=None):
-        if self.mode == "join":
-            return self._handle_join_key(ch)
+        if self.jobs.busy:
+            return ScreenAction.CONTINUE
+        if self.mode in ("join", "rename"):
+            return self._key_input(ch)
+        if self.mode in ("leave", "remove"):
+            confirmed, was = ch in (ord("y"), ord("Y")), self.mode
+            self.mode = "view"
+            member = self._selected()
+            if confirmed and was == "leave":
+                self._leave()
+            elif confirmed and member is not None:
+                self._remove(member)
+            return ScreenAction.CONTINUE
         if ch in (ord("q"), 3, 27):
             return ScreenAction.BACK
-        if ch == ord("j"):
+        self.error = self.message = ""
+        if ch == ord("p"):
             self.mode = "join"
-            self.buf = ""
-            self.message = ""
-            self.error = ""
-        elif ch == ord("r") and self.feed is not None:
-            try:
-                self.devices = _refresh_channel_roster(self.feed)
-                self.error = ""
-                self.message = f"{len(self.devices)} device(s)"
-            except NomnomError as e:
-                self.error = str(e)
-        elif ch == ord("l") and self.feed is not None:
-            try:
-                _leave_channel(self.feed)
-            except NomnomError as e:
-                self.error = str(e)
-                return ScreenAction.CONTINUE
-            self.feed = None
-            self.devices = []
-            self.message = "left the channel; type its password to re-pair"
-            self.mode = "join"
+            self.input.set("")
+        elif self.feed is None:
+            pass
+        elif ch in (curses.KEY_DOWN, ord("j")):
+            self.sel += 1
+        elif ch in (curses.KEY_UP, ord("k")):
+            self.sel = max(0, self.sel - 1)
+        elif ch == ord("r"):
+            self._run(
+                "refreshing",
+                lambda: _refresh_channel_roster(self.feed),
+                lambda devices: self._set_devices(devices, f"{len(devices)} device(s)"),
+            )
+        elif ch == ord("n"):
+            self.mode = "rename"
+            self.input.set(str(_load_identity().get("name", "")))
+        elif ch == ord("l"):
+            self.mode = "leave"
+        elif ch == ord("x"):
+            member = self._selected()
+            if member is None:
+                pass
+            elif self._is_me(member):
+                self.message = "that is this device; press l to leave the channel"
+            else:
+                self.mode = "remove"
+        self._selected()
         return ScreenAction.CONTINUE
 
 
@@ -8714,6 +8536,710 @@ def pick(
         return None
 
 
+# ========== nomnom/tui/feed.py ==========
+# The Feed screen: the TUI's home.
+
+_SIDE_W = 28  # the left pane, when the terminal is wide enough for one
+_SIDE_MIN_W = 96
+
+
+class FeedScreen(Screen):
+    """The channel as a feed: read, search, write, edit, pin, delete, save.
+
+    Opens on the device's cached copy, so it shows at once and works without
+    the relay. A background thread long-polls the relay for changes, turns
+    them into cache steps (`_sync_rows`) and queues them; `on_idle` applies
+    them to the list and the cache on the curses thread. Things this device
+    does (post, edit, pin, delete, save) also run on a thread, so the screen
+    keeps drawing while the network is slow, and their effect comes back
+    through the sync path: the list only ever shows what the relay holds.
+
+    As the home screen (`home=True`) it also leads to the channel screen (`c`)
+    and the repo bundler (`b`); `want` says which the user asked for when the
+    screen closes.
+    """
+
+    title = "Feed"
+    help_lines = [
+        "j / k        move            g / G     first / last",
+        "enter        open the post   esc       back",
+        "n            new post        e         edit the post's text",
+        "p            pin / unpin     d         delete (asks first)",
+        "s            save the post's files into the current directory",
+        "/            search the text, file names and authors",
+        "r            reconnect       c         channel and devices",
+        "writing:  ctrl-d = publish, esc = cancel, ctrl-e = open in $EDITOR",
+        "          ctrl-t = attach a file (new posts)",
+        "          arrows, home / end, ctrl-w, ctrl-u, ctrl-k edit the text",
+    ]
+    _TICK_MS = 250
+    _RETRY_S = 2.0
+    _THROTTLED_S = 60.0
+
+    def __init__(self, *, home: bool = False) -> None:
+        self.home = home
+        self.want = ""  # "bundle" when the user asked for the bundler
+        self.jobs = _Jobs()
+        self._open()
+
+    def _open(self) -> None:
+        self.feed = _the_channel()
+        self.posts: dict[str, dict] = {}
+        self.cursor = 0
+        self.db = None
+        # list | detail | compose | edit | attach | confirm | discard
+        self.mode = "list"
+        self.sel = 0
+        self.scroll = 0  # first visible line in detail mode
+        self.search = TextBuffer()
+        self.searching = False
+        self.editor = TextBuffer(multiline=True)  # text being written
+        self.draft = ""  # an abandoned new post, offered back on `n`
+        self.attach: list[str] = []
+        self.path = TextBuffer()
+        self.editing: dict | None = None
+        self.status = ""
+        self.error = ""
+        self.link = "connecting"  # connecting | live | offline | throttled | stopped
+        self.meta: dict | None = None  # {used, quota} from the relay
+        self.cursor_at = None
+        self._tick = 0
+        self._jump_to: str | None = None  # a post just written here; select it on arrival
+        self._queue: queue.Queue = queue.Queue()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        if self.feed is None:
+            self.error = _no_channel_hint()
+            return
+        try:
+            self.db = _cache_open()
+            self.posts, self.cursor = _cache_load(self.db, self.feed.feed_id)
+        except Exception as e:  # a broken cache must not take the feed down
+            self.db = None
+            self.status = f"cache unavailable ({e}); nothing will be kept offline"
+        if not self.status:
+            self.status = "syncing..."
+
+    # The text inputs, as plain strings.
+
+    @property
+    def buf(self) -> str:
+        return self.editor.text
+
+    @buf.setter
+    def buf(self, text: str) -> None:
+        self.editor.set(text)
+
+    @property
+    def query(self) -> str:
+        return self.search.text
+
+    @query.setter
+    def query(self, text: str) -> None:
+        self.search.set(text)
+
+    @property
+    def path_buf(self) -> str:
+        return self.path.text
+
+    @path_buf.setter
+    def path_buf(self, text: str) -> None:
+        self.path.set(text)
+
+    @property
+    def busy(self) -> str:
+        return self.jobs.busy
+
+    @property
+    def typing(self) -> bool:
+        return self.searching or self.mode in ("compose", "edit", "attach")
+
+    # ----- what is on screen -----
+
+    def visible(self) -> list[dict]:
+        return _feed_filter(_feed_sorted(self.posts.values()), self.query)
+
+    def current(self) -> dict | None:
+        posts = self.visible()
+        if not posts:
+            return None
+        self.sel = max(0, min(self.sel, len(posts) - 1))
+        return posts[self.sel]
+
+    def _select(self, sid: str | None) -> None:
+        """Keep the cursor on the same post when the list changes under it."""
+        if sid is None:
+            return
+        for i, p in enumerate(self.visible()):
+            if p["sid"] == sid:
+                self.sel = i
+                return
+
+    def _who(self, post: dict) -> str:
+        return "you" if post["smid"] == self.feed.member_id else post["sender"]
+
+    def _detail_lines(self, post: dict, width: int) -> list[str]:
+        head = f"{self._who(post)} · {_fmt_when(post['pa'])}"
+        if post["ea"]:
+            head += f" · edited {_fmt_when(post['ea'])}"
+        if post["pinned"]:
+            head += " · pinned"
+        lines = [head, f"id {_short_id(post['sid'])}", ""]
+        for para in post["text"].split("\n"):
+            lines += _wrap(para, width) if para.strip() else [""]
+        if post["att"]:
+            lines += ["", f"files ({len(post['att'])}), s to save:"]
+            lines += [f"  {a['fn']}  {_fmt_size(a['fs'])}" for a in post["att"]]
+        return lines
+
+    def _link_text(self) -> str:
+        return {
+            "connecting": "connecting...",
+            "live": "live",
+            "offline": "offline, retrying",
+            "throttled": "locked out, waiting",
+            "stopped": "not connected (r to retry)",
+        }[self.link]
+
+    def _side(self, h: int) -> list[tuple[str, str]]:
+        """The left pane: connection, search, devices, storage."""
+        rows: list[tuple[str, str]] = [(" nomnom", "filter"), (f" {self._link_text()}", "dim")]
+        rows += [("", ""), (" search  /", "dim")]
+        rows.append((f"  {self.query}" if self.query else "  (everything)", ""))
+        devices = [m for m in self.feed.members_cache if isinstance(m, dict)]
+        rows += [("", ""), (f" devices ({len(devices)})  c", "dim")]
+        for m in devices:
+            mine = " (you)" if m.get("member_id") == self.feed.member_id else ""
+            rows.append((f"  {m.get('name', '?')}{mine}", ""))
+        used, quota = (int((self.meta or {}).get(k, 0)) for k in ("used", "quota"))
+        if quota > 0:
+            rows += [("", ""), (" storage", "dim")]
+            rows.append((f"  {_fmt_size(used)} of {_fmt_size(quota)}", ""))
+        return [(_clip(t, _SIDE_W - 1), st) for t, st in rows[:h]]
+
+    def _list_rows(self, posts: list[dict], body_h: int, w: int) -> list[tuple[str, str]]:
+        """The post list with a "pinned" heading over pinned posts, windowed
+        so the selected post is on screen."""
+        items: list[tuple[str, int]] = []  # (heading, -1) or ("", index into posts)
+        labelled = not self.query and any(p["pinned"] for p in posts)
+        for i, p in enumerate(posts):
+            if labelled and i == 0:
+                items.append((" pinned", -1))
+            if labelled and i > 0 and posts[i - 1]["pinned"] and not p["pinned"]:
+                items.append((" everything else", -1))
+            items.append(("", i))
+        at = next(n for n, (_, i) in enumerate(items) if i == self.sel)
+        top = max(0, min(at - body_h // 2, len(items) - body_h))
+        rows: list[tuple[str, str]] = []
+        for heading, i in items[top : top + body_h]:
+            if i < 0:
+                rows.append((heading, "dim"))
+                continue
+            p = posts[i]
+            mark = "*" if p["pinned"] else " "
+            who = f"{_clip(self._who(p), 12):<12}"
+            line = f" {mark} {_fmt_when(p['pa'])}  {who}  {_post_summary(p)}"
+            rows.append((_clip(line, w - 1), "cursor" if i == self.sel else ""))
+        return rows
+
+    def _footer(self, w: int) -> str:
+        if self.feed is None:
+            parts = ["c:set up or join", "b:bundle a repo", "q:quit"] if self.home else []
+            return _fit_footer(parts or ["esc/q:back"], w)
+        if self.mode == "confirm":
+            return _clip("delete this post from every device?  y:delete  n:keep", w)
+        if self.mode == "discard":
+            return _clip("discard your changes?  y:discard  n:keep editing", w)
+        if self.mode in ("compose", "edit"):
+            parts = ["ctrl-d:publish", "esc:cancel"]
+            parts += ["ctrl-t:attach"] if self.mode == "compose" else []
+            return _fit_footer(parts + ["ctrl-e:$EDITOR"], w)
+        if self.mode == "attach":
+            return _fit_footer(["enter:attach", "esc:cancel"], w)
+        if self.searching:
+            return _fit_footer(["enter:keep filter", "esc:clear"], w)
+        if self.mode == "detail":
+            return _fit_footer(
+                ["esc:back", "?:help", "j/k:scroll", "e:edit", "p:pin", "d:delete", "s:save files"],
+                w,
+            )
+        parts = ["?:help", "n:new", "enter:open", "/:search"]
+        parts += ["q:quit"] if self.home else ["q:back"]
+        parts += ["e:edit", "p:pin", "d:delete", "s:save", "c:channel"]
+        parts += ["b:bundle"] if self.home else []
+        return _fit_footer(parts, w)
+
+    def view(self, h: int, w: int) -> list[tuple[str, str]]:
+        """The screen as rows of (text, style) for an h x w terminal, top to
+        bottom. Style is a `_setup_theme` key or "". Pure, so it is testable
+        without curses; `render` only paints it. Also sets `cursor_at`."""
+        w = max(20, w)
+        self.cursor_at = None
+        side = self._side(h - 2) if self.feed is not None and w >= _SIDE_MIN_W else []
+        left = _SIDE_W if side else 0
+        mw = w - left  # width of the main column
+        rows: list[tuple[str, str]] = []
+        posts = self.visible()
+        count = f"{len(posts)} of {len(self.posts)}" if self.query else f"{len(self.posts)}"
+        title = f" {self.title} · {count} post{'' if len(self.posts) == 1 else 's'}"
+        if not side and self.feed is not None and self.link != "live":
+            title += f" · {self._link_text()}"
+        if self.query or self.searching:
+            title += f" · /{self.query}"
+            if self.searching:
+                self.cursor_at = (0, left + len(title) - len(self.query) + self.search.pos)
+        rows.append((title, "filter"))
+        body_h = max(1, h - 3)
+
+        if self.feed is None:
+            rows += [("", "")] + [("  " + ln, "") for ln in _wrap(self.error, mw - 4)]
+            if self.home:
+                rows += [
+                    ("", ""),
+                    ("  c   set up a channel, or join yours with its password", "dim"),
+                    ("  b   bundle a repo into one text file for an LLM", "dim"),
+                ]
+        elif self.mode in ("compose", "edit", "attach", "discard"):
+            what = "edit post" if self.editing is not None else "new post"
+            rows.append((f" {what}", "dim"))
+            lines, crow, ccol = self.editor.layout(mw - 4)
+            extra = len(self.attach) + (2 if self.mode == "attach" else 0)
+            room = max(1, body_h - 1 - extra)
+            top = max(0, min(crow - room + 1, len(lines) - room)) if crow >= room else 0
+            rows += [("  " + ln, "") for ln in lines[top : top + room]]
+            if self.mode in ("compose", "edit"):
+                self.cursor_at = (2 + crow - top, left + 2 + ccol)
+            rows += [(f"  + {Path(p).name}", "dim") for p in self.attach]
+            if self.mode == "attach":
+                prompt = "  file to attach: "
+                rows += [("", ""), (prompt + self.path_buf, "")]
+                self.cursor_at = (len(rows) - 1, left + len(prompt) + self.path.pos)
+        elif self.mode in ("detail", "confirm") and self.current() is not None:
+            lines = self._detail_lines(self.current(), mw - 4)
+            self.scroll = max(0, min(self.scroll, max(0, len(lines) - body_h)))
+            rows += [("  " + ln, "") for ln in lines[self.scroll : self.scroll + body_h]]
+        elif not posts:
+            empty = (
+                "no posts match."
+                if self.posts
+                else "nothing here yet. press n to write the first post."
+            )
+            rows += [("", ""), ("  " + empty, "dim")]
+        else:
+            self.sel = max(0, min(self.sel, len(posts) - 1))
+            rows += self._list_rows(posts, body_h, mw)
+
+        rows = [(_clip(text, mw - 1), style) for text, style in rows]
+        while len(rows) < h - 2:
+            rows.append(("", ""))
+        del rows[max(1, h - 2) :]
+        if side:
+            pad = [("", "")] * (len(rows) - len(side))
+            rows = [
+                (f"{st:<{_SIDE_W - 1}}|{t}", style or sstyle)
+                for (st, sstyle), (t, style) in zip(side + pad, rows)
+            ]
+        message = self.error if self.feed is not None and self.error else self.status
+        message = self.jobs.status(self._tick) or message
+        rows.append((_clip(" " + message, w - 1), "dim"))
+        rows.append((self._footer(w - 1), "dim"))
+        if self.cursor_at is not None and self.cursor_at[1] >= w - 1:
+            self.cursor_at = (self.cursor_at[0], w - 2)
+        return rows
+
+    def render(self, stdscr) -> None:  # pragma: no cover - curses I/O
+        self.jobs.threaded = True
+        theme = _setup_theme()
+        try:
+            stdscr.timeout(self._TICK_MS)
+        except curses.error:
+            pass
+        h, w = stdscr.getmaxyx()
+        for y, (text, style) in enumerate(self.view(h, w)[:h]):
+            try:
+                stdscr.addstr(
+                    y, 0, text.ljust(max(1, w - 1)) if y == 0 else text, theme.get(style, 0)
+                )
+            except curses.error:
+                pass
+
+    # ----- sync -----
+
+    def _sync_worker(
+        self, held: dict[str, dict], cursor: int
+    ) -> None:  # pragma: no cover - background thread/IO
+        """Long-poll for changes and queue them as cache steps. Network and
+        crypto only; the list and the cache are touched on the curses thread."""
+        relay, auth_key, feed_key = _feed_ctx(self.feed)
+
+        def side_info() -> None:
+            # The roster and storage figures for the left pane. Best effort.
+            try:
+                _refresh_roster(self.feed, relay, auth_key)
+                self._queue.put(("meta", _relay_get_feed_meta(relay, self.feed.feed_id, auth_key)))
+            except (NomnomAuthError, NomnomRateLimited):
+                raise
+            except NomnomError:
+                pass
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            wait = 0  # the first ask returns at once, so "syncing" can clear
+            while not self._stop.is_set():
+                try:
+                    side_info()
+                    rows = _relay_list_posts(
+                        relay,
+                        self.feed.feed_id,
+                        auth_key,
+                        since_seq=cursor,
+                        wait_ms=wait,
+                    )
+                    put, remove, cursor, complete = _sync_rows(
+                        self.feed,
+                        relay,
+                        auth_key,
+                        feed_key,
+                        rows,
+                        cursor,
+                        held,
+                    )
+                except NomnomAuthError as e:
+                    self._queue.put(("fatal", str(e)))
+                    return
+                except NomnomRateLimited as e:
+                    self._queue.put(("throttled", str(e)))
+                    if self._stop.wait(max(self._THROTTLED_S, float(e.retry_after))):
+                        return
+                    continue
+                except NomnomError as e:
+                    self._queue.put(("error", f"offline: {e}"))
+                    if self._stop.wait(self._RETRY_S):
+                        return
+                    continue
+                except Exception as e:  # keep the TUI alive on unexpected faults
+                    self._queue.put(("fatal", str(e)))
+                    return
+                for sid in remove:
+                    held.pop(sid, None)
+                for p in put:
+                    held[p["sid"]] = p
+                self._queue.put(("changes", (put, remove, cursor, bool(rows))))
+                wait = _RELAY_DEFAULT_WAIT_MS if not rows or complete else 0
+                if not complete and self._stop.wait(self._RETRY_S):
+                    return
+
+    def apply_changes(self, put: list[dict], remove: list[str], cursor: int) -> None:
+        """Fold one sync step into the list and the cache."""
+        keep = (self.current() or {}).get("sid")
+        for sid in remove:
+            self.posts.pop(sid, None)
+        for p in put:
+            self.posts[p["sid"]] = p
+        self.cursor = max(self.cursor, cursor)
+        if self.db is not None:
+            try:
+                _cache_apply(self.db, self.feed.feed_id, put=put, remove=remove, cursor=cursor)
+            except Exception as e:
+                self.status = f"could not write the cache: {e}"
+        if self._jump_to is not None and any(p["sid"] == self._jump_to for p in put):
+            keep, self._jump_to = self._jump_to, None
+        self._select(keep)
+        if self.mode in ("detail", "confirm") and keep in remove:
+            self.mode = "list"
+            self.status = "that post was deleted on another device"
+        if self.editing is not None and self.editing["sid"] in remove:
+            self.status = "the post you are editing was deleted on another device"
+
+    def _start_sync(self) -> None:  # pragma: no cover - starts a thread
+        self._stop = threading.Event()
+        self.link = "connecting"
+        self._thread = threading.Thread(
+            target=self._sync_worker,
+            args=(dict(self.posts), self.cursor),
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _take(self, kind: str, payload) -> None:
+        """Apply one message from a background thread."""
+        if kind == "changes":
+            put, remove, cursor, had_rows = payload
+            self.apply_changes(put, remove, cursor)
+            self.error = ""
+            self.link = "live"
+            if self.status.startswith(("syncing", "offline")) or had_rows:
+                self.status = "up to date"
+        elif kind == "meta":
+            self.meta = payload
+        else:
+            self.error = payload
+            self.link = {"error": "offline", "throttled": "throttled"}.get(kind, "stopped")
+
+    def on_idle(self, stdscr) -> ScreenAction:  # pragma: no cover - curses I/O
+        self._tick += 1
+        self.jobs.drain()
+        if self.feed is None:
+            return ScreenAction.CONTINUE
+        if self._thread is None and not self._stop.is_set():
+            self._start_sync()
+        while True:
+            try:
+                kind, payload = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            self._take(kind, payload)
+        return ScreenAction.CONTINUE
+
+    # ----- actions -----
+
+    def _run(self, doing: str, done: str, fn, then=None) -> None:
+        """Do something that talks to the relay, off the curses thread.
+        `then(result)` runs after success; failure becomes the error line."""
+
+        def ok(result) -> None:
+            self.status = done
+            if then is not None:
+                then(result)
+
+        def failed(message: str) -> None:
+            self.error = message
+
+        self.error = ""
+        if not self.jobs.run(doing, fn, ok, failed):
+            self.status = f"still {self.jobs.busy}"
+
+    def _close(self) -> None:
+        self._stop.set()
+        if self.db is not None:
+            try:
+                self.db.close()
+            except Exception:
+                pass
+            self.db = None
+
+    def _leave(self, stdscr) -> ScreenAction:
+        self._close()
+        if stdscr is not None:
+            try:
+                stdscr.timeout(-1)
+            except curses.error:
+                pass
+        return ScreenAction.BACK
+
+    def on_resume(self) -> None:
+        """Back from the channel screen: the device may have joined or left."""
+        now = _the_channel()
+        if (now.feed_id if now else None) != (self.feed.feed_id if self.feed else None):
+            self._close()
+            self._open()
+        elif now is not None:
+            self.feed.members_cache = now.members_cache
+
+    def _to_list(self) -> None:
+        self.mode, self.editing = "list", None
+        self.editor.set("")
+
+    def _publish(self) -> None:
+        text = self.buf.strip()
+        if self.mode == "edit":
+            post = self.editing
+            if text == post["text"]:
+                self._to_list()
+                self.status = "no changes"
+                return
+            self._run(
+                "saving",
+                "saved",
+                lambda: _feed_edit(self.feed, post, text),
+                lambda _r: self._to_list(),
+            )
+            return
+        files: list[tuple[str, bytes]] = []
+        try:
+            for p in self.attach:
+                files.append((Path(p).name, Path(p).read_bytes()))
+        except OSError as e:
+            self.error = f"cannot read {p}: {e}"
+            return
+        if not text and not files:
+            self.error = "nothing to post yet."
+            return
+
+        def posted(result) -> None:
+            self._to_list()
+            self.draft, self.attach = "", []
+            self._jump_to = result[0]
+
+        self._run("posting", "posted", lambda: _feed_post(self.feed, text, files), posted)
+
+    def _open_editor(self, stdscr) -> None:  # pragma: no cover - leaves curses
+        if stdscr is None:
+            return
+        curses.endwin()
+        try:
+            text = _edit_in_editor(self.buf)
+        finally:
+            stdscr.refresh()
+        if text is None:
+            self.error = "set $EDITOR (or $VISUAL) to write in your own editor."
+        else:
+            self.editor.set(text.rstrip("\n"))
+
+    def _key_writing(self, ch: int, stdscr=None) -> ScreenAction:
+        if self.busy:
+            return ScreenAction.CONTINUE  # publishing; the text stays until it lands
+        if self.mode == "attach":
+            if ch == 27:
+                self.mode, self.path_buf = "compose", ""
+            elif ch in (10, 13):
+                p = Path(self.path_buf.strip()).expanduser()
+                if not self.path_buf.strip():
+                    self.mode = "compose"
+                elif not p.is_file():
+                    self.error = f"not a file: {p}"
+                elif len(self.attach) >= _POST_MAX_ATTACHMENTS:
+                    self.error = f"a post holds at most {_POST_MAX_ATTACHMENTS} files."
+                else:
+                    self.attach.append(str(p))
+                    self.mode, self.path_buf, self.error = "compose", "", ""
+            else:
+                self.path.key(ch)
+            return ScreenAction.CONTINUE
+        if ch == 27:
+            if self.mode == "edit" and self.buf.strip() != self.editing["text"]:
+                self.mode = "discard"  # ask before throwing an edit away
+                return ScreenAction.CONTINUE
+            if self.mode == "compose":
+                self.draft = self.buf  # offered back by the next `n`
+                self.status = "draft kept; n to continue it" if self.buf.strip() else ""
+            self._to_list()
+            self.error = ""
+        elif ch == 4:  # ctrl-d
+            self._publish()
+        elif ch == 5:  # ctrl-e
+            self._open_editor(stdscr)
+        elif ch == 20 and self.mode == "compose":  # ctrl-t
+            self.mode, self.path_buf = "attach", ""
+        else:
+            self.editor.key(ch)
+        return ScreenAction.CONTINUE
+
+    def _key_no_channel(self, ch: int, stdscr):
+        if self.home and ch == ord("c"):
+            return ChannelScreen()
+        if self.home and ch == ord("b"):
+            self.want = "bundle"
+            return self._leave(stdscr)
+        return self._leave(stdscr) if ch in (ord("q"), 3, 27) else ScreenAction.CONTINUE
+
+    def handle_key(self, ch: int, stdscr=None):
+        if self.feed is None:
+            return self._key_no_channel(ch, stdscr)
+        if self.mode in ("compose", "edit", "attach"):
+            return self._key_writing(ch, stdscr)
+        if self.mode == "discard":
+            if ch in (ord("y"), ord("Y")):
+                self._to_list()
+                self.status = "changes discarded"
+            else:
+                self.mode = "edit"
+            return ScreenAction.CONTINUE
+        if self.searching:
+            if ch in (10, 13):
+                self.searching = False
+            elif ch == 27:
+                self.searching, self.query = False, ""
+            else:
+                self.search.key(ch)
+            self.sel = 0
+            return ScreenAction.CONTINUE
+        post = self.current()
+        if self.mode == "confirm":
+            self.mode = "list"
+            if ch in (ord("y"), ord("Y")) and post is not None:
+
+                def gone(_result) -> None:
+                    # Do not wait for the relay to say so: it accepted, it is gone.
+                    self.apply_changes([], [post["sid"]], self.cursor)
+                    self.status = "deleted"
+
+                self._run("deleting", "deleted", lambda: _feed_delete(self.feed, post), gone)
+            return ScreenAction.CONTINUE
+        if ch in (3, ord("q")):
+            return self._leave(stdscr)
+        if ch == 27:
+            if self.mode == "detail":
+                self.mode, self.scroll = "list", 0
+            elif self.query:
+                self.query, self.sel = "", 0
+            elif not self.home:
+                return self._leave(stdscr)
+            return ScreenAction.CONTINUE
+        self.error = ""
+        if ch == ord("n"):
+            self.mode, self.buf, self.editing = "compose", self.draft, None
+        elif ch == ord("/"):
+            self.mode, self.searching, self.scroll = "list", True, 0
+        elif ch == ord("c"):
+            return ChannelScreen()
+        elif ch == ord("b") and self.home:
+            self.want = "bundle"
+            return self._leave(stdscr)
+        elif ch == ord("r"):
+            if self.link in ("live", "connecting"):
+                self.status = "already connected"
+            else:
+                self._stop.set()
+                self._thread = None
+                self._stop = threading.Event()  # on_idle starts a fresh worker
+                self.link, self.status = "connecting", "reconnecting..."
+        elif ch in (curses.KEY_DOWN, ord("j")):
+            if self.mode == "detail":
+                self.scroll += 1
+            else:
+                self.sel += 1
+        elif ch in (curses.KEY_UP, ord("k")):
+            if self.mode == "detail":
+                self.scroll = max(0, self.scroll - 1)
+            else:
+                self.sel = max(0, self.sel - 1)
+        elif ch in (ord("g"), curses.KEY_HOME) and self.mode == "list":
+            self.sel = 0
+        elif ch in (ord("G"), curses.KEY_END) and self.mode == "list":
+            self.sel = max(0, len(self.visible()) - 1)
+        elif post is None:
+            pass
+        elif ch in (10, 13) and self.mode == "list":
+            self.mode, self.scroll = "detail", 0
+        elif ch == ord("e"):
+            self.mode, self.editing, self.buf = "edit", post, post["text"]
+        elif ch == ord("p"):
+            want = not post["pinned"]
+            self._run(
+                "pinning" if want else "unpinning",
+                "pinned" if want else "unpinned",
+                lambda: _feed_set_pinned(self.feed, post, want),
+            )
+        elif ch == ord("d"):
+            self.mode = "confirm"
+        elif ch == ord("s"):
+            if not post["att"]:
+                self.status = "this post has no files"
+            else:
+
+                def saved(paths) -> None:
+                    self.status = "saved " + ", ".join(p.name for p in paths)
+
+                self._run(
+                    "downloading",
+                    "",
+                    lambda: _feed_save_attachments(self.feed, post, Path.cwd()),
+                    saved,
+                )
+        self.current()  # clamp the selection
+        return ScreenAction.CONTINUE
+
+
 # ========== nomnom/bundler/emit.py ==========
 # Send a finished bundle to a file, stdout, the clipboard or the channel.
 
@@ -8795,6 +9321,19 @@ def show_help_modal(stdscr, lines: list[str]) -> None:  # pragma: no cover
     _modal_wait_key(stdscr)
 
 
+def _place_cursor(stdscr, at: tuple[int, int] | None) -> None:  # pragma: no cover
+    """Show the terminal cursor at `at`, or hide it."""
+    try:
+        if at is None:
+            curses.curs_set(0)
+            return
+        h, w = stdscr.getmaxyx()
+        curses.curs_set(1)
+        stdscr.move(min(at[0], h - 1), min(at[1], w - 1))
+    except curses.error:
+        pass
+
+
 def _drive_screens(stdscr, initial: Screen) -> None:  # pragma: no cover - curses I/O
     """Drive a stack of Screen instances on an existing `stdscr` until the
     stack empties (BACK past the root) or a screen returns QUIT.
@@ -8802,13 +9341,13 @@ def _drive_screens(stdscr, initial: Screen) -> None:  # pragma: no cover - curse
     Runs without its own `curses.wrapper`, so `_run_picker_loop` can call it
     from inside its own wrapper for a "more" excursion (curses.wrapper cannot
     nest)."""
-    curses.curs_set(0)
     stdscr.keypad(True)
     stack: list[Screen] = [initial]
     while stack:
         current = stack[-1]
         stdscr.erase()
         current.render(stdscr)
+        _place_cursor(stdscr, current.cursor_at)
         stdscr.refresh()
         ch = stdscr.getch()
         if ch == curses.KEY_RESIZE:
@@ -8818,7 +9357,7 @@ def _drive_screens(stdscr, initial: Screen) -> None:  # pragma: no cover - curse
             # poll interval and gets an idle tick to do work (e.g. the
             # receiver long-polls; a progress bar just redraws).
             result = current.on_idle(stdscr)
-        elif ch == ord("?"):
+        elif ch == ord("?") and not current.typing:
             show_help_modal(stdscr, current.help_lines)
             continue
         else:
@@ -8827,6 +9366,12 @@ def _drive_screens(stdscr, initial: Screen) -> None:  # pragma: no cover - curse
             stack.append(result)
         elif result == ScreenAction.BACK:
             stack.pop()
+            try:
+                stdscr.timeout(-1)  # the screen below sets its own on render
+            except curses.error:
+                pass
+            if stack:
+                stack[-1].on_resume()
         elif result == ScreenAction.QUIT:
             return
 
@@ -9006,6 +9551,56 @@ def _run_picker_loop(
         destination = result.destination
         include_tree = result.include_tree
         verb = result.verb
+
+
+def _scan_for_picker(root: Path) -> tuple[list[Node], str]:
+    """Scan `root` for the picker, outside curses so progress can print.
+    Returns (nodes, "") or ([], why there is nothing to pick)."""
+    if not root.name:
+        return [], f"cannot derive a repo name from {root}"
+    try:
+        print(f"scanning {root} ...", file=sys.stderr)
+        nodes, files = _scan_to_nodes(root)
+    except NomnomError as e:
+        return [], str(e)
+    if not files:
+        # A picker with no file nodes returns at once and would busy-loop.
+        hint = " (for git context: nomnom commit / pr / item)" if _is_inside_git_repo(root) else ""
+        return [], f"no files to bundle in {root.name}{hint}"
+    return nodes, ""
+
+
+def _run_home(root: Path) -> int:  # pragma: no cover - curses I/O
+    """The interactive home, what bare `nomnom` opens: the feed. `b` there
+    goes to the bundler's file picker on `root`; quitting the picker comes
+    back to the feed."""
+    os.environ.setdefault("ESCDELAY", "25")  # esc should not wait a second
+    note = ""
+    try:
+        while True:
+            home = FeedScreen(home=True)
+            if note:
+                home.status = note
+            _set_tui_active(True)
+            try:
+                curses.wrapper(_drive_screens, home)
+            finally:
+                _set_tui_active(False)
+            if home.want != "bundle":
+                return 0
+            nodes, note = _scan_for_picker(root)
+            if not nodes:
+                continue
+            _set_tui_active(True)
+            try:
+                curses.wrapper(_run_picker_loop, root, nodes)
+            finally:
+                _set_tui_active(False)
+    except KeyboardInterrupt:
+        return 130
+    except NomnomError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
 
 
 # ========== nomnom/cli.py ==========
@@ -9635,7 +10230,8 @@ bundle a repo for an LLM
   rebuild BUNDLE            recreate the files from a bundle
   register / unregister     edit the file-type lists
 
-with no arguments in a terminal, nomnom opens the interactive view.
+with no arguments in a terminal, nomnom opens the feed (b there goes to the
+bundler's file picker; `nomnom .` opens it directly).
 """
 
 
@@ -9659,42 +10255,7 @@ def main() -> int:
         return _dispatch_subcommand(sys.argv[1:])
 
     if len(sys.argv) == 1 and sys.stdin.isatty() and sys.stdout.isatty():
-        # Interactive home: the file picker on the current directory. Scan
-        # BEFORE curses so progress prints stay off the display and the
-        # empty-guard can bail without ever entering the picker loop.
-        root = Path.cwd()
-        if not root.name:
-            print(f"error: cannot derive a repo name from {root}", file=sys.stderr)
-            return 1
-        try:
-            print(f"scanning {root} ...", file=sys.stderr)
-            nodes, file_items = _scan_to_nodes(root)
-        except NomnomError as e:
-            print(f"error: {e}", file=sys.stderr)
-            return 1
-        if not file_items:
-            # A picker with no file nodes returns immediately and would
-            # busy-loop the driver; bail here instead. Git verbs live in the
-            # picker's `v` cycle, so point at their CLI form when there's
-            # nothing to pick in a git repo.
-            print("no files found after applying excludes.", file=sys.stderr)
-            if _is_inside_git_repo(root):
-                print(
-                    "  (for git context, run `nomnom commit` / `pr` / `item`.)",
-                    file=sys.stderr,
-                )
-            return 0
-        _set_tui_active(True)
-        try:
-            curses.wrapper(_run_picker_loop, root, nodes)
-        except KeyboardInterrupt:
-            return 130
-        except NomnomError as e:
-            print(f"error: {e}", file=sys.stderr)
-            return 1
-        finally:
-            _set_tui_active(False)
-        return 0
+        return _run_home(Path.cwd())
 
     if "--copy" in sys.argv[1:]:
         return _refuse_copy_bare()

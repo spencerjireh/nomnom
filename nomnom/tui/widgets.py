@@ -105,6 +105,133 @@ def _wrap(text: str, width: int) -> list[str]:
     return out
 
 
+class TextBuffer:
+    """Text being typed, with a cursor: what every input on a TUI screen uses.
+
+    `key` applies one `getch()` value and says whether it used it, so a screen
+    can offer its own keys (publish, cancel) for the rest. Editing keys:
+    arrows, home / end (ctrl-a for home), backspace, delete, ctrl-w (word
+    back), ctrl-u (to line start), ctrl-k (to line end). In a multiline
+    buffer, enter adds a line and up / down move between lines."""
+
+    def __init__(self, text: str = "", *, multiline: bool = False) -> None:
+        self.text = text
+        self.pos = len(text)
+        self.multiline = multiline
+        self._pending = b""
+
+    def set(self, text: str) -> None:
+        self.text, self.pos, self._pending = text, len(text), b""
+
+    def insert(self, text: str) -> None:
+        self.text = self.text[: self.pos] + text + self.text[self.pos :]
+        self.pos += len(text)
+
+    def _line_start(self, pos: int | None = None) -> int:
+        return self.text.rfind("\n", 0, self.pos if pos is None else pos) + 1
+
+    def _line_end(self, pos: int | None = None) -> int:
+        end = self.text.find("\n", self.pos if pos is None else pos)
+        return len(self.text) if end < 0 else end
+
+    def _delete(self, start: int, end: int) -> None:
+        self.text = self.text[:start] + self.text[end:]
+        self.pos = start
+
+    def _vertical(self, down: bool) -> None:
+        col = self.pos - self._line_start()
+        if down:
+            end = self._line_end()
+            if end == len(self.text):
+                self.pos = end
+                return
+            start = end + 1
+        else:
+            here = self._line_start()
+            if here == 0:
+                self.pos = 0
+                return
+            start = self._line_start(here - 1)
+        self.pos = min(start + col, self._line_end(start))
+
+    def key(self, ch: int) -> bool:
+        if ch in (curses.KEY_BACKSPACE, 127, 8):
+            if self.pos:
+                self._delete(self.pos - 1, self.pos)
+        elif ch == curses.KEY_DC:
+            if self.pos < len(self.text):
+                self._delete(self.pos, self.pos + 1)
+        elif ch in (curses.KEY_LEFT, 2):
+            self.pos = max(0, self.pos - 1)
+        elif ch in (curses.KEY_RIGHT, 6):
+            self.pos = min(len(self.text), self.pos + 1)
+        elif ch in (curses.KEY_HOME, 1):
+            self.pos = self._line_start()
+        elif ch == curses.KEY_END:
+            self.pos = self._line_end()
+        elif ch == 11:  # ctrl-k
+            self._delete(self.pos, self._line_end())
+        elif ch == 21:  # ctrl-u
+            self._delete(self._line_start(), self.pos)
+        elif ch == 23:  # ctrl-w
+            start = self.pos
+            while start > 0 and self.text[start - 1].isspace():
+                start -= 1
+            while start > 0 and not self.text[start - 1].isspace():
+                start -= 1
+            self._delete(start, self.pos)
+        elif self.multiline and ch in (10, 13):
+            self.insert("\n")
+        elif self.multiline and ch == 9:
+            self.insert("  ")
+        elif self.multiline and ch == curses.KEY_UP:
+            self._vertical(False)
+        elif self.multiline and ch == curses.KEY_DOWN:
+            self._vertical(True)
+        elif 32 <= ch < 127:
+            self.insert(chr(ch))
+        elif 128 <= ch < 256:
+            self._pending, text = _utf8_key(self._pending, ch)
+            if text:
+                self.insert(text)
+        else:
+            return False
+        return True
+
+    def layout(self, width: int) -> tuple[list[str], int, int]:
+        """The text broken into rows of at most `width` characters, and the
+        cursor's (row, column) among them. Long lines break at the column, not
+        at a word, so the cursor always maps to exactly one cell."""
+        width = max(1, width)
+        rows: list[str] = []
+        cur = (0, 0)
+        offset = 0
+        for line in self.text.split("\n"):
+            chunks = [line[i : i + width] for i in range(0, len(line), width)] or [""]
+            if line and len(line) % width == 0:
+                chunks.append("")  # room for a cursor after a full row
+            for n, chunk in enumerate(chunks):
+                start = offset + n * width
+                last = n == len(chunks) - 1
+                if start <= self.pos <= start + len(chunk) and (last or self.pos < start + width):
+                    cur = (len(rows), self.pos - start)
+                rows.append(chunk)
+            offset += len(line) + 1
+        return rows, cur[0], cur[1]
+
+
+def _fit_footer(parts: list[str], width: int, sep: str = "  ") -> str:
+    """As many key hints as fit in `width`, in order. Put the ones that matter
+    most first; the rest are in the `?` help."""
+    out = ""
+    for part in parts:
+        cand = part if not out else out + sep + part
+        if len(cand) > width:
+            break
+        out = cand
+    return out
+
+
 def _text_input_field(
     stdscr,
     y: int,

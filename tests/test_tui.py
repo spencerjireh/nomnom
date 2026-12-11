@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import curses
+import os
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -468,7 +472,8 @@ class TestFeedScreen:
         assert screen.status == "pinned"
         self.sync(screen)
         assert screen.posts[sid]["pinned"] is True
-        assert self.text(screen).splitlines()[1].startswith(" * ")
+        assert self.text(screen).splitlines()[1:3][0] == " pinned"
+        assert self.text(screen).splitlines()[2].startswith(" * ")
         screen._select(sid)
         screen.handle_key(ord("p"))
         self.sync(screen)
@@ -508,7 +513,8 @@ class TestFeedScreen:
         screen.handle_key(ord("/"))
         self.keys(screen, "#work")
         assert [p["text"] for p in screen.visible()] == ["invoice due #work/billing"]
-        assert "1 of 3" in self.text(screen) and "/#work_" in self.text(screen)
+        assert "1 of 3" in self.text(screen) and "/#work" in self.text(screen)
+        assert screen.cursor_at is not None and screen.cursor_at[0] == 0
         screen.handle_key(self.ENTER)  # keep the filter, leave the box
         assert not screen.searching and screen.query == "#work"
         # Keys act on the filtered list again.
@@ -584,5 +590,420 @@ class TestFeedScreen:
         self.sync(feed)
         feed.handle_key(ord("q"))
         assert nomnom._cache_path().exists()
-        nomnom.ChannelScreen().handle_key(ord("l"))
+        channel = nomnom.ChannelScreen()
+        channel.handle_key(ord("l"))
+        assert nomnom._cache_path().exists()  # asked, not done
+        channel.handle_key(ord("y"))
         assert not nomnom._cache_path().exists()
+
+    # ----- writing -----
+
+    def test_a_question_mark_can_be_typed_everywhere_text_goes(self, feed_pair):
+        screen = nomnom.FeedScreen()
+        assert not screen.typing  # so `?` opens help from the list
+        screen.handle_key(ord("n"))
+        assert screen.typing
+        self.keys(screen, "why? how?")
+        assert screen.buf == "why? how?"
+        screen.handle_key(self.ESC)
+        screen.handle_key(ord("/"))
+        assert screen.typing
+        self.keys(screen, "what?")
+        assert screen.query == "what?"
+
+    def test_the_cursor_moves_inside_the_text(self, feed_pair):
+        screen = nomnom.FeedScreen()
+        screen.handle_key(ord("n"))
+        self.keys(screen, "helo world")
+        for _ in range(7):
+            screen.handle_key(curses.KEY_LEFT)
+        screen.handle_key(ord("l"))
+        assert screen.buf == "hello world"
+        screen.handle_key(self.ENTER)
+        assert screen.buf == "hell\no world"
+        self.text(screen)
+        assert screen.cursor_at == (3, 2)  # title, "new post", then line two
+        screen.handle_key(curses.KEY_UP)
+        screen.handle_key(curses.KEY_END)
+        self.keys(screen, "!")
+        assert screen.buf == "hell!\no world"
+
+    def test_leaving_an_edit_with_changes_asks_first(self, feed_pair):
+        _, _, alice, _ = feed_pair
+        nomnom._feed_post(alice, "original", [])
+        screen = nomnom.FeedScreen()
+        self.sync(screen)
+        screen.handle_key(ord("e"))
+        screen.handle_key(self.ESC)
+        assert screen.mode == "list"  # nothing changed: no question
+        screen.handle_key(ord("e"))
+        self.keys(screen, " plus")
+        screen.handle_key(self.ESC)
+        assert screen.mode == "discard" and "discard your changes?" in self.text(screen)
+        screen.handle_key(ord("n"))
+        assert screen.mode == "edit" and screen.buf == "original plus"
+        screen.handle_key(self.ESC)
+        screen.handle_key(ord("y"))
+        assert (screen.mode, screen.status) == ("list", "changes discarded")
+        self.sync(screen)
+        assert [p["text"] for p in screen.visible()] == ["original"]
+
+    # ----- layout -----
+
+    def test_footer_and_rows_fit_any_width(self, feed_pair):
+        _, _, alice, _ = feed_pair
+        nomnom._feed_post(alice, "a fairly long first line " * 6, [])
+        screen = nomnom.FeedScreen(home=True)
+        self.sync(screen)
+        for w in (40, 60, 80, 100, 140):
+            for keys in ("", "\n", "\x1bn", "\x1bd"):
+                for c in keys:
+                    screen.handle_key(ord(c))
+                text = self.text(screen, h=20, w=w)  # asserts every row fits
+                assert text.splitlines()[-1].strip()
+            screen.handle_key(ord("n"))  # answer the delete question
+        assert "?:help" in self.text(screen, w=40).splitlines()[-1]
+        assert "b:bundle" in self.text(screen, w=140).splitlines()[-1]
+
+    def test_wide_terminals_get_a_side_pane(self, feed_pair):
+        _, _, alice, _ = feed_pair
+        nomnom._feed_post(alice, "hello", [])
+        nomnom._refresh_channel_roster(nomnom._the_channel())
+        screen = nomnom.FeedScreen()
+        self.sync(screen)
+        screen._take("meta", {"used": 2048, "quota": 1024 * 1024})
+        narrow, wide = self.text(screen, w=80), self.text(screen, w=120)
+        assert "devices" not in narrow and "connecting" in narrow.splitlines()[0]
+        assert "devices (2)" in wide and "alice (you)" in wide and "bob" in wide
+        assert "2.0KB of 1.0MB" in wide
+        assert "hello" in wide
+
+    def test_pinned_posts_get_their_own_section(self, feed_pair):
+        _, _, alice, _ = feed_pair
+        for text in ("one", "two"):
+            nomnom._feed_post(alice, text, [])
+        screen = nomnom.FeedScreen()
+        self.sync(screen)
+        assert " pinned" not in self.text(screen).splitlines()
+        screen.handle_key(ord("p"))
+        self.sync(screen)
+        lines = self.text(screen).splitlines()
+        assert lines[1] == " pinned" and lines[3] == " everything else"
+
+    def test_the_detail_view_lists_files_with_sizes(self, feed_pair, tmp_path):
+        _, _, alice, _ = feed_pair
+        nomnom._feed_post(alice, "see attached", [("notes.txt", b"x" * 2048)])
+        screen = nomnom.FeedScreen()
+        self.sync(screen)
+        screen.handle_key(self.ENTER)
+        text = self.text(screen)
+        assert "files (1), s to save:" in text and "notes.txt" in text and "id " in text
+
+    # ----- connection -----
+
+    def test_connection_state_follows_the_sync_thread(self, feed_pair):
+        screen = nomnom.FeedScreen()
+        assert screen.link == "connecting"
+        screen._take("changes", ([], [], 0, False))
+        assert screen.link == "live" and screen.status == "up to date"
+        screen._take("error", "offline: relay unreachable")
+        assert screen.link == "offline" and "offline, retrying" in self.text(screen)
+        screen._take("throttled", "too many attempts")
+        assert screen.link == "throttled"
+        screen._take("fatal", "wrong password")
+        assert screen.link == "stopped" and "r to retry" in self.text(screen)
+        screen._stop.set()
+        screen.handle_key(ord("r"))
+        assert screen.link == "connecting" and not screen._stop.is_set()
+        assert screen._thread is None  # the next idle tick starts a fresh worker
+
+    def test_actions_run_on_a_thread_under_the_real_driver(self, feed_pair):
+        _, _, alice, _ = feed_pair
+        nomnom._feed_post(alice, "x", [])
+        screen = nomnom.FeedScreen()
+        self.sync(screen)
+        screen.jobs.threaded = True  # what render() does
+        screen.handle_key(ord("p"))
+        assert screen.busy == "pinning" and "pinning" in self.text(screen)
+        screen.handle_key(ord("p"))  # a second action waits its turn
+        assert screen.status == "still pinning"
+        deadline = time.time() + 10
+        while screen.busy and time.time() < deadline:
+            time.sleep(0.02)
+            screen.jobs.drain()
+        assert (screen.busy, screen.status, screen.error) == ("", "pinned", "")
+
+    # ----- as the home screen -----
+
+    def test_home_leads_to_the_channel_and_the_bundler(self, feed_pair):
+        screen = nomnom.FeedScreen(home=True)
+        assert screen.handle_key(self.ESC) == nomnom.ScreenAction.CONTINUE  # esc never quits home
+        assert isinstance(screen.handle_key(ord("c")), nomnom.ChannelScreen)
+        assert screen.handle_key(ord("b")) == nomnom.ScreenAction.BACK
+        assert screen.want == "bundle"
+        assert nomnom.FeedScreen().handle_key(ord("b")) == nomnom.ScreenAction.CONTINUE
+
+    def test_home_without_a_channel_offers_setup(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+        screen = nomnom.FeedScreen(home=True)
+        text = self.text(screen)
+        assert "no channel yet" in text and "c:set up or join" in text
+        assert isinstance(screen.handle_key(ord("c")), nomnom.ChannelScreen)
+
+    def test_coming_back_from_the_channel_screen_picks_up_a_leave(self, feed_pair):
+        _, _, alice, _ = feed_pair
+        nomnom._feed_post(alice, "x", [])
+        screen = nomnom.FeedScreen(home=True)
+        self.sync(screen)
+        channel = screen.handle_key(ord("c"))
+        channel.handle_key(ord("l"))
+        channel.handle_key(ord("y"))
+        screen.on_resume()
+        assert screen.feed is None and screen.posts == {}
+        assert "no channel yet" in self.text(screen)
+
+
+class TestTextBuffer:
+    """The cursor-aware input every TUI text field uses."""
+
+    def typed(self, text="", multiline=False, keys=()):
+        buf = nomnom.TextBuffer(text, multiline=multiline)
+        for k in keys:
+            assert buf.key(ord(k) if isinstance(k, str) else k)
+        return buf
+
+    def test_insert_and_delete_at_the_cursor(self):
+        buf = self.typed("abc", keys=[curses.KEY_LEFT, "X", curses.KEY_BACKSPACE, curses.KEY_DC])
+        assert (buf.text, buf.pos) == ("ab", 2)
+        buf = self.typed("abc", keys=[curses.KEY_HOME, curses.KEY_BACKSPACE, curses.KEY_LEFT])
+        assert (buf.text, buf.pos) == ("abc", 0)
+
+    def test_word_and_line_deletes(self):
+        assert self.typed("one two  three ", keys=[23]).text == "one two  "
+        assert self.typed("one two", keys=[21]).text == ""
+        buf = self.typed("one two", keys=[curses.KEY_HOME, curses.KEY_RIGHT, 11])
+        assert buf.text == "o"
+
+    def test_multiline_movement_keeps_the_column(self):
+        buf = self.typed("long line\nab\nthird row", multiline=True)
+        buf.pos = 7
+        buf.key(curses.KEY_DOWN)
+        assert buf.pos == len("long line\nab")  # clamped to the short line
+        buf.key(curses.KEY_DOWN)
+        assert buf.text[buf.pos :] == "ird row"
+        buf.key(curses.KEY_UP)
+        buf.key(curses.KEY_UP)
+        assert buf.pos == 2
+        buf.key(curses.KEY_UP)
+        assert buf.pos == 0
+        buf.key(curses.KEY_END)
+        buf.key(10)
+        assert buf.text.startswith("long line\n\nab")
+
+    def test_one_line_buffers_leave_enter_and_arrows_to_the_screen(self):
+        buf = nomnom.TextBuffer("abc")
+        assert not buf.key(10) and not buf.key(curses.KEY_UP) and not buf.key(27)
+        assert buf.text == "abc"
+
+    def test_non_ascii_arrives_a_byte_at_a_time(self):
+        buf = nomnom.TextBuffer()
+        for b in "é✓".encode():
+            buf.key(b)
+        assert (buf.text, buf.pos) == ("é✓", 2)
+
+    def test_layout_maps_the_cursor_to_one_cell(self):
+        buf = nomnom.TextBuffer("abcdefgh\nxy", multiline=True)
+        assert buf.layout(4) == (["abcd", "efgh", "", "xy"], 3, 2)
+        buf.pos = 4
+        assert buf.layout(4)[1:] == (1, 0)
+        buf.pos = 8
+        assert buf.layout(4)[1:] == (2, 0)
+        assert nomnom.TextBuffer("").layout(10) == ([""], 0, 0)
+
+    def test_fit_footer_keeps_whole_hints_in_order(self):
+        parts = ["a:one", "b:two", "c:three"]
+        assert nomnom._fit_footer(parts, 80) == "a:one  b:two  c:three"
+        assert nomnom._fit_footer(parts, 13) == "a:one  b:two"
+        assert nomnom._fit_footer(parts, 3) == ""
+
+
+class TestChannelScreenActions:
+    """The channel screen against the mock relay."""
+
+    def text(self, screen, h=24, w=80):
+        rows = screen.view(h, w)
+        assert len(rows) == h and all(len(t) <= w for t, _ in rows)
+        return "\n".join(t for t, _ in rows)
+
+    def test_it_lists_devices_and_j_k_move(self, feed_pair):
+        screen = nomnom.ChannelScreen()
+        screen.handle_key(ord("r"))
+        text = self.text(screen)
+        assert (
+            "2 device(s)" in text
+            and "devices (2)" in text
+            and "alice" in text
+            and "(this device)" in text
+        )
+        screen.handle_key(ord("j"))
+        assert (screen.mode, screen.sel) == ("view", 1)  # j moves; it no longer joins
+        screen.handle_key(ord("j"))
+        screen.handle_key(ord("k"))
+        assert screen.sel == 0
+
+    def test_leaving_asks_first(self, feed_pair):
+        screen = nomnom.ChannelScreen()
+        screen.handle_key(ord("l"))
+        assert screen.mode == "leave" and "y:leave" in self.text(screen)
+        screen.handle_key(ord("n"))
+        assert screen.mode == "view" and nomnom._the_channel() is not None
+        screen.handle_key(ord("l"))
+        screen.handle_key(ord("y"))
+        assert nomnom._the_channel() is None and screen.mode == "join"
+
+    def test_rename_reaches_the_roster(self, feed_pair):
+        screen = nomnom.ChannelScreen()
+        screen.handle_key(ord("n"))
+        assert screen.typing
+        screen.handle_key(21)  # ctrl-u clears the current name, however long
+        for c in "desk?":
+            screen.handle_key(ord(c))
+        screen.handle_key(10)
+        assert screen.mode == "view" and "desk?" in screen.message
+        assert "desk?" in [m["name"] for m in screen.devices]
+
+    def test_remove_another_device_but_not_this_one(self, feed_pair):
+        screen = nomnom.ChannelScreen()
+        screen.handle_key(ord("r"))
+        mine = next(i for i, m in enumerate(screen.devices) if screen._is_me(m))
+        screen.sel = mine
+        screen.handle_key(ord("x"))
+        assert screen.mode == "view" and "press l to leave" in screen.message
+        screen.sel = 1 - mine
+        screen.handle_key(ord("x"))
+        assert screen.mode == "remove" and "remove bob" in self.text(screen)
+        screen.handle_key(ord("y"))
+        assert [m["name"] for m in screen.devices] == ["alice"]
+        assert "removed bob" in screen.message
+
+    def test_the_password_is_masked_and_joining_runs_as_a_job(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+        release = []
+
+        def slow_join(password):
+            while not release:
+                time.sleep(0.01)
+            raise nomnom.NomnomAuthError("wrong password, or no such channel")
+
+        monkeypatch.setattr(nomnom, "_join_channel", slow_join)
+        screen = nomnom.ChannelScreen()
+        screen.jobs.threaded = True
+        for c in "s3cret?":
+            screen.handle_key(ord(c))
+        text = self.text(screen)
+        assert "*******" in text and "s3cret" not in text
+        screen.handle_key(10)
+        assert "joining" in self.text(screen)
+        screen.handle_key(ord("x"))  # ignored while the job runs
+        assert screen.input.text == ""
+        release.append(1)
+        deadline = time.time() + 10
+        while screen.jobs.busy and time.time() < deadline:
+            time.sleep(0.02)
+            screen.jobs.drain()
+        assert "wrong password" in screen.error and screen.mode == "join"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a pty")
+class TestTuiInATerminal:
+    """The real curses driver in a pseudo-terminal, against the mock relay:
+    write, edit, pin and delete a post with keystrokes alone."""
+
+    def posts(self, feed, tmp_path):
+        db = nomnom._cache_open(tmp_path / f"probe-{time.time_ns()}.db")
+        try:
+            held: dict = {}
+            nomnom._feed_sync(feed, db, held, 0)
+            return list(held.values())
+        finally:
+            db.close()
+
+    def until(self, what, check, master, timeout=20.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                os.read(master, 65536)  # keep the pty drained so curses never blocks
+            except (BlockingIOError, OSError):
+                pass
+            got = check()
+            if got:
+                return got
+            time.sleep(0.1)
+        pytest.fail(f"timed out waiting for: {what}")
+
+    def test_write_edit_pin_delete(self, feed_pair, tmp_path):
+        import fcntl
+        import pty
+        import struct
+        import termios
+
+        _, _, _, bob = feed_pair
+        root = Path(__file__).resolve().parent.parent
+        single = os.environ.get("NOMNOM_TEST_TARGET") == "single"
+        argv = (
+            [sys.executable, str(root / "nomnom.py")]
+            if single
+            else [sys.executable, "-m", "nomnom"]
+        )
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        os.set_blocking(master, False)
+        env = {**os.environ, "TERM": "xterm", "PYTHONPATH": str(root), "NO_COLOR": "1"}
+        proc = subprocess.Popen(
+            argv, stdin=slave, stdout=slave, stderr=slave, env=env, cwd=tmp_path, close_fds=True
+        )
+        os.close(slave)
+
+        def send(keys: bytes, settle: float = 0.6) -> None:
+            os.write(master, keys)
+            end = time.time() + settle
+            while time.time() < end:
+                try:
+                    os.read(master, 65536)
+                except (BlockingIOError, OSError):
+                    pass
+                time.sleep(0.05)
+
+        try:
+            send(b"", settle=1.5)  # let it draw and start syncing
+            assert proc.poll() is None, "the TUI exited at once"
+            send(b"n")
+            send(b"is this on? yes")
+            send(b"\x04")
+            got = self.until("the post", lambda: self.posts(bob, tmp_path), master)
+            assert got[0]["text"] == "is this on? yes"
+            send(b"", settle=1.5)  # the TUI's own sync selects the new post
+            send(b"e")
+            send(b" (edited)")
+            send(b"\x04")
+            self.until(
+                "the edit",
+                lambda: [p for p in self.posts(bob, tmp_path) if p["text"].endswith("(edited)")],
+                master,
+            )
+            send(b"", settle=1.5)
+            send(b"p")
+            self.until(
+                "the pin", lambda: [p for p in self.posts(bob, tmp_path) if p["pinned"]], master
+            )
+            send(b"", settle=1.5)
+            send(b"d")
+            send(b"y")
+            self.until("the delete", lambda: not self.posts(bob, tmp_path), master)
+            send(b"q")
+            assert proc.wait(timeout=10) == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            os.close(master)

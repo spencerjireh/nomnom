@@ -1684,46 +1684,51 @@ class TestPickDecryptedPath:
         assert nomnom._pick_decrypted_path(tmp_path, "a.txt") == tmp_path / "a-2.txt"
 
 
-class TestBarePickerEntry:
-    """Bare `nomnom` on a TTY opens the picker on cwd; empty dirs bail early."""
+class TestHomeEntry:
+    """Bare `nomnom` on a TTY opens the feed; the picker is one key away."""
 
-    def test_empty_dir_returns_zero_without_curses(self, tmp_path, monkeypatch, capsys):
-        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    def test_bare_nomnom_opens_the_feed_as_home(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(sys, "argv", ["nomnom"])
+        monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+        monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+        opened = []
+        monkeypatch.setattr(nomnom.curses, "wrapper", lambda fn, *a: opened.append((fn, a)))
+        assert nomnom.main() == 0
+        ((fn, (screen,)),) = opened
+        assert fn is nomnom._drive_screens
+        assert isinstance(screen, nomnom.FeedScreen) and screen.home
+
+    def test_b_goes_to_the_picker_and_back(self, tmp_path, monkeypatch):
+        (tmp_path / "a.py").write_text("x = 1\n")
+        opened = []
+
+        def wrapper(fn, *args):
+            opened.append(fn)
+            if fn is nomnom._drive_screens and len(opened) == 1:
+                args[0].want = "bundle"
+
+        monkeypatch.setattr(nomnom.curses, "wrapper", wrapper)
+        assert nomnom._run_home(tmp_path) == 0
+        assert opened == [nomnom._drive_screens, nomnom._run_picker_loop, nomnom._drive_screens]
+
+    def test_nothing_to_bundle_is_a_note_not_a_picker(self, tmp_path, monkeypatch):
         empty = tmp_path / "empty_repo"
         empty.mkdir()
-        monkeypatch.chdir(empty)
-        monkeypatch.setattr(sys, "argv", ["nomnom"])
-        monkeypatch.setattr("sys.stdin.isatty", lambda: True)
-        monkeypatch.setattr("sys.stdout.isatty", lambda: True)
-        # The empty-guard must return BEFORE ever entering curses.
-        monkeypatch.setattr(
-            nomnom.curses,
-            "wrapper",
-            lambda *a, **k: pytest.fail("entered curses on an empty dir"),
-        )
-        rc = nomnom.main()
-        assert rc == 0
-        assert "no files found" in capsys.readouterr().err.lower()
-
-    def test_empty_git_repo_hints_at_git_verbs(self, tmp_path, monkeypatch, capsys):
-        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-        repo = tmp_path / "gitrepo"
-        repo.mkdir()
-        monkeypatch.chdir(repo)
-        monkeypatch.setattr(sys, "argv", ["nomnom"])
-        monkeypatch.setattr("sys.stdin.isatty", lambda: True)
-        monkeypatch.setattr("sys.stdout.isatty", lambda: True)
-        monkeypatch.setattr(nomnom, "_scan_to_nodes", lambda root: ([], []))
+        assert nomnom._scan_for_picker(empty) == ([], "no files to bundle in empty_repo")
         monkeypatch.setattr(nomnom, "_is_inside_git_repo", lambda root: True)
-        monkeypatch.setattr(
-            nomnom.curses,
-            "wrapper",
-            lambda *a, **k: pytest.fail("entered curses on an empty dir"),
-        )
-        rc = nomnom.main()
-        assert rc == 0
-        err = capsys.readouterr().err.lower()
-        assert "nomnom commit" in err
+        assert "nomnom commit" in nomnom._scan_for_picker(empty)[1]
+        homes = []
+
+        def wrapper(fn, *args):
+            assert fn is nomnom._drive_screens, "entered the picker on an empty dir"
+            homes.append(args[0])
+            if len(homes) == 1:
+                args[0].want = "bundle"
+
+        monkeypatch.setattr(nomnom.curses, "wrapper", wrapper)
+        assert nomnom._run_home(empty) == 0
+        assert "no files to bundle" in homes[1].status
 
 
 class TestScanToNodes:

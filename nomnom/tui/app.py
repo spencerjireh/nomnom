@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import curses
 import io
+import os
+import sys
 from pathlib import Path
 
 from ..bundler.emit import (
@@ -54,6 +56,9 @@ from .screen import (
     Screen,
     ScreenAction,
 )
+from .state import (
+    _set_tui_active,
+)
 from .widgets import (
     _draw_overlay,
     _modal_wait_key,
@@ -72,6 +77,19 @@ def show_help_modal(stdscr, lines: list[str]) -> None:  # pragma: no cover
     _modal_wait_key(stdscr)
 
 
+def _place_cursor(stdscr, at: tuple[int, int] | None) -> None:  # pragma: no cover
+    """Show the terminal cursor at `at`, or hide it."""
+    try:
+        if at is None:
+            curses.curs_set(0)
+            return
+        h, w = stdscr.getmaxyx()
+        curses.curs_set(1)
+        stdscr.move(min(at[0], h - 1), min(at[1], w - 1))
+    except curses.error:
+        pass
+
+
 def _drive_screens(stdscr, initial: Screen) -> None:  # pragma: no cover - curses I/O
     """Drive a stack of Screen instances on an existing `stdscr` until the
     stack empties (BACK past the root) or a screen returns QUIT.
@@ -79,13 +97,13 @@ def _drive_screens(stdscr, initial: Screen) -> None:  # pragma: no cover - curse
     Runs without its own `curses.wrapper`, so `_run_picker_loop` can call it
     from inside its own wrapper for a "more" excursion (curses.wrapper cannot
     nest)."""
-    curses.curs_set(0)
     stdscr.keypad(True)
     stack: list[Screen] = [initial]
     while stack:
         current = stack[-1]
         stdscr.erase()
         current.render(stdscr)
+        _place_cursor(stdscr, current.cursor_at)
         stdscr.refresh()
         ch = stdscr.getch()
         if ch == curses.KEY_RESIZE:
@@ -95,7 +113,7 @@ def _drive_screens(stdscr, initial: Screen) -> None:  # pragma: no cover - curse
             # poll interval and gets an idle tick to do work (e.g. the
             # receiver long-polls; a progress bar just redraws).
             result = current.on_idle(stdscr)
-        elif ch == ord("?"):
+        elif ch == ord("?") and not current.typing:
             show_help_modal(stdscr, current.help_lines)
             continue
         else:
@@ -104,6 +122,12 @@ def _drive_screens(stdscr, initial: Screen) -> None:  # pragma: no cover - curse
             stack.append(result)
         elif result == ScreenAction.BACK:
             stack.pop()
+            try:
+                stdscr.timeout(-1)  # the screen below sets its own on render
+            except curses.error:
+                pass
+            if stack:
+                stack[-1].on_resume()
         elif result == ScreenAction.QUIT:
             return
 
@@ -283,3 +307,53 @@ def _run_picker_loop(
         destination = result.destination
         include_tree = result.include_tree
         verb = result.verb
+
+
+def _scan_for_picker(root: Path) -> tuple[list[Node], str]:
+    """Scan `root` for the picker, outside curses so progress can print.
+    Returns (nodes, "") or ([], why there is nothing to pick)."""
+    if not root.name:
+        return [], f"cannot derive a repo name from {root}"
+    try:
+        print(f"scanning {root} ...", file=sys.stderr)
+        nodes, files = _scan_to_nodes(root)
+    except NomnomError as e:
+        return [], str(e)
+    if not files:
+        # A picker with no file nodes returns at once and would busy-loop.
+        hint = " (for git context: nomnom commit / pr / item)" if _is_inside_git_repo(root) else ""
+        return [], f"no files to bundle in {root.name}{hint}"
+    return nodes, ""
+
+
+def _run_home(root: Path) -> int:  # pragma: no cover - curses I/O
+    """The interactive home, what bare `nomnom` opens: the feed. `b` there
+    goes to the bundler's file picker on `root`; quitting the picker comes
+    back to the feed."""
+    os.environ.setdefault("ESCDELAY", "25")  # esc should not wait a second
+    note = ""
+    try:
+        while True:
+            home = FeedScreen(home=True)
+            if note:
+                home.status = note
+            _set_tui_active(True)
+            try:
+                curses.wrapper(_drive_screens, home)
+            finally:
+                _set_tui_active(False)
+            if home.want != "bundle":
+                return 0
+            nodes, note = _scan_for_picker(root)
+            if not nodes:
+                continue
+            _set_tui_active(True)
+            try:
+                curses.wrapper(_run_picker_loop, root, nodes)
+            finally:
+                _set_tui_active(False)
+    except KeyboardInterrupt:
+        return 130
+    except NomnomError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
