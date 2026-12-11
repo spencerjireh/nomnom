@@ -36,7 +36,9 @@ describe("failed-auth throttle", () => {
     }
     const blocked = await guess(ip);
     expect(blocked.status).toBe(429);
-    expect(await blocked.json()).toEqual({ error: "rate-limited" });
+    const body = (await blocked.json()) as { error: string; retry_after: number };
+    expect(body.error).toBe("rate-limited");
+    expect(String(body.retry_after)).toBe(blocked.headers.get("Retry-After"));
     const retry = Number(blocked.headers.get("Retry-After"));
     expect(retry).toBeGreaterThan(0);
     expect(retry).toBeLessThanOrEqual(900);
