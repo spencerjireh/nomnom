@@ -6,45 +6,34 @@ import hashlib
 import os
 import secrets
 import sys
-from pathlib import Path
 from typing import Any
 
 from .crypto import (
     _FEED_HEADER_LEN,
     _POST_MAX_ATTACHMENTS,
-    _pick_decrypted_path,
     blob_open,
     blob_seal,
     feed_open,
     feed_seal,
 )
 from .errors import (
-    NomnomAuthError,
     NomnomError,
-    NomnomRateLimited,
-    NomnomTransportError,
 )
 from .relay import (
-    _RELAY_DEFAULT_WAIT_MS,
     _RELAY_MAX_BODY,
     _relay_get_blob,
     _relay_get_post,
     _relay_list_members,
-    _relay_list_posts,
     _relay_put_blob,
     _relay_put_post,
     _the_channel,
 )
 from .store import (
-    _SEEN_SLOTS_MAX,
     Feed,
     _feed_ctx,
-    _find_feed,
-    _load_feeds_config,
     _load_identity,
     _persist_members_cache,
     _pin_feed_member,
-    _save_feeds_config,
 )
 
 
@@ -156,8 +145,7 @@ def _feed_post(
     except ValueError as e:
         raise NomnomError(str(e)) from e
     _relay_put_post(relay, target.feed_id, auth_key, post_id, blob)
-    _mark_seen(target, post_id)
-    # Persist the roster refresh and the seen mark.
+    # Persist the roster refresh.
     _persist_members_cache(target)
     return post_id, len(others)
 
@@ -203,38 +191,6 @@ def _emit_to_feed(data: bytes, filename: str) -> tuple[int, list[str]]:
         return 0, _feed_send_bytes(target, data, _safe_filename(filename))
     except NomnomError as e:
         return 1, [f"send failed: {e}"]
-
-
-def cmd_send(path: str) -> int:
-    """Broadcast a file to every other device on your channel."""
-    p = Path(path).expanduser()
-    if not p.is_file():
-        sys.stderr.write(f"error: not a file: {p}\n")
-        return 1
-    try:
-        size = p.stat().st_size
-    except OSError as e:
-        sys.stderr.write(f"error: cannot stat {p}: {e}\n")
-        return 1
-    if size > _RELAY_MAX_BODY:
-        sys.stderr.write(
-            f"error: file too large for relay ({size} bytes; limit {_RELAY_MAX_BODY}).\n",
-        )
-        return 1
-    try:
-        data = p.read_bytes()
-    except OSError as e:
-        sys.stderr.write(f"error: cannot read {p}: {e}\n")
-        return 1
-
-    target = _resolve_target_feed()
-    if target is None:
-        return 1
-    # NomnomError propagates to the dispatcher, which prints + returns 1.
-    lines = _feed_send_bytes(target, data, p.name)
-    for ln in lines:
-        sys.stderr.write(ln + "\n")
-    return 0
 
 
 def _safe_filename(name: str) -> str:
@@ -309,211 +265,3 @@ def _fetch_attachment(
         return blob_open(feed_key=feed_key, blob=raw, attachment=attachment)
     except ValueError as e:
         raise NomnomError(f"feed attachment rejected: {e}") from e
-
-
-def _receive_one_post(
-    *,
-    feed: Feed,
-    relay: dict,
-    auth_key: bytes,
-    feed_key: bytes,
-    post_id: str,
-    rev: int = 1,
-) -> dict | None:
-    """Fetch and verify a single post and save its attachments to cwd.
-
-    Returns {"sender", "text", "files": [(filename, bytes, out_path)]}, or
-    None when the post is gone or is this device's own (nothing to write
-    back). Raises NomnomError on tamper / signature failure / spoofed sender.
-    """
-    post = _fetch_post(
-        feed=feed,
-        relay=relay,
-        auth_key=auth_key,
-        feed_key=feed_key,
-        post_id=post_id,
-        rev=rev,
-    )
-    if post is None or post["smid"] == feed.member_id:
-        return None
-    files = []
-    for att in post["att"]:
-        data = _fetch_attachment(
-            feed=feed,
-            relay=relay,
-            auth_key=auth_key,
-            feed_key=feed_key,
-            post_id=post_id,
-            attachment=att,
-        )
-        if data is None:
-            continue  # deleted between the post and this fetch
-        out = _pick_decrypted_path(Path.cwd(), _safe_filename(att["fn"]))
-        out.write_bytes(data)
-        files.append((att["fn"], len(data), str(out)))
-    return {"sender": post["sender"], "text": post["text"], "files": files}
-
-
-def _receive_lines(res: dict) -> list[str]:
-    """One human line per thing a received post brought."""
-    lines = [
-        f"received {fn!r} ({n} bytes) from {res['sender']} -> {out}" for fn, n, out in res["files"]
-    ]
-    if res["text"]:
-        first = res["text"].strip().splitlines()[0] if res["text"].strip() else ""
-        lines.append(f"note from {res['sender']}: {first}")
-    return lines
-
-
-def _receive_and_report(
-    *,
-    feed: Feed,
-    relay: dict,
-    auth_key: bytes,
-    feed_key: bytes,
-    post_id: str,
-    rev: int = 1,
-) -> bool:
-    """Fetch/verify/write one post and narrate to stderr. True iff something
-    landed (a file was written or a note arrived). A note's full text goes to
-    stdout so it can be piped.
-
-    Shared by `cmd_receive` and the TUI's receive screen so tamper handling
-    (raise -> warn + skip) stays identical between them.
-
-    Propagates NomnomTransportError (a transient fetch failure) so the caller can
-    leave its cursor put and retry; a permanent rejection (tamper/spoof) is warned
-    and swallowed (returns False), which the caller treats as advance-safe.
-    """
-    try:
-        res = _receive_one_post(
-            feed=feed,
-            relay=relay,
-            auth_key=auth_key,
-            feed_key=feed_key,
-            post_id=post_id,
-            rev=rev,
-        )
-    except (NomnomTransportError, NomnomAuthError, NomnomRateLimited):
-        raise
-    except NomnomError as e:
-        sys.stderr.write(f"warning: {e}\n")
-        return False
-    if res is None:
-        return False
-    for line in _receive_lines(res):
-        sys.stderr.write(line + "\n")
-    sys.stderr.flush()
-    if res["text"]:
-        sys.stdout.write(res["text"] + ("" if res["text"].endswith("\n") else "\n"))
-        sys.stdout.flush()
-    return bool(res["files"] or res["text"])
-
-
-def _receive_refresh_roster(feed: Feed, relay: dict, auth_key: bytes) -> None:
-    """Refresh the roster (pinning new devices) and persist it onto `feed`."""
-    roster = _refresh_roster(feed, relay, auth_key)
-    if roster is not None:
-        _persist_members_cache(feed)
-
-
-def _new_posts(entries: list, last_seq: int):
-    """Yield (seq, post_id, rev, fresh) for the rows past the cursor, in relay
-    order. `fresh` is False for a deleted post's tombstone.
-
-    Shared by `cmd_receive` and the TUI's receive screen so the row shape
-    and the at-or-below-cursor skip live in one place."""
-    for entry in entries:
-        post_id = entry.get("post_id")
-        seq = int(entry.get("seq") or 0)
-        if post_id and seq > last_seq:
-            yield seq, post_id, int(entry.get("rev") or 1), not entry.get("deleted")
-
-
-def _mark_seen(feed: Feed, post_id: str) -> None:
-    if post_id not in feed.seen_slots:
-        feed.seen_slots.append(post_id)
-        del feed.seen_slots[:-_SEEN_SLOTS_MAX]
-
-
-def _receive_persist_seq(feed: Feed, last_seq: int) -> None:
-    """Persist last_seq so a restart doesn't re-fetch already-seen posts."""
-    cfg = _load_feeds_config()
-    existing = _find_feed(cfg, feed.name)
-    if existing is not None and (
-        existing.last_seq != last_seq or existing.seen_slots != feed.seen_slots
-    ):
-        existing.last_seq = last_seq
-        existing.seen_slots = feed.seen_slots
-        _save_feeds_config(cfg)
-
-
-def cmd_receive(*, once: bool = False) -> int:
-    """Watch your channel for new files; write each to cwd.
-
-    Long-polls the relay's post index from the persisted `seq` cursor (the
-    Worker holds each request open for up to 30 s until a post lands). Each
-    new post is decrypted, signature-verified, and written to disk (collisions
-    auto-rename). Ctrl-C exits cleanly.
-    """
-    target = _resolve_target_feed()
-    if target is None:
-        return 1
-    relay, auth_key, feed_key = _feed_ctx(target)
-
-    received_any = False
-    if not once:
-        sys.stderr.write("watching for files (Ctrl-C to exit)...\n")
-        sys.stderr.flush()
-
-    last_seq = target.last_seq
-    while True:
-        # Roster refresh before each slot long-poll, so a device that joined
-        # since the last one is known by the time its post is checked.
-        _receive_refresh_roster(target, relay, auth_key)
-        try:
-            slots = _relay_list_posts(
-                relay,
-                target.feed_id,
-                auth_key,
-                since_seq=last_seq,
-                wait_ms=_RELAY_DEFAULT_WAIT_MS,
-            )
-        except KeyboardInterrupt:
-            sys.stderr.write("\n")
-            return 0 if received_any else 130
-        except NomnomError as e:
-            sys.stderr.write(f"error: {e}\n")
-            return 1
-        if not slots:
-            if once:
-                sys.stderr.write("no transfer (waited 30s)\n")
-                return 0 if received_any else 1
-            continue
-        for seq, post_id, rev, fresh in _new_posts(slots, last_seq):
-            # A row comes round again when its post is edited or pinned; only
-            # its first sighting is a delivery.
-            wanted = fresh and post_id not in target.seen_slots
-            try:
-                landed = wanted and _receive_and_report(
-                    feed=target,
-                    relay=relay,
-                    auth_key=auth_key,
-                    feed_key=feed_key,
-                    post_id=post_id,
-                    rev=rev,
-                )
-            except NomnomTransportError as e:
-                # Transport hiccup fetching this slot — leave the cursor put and
-                # stop consuming this batch, so the next long-poll re-lists it
-                # instead of a later entry advancing past it forever.
-                sys.stderr.write(f"warning: {e}\n")
-                break
-            if landed:
-                received_any = True
-            if fresh:
-                _mark_seen(target, post_id)
-            last_seq = seq
-            _receive_persist_seq(target, last_seq)
-            if once and landed:
-                return 0

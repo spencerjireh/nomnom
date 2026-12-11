@@ -50,9 +50,6 @@ from .feed import (
 from .rebuild import (
     RebuildScreen,
 )
-from .receive import (
-    ReceiveScreen,
-)
 from .screen import (
     Screen,
     ScreenAction,
@@ -114,11 +111,10 @@ def _drive_screens(stdscr, initial: Screen) -> None:  # pragma: no cover - curse
 # Verbs the file picker can't reach on its own (Bundle/Send are the picker's
 # `d` destinations; Commit/PR/Item are its `v` verb cycle). These live behind
 # the picker's `m` "more" overlay.
-_MORE_VERBS: tuple[str, ...] = ("Feed", "Receive", "Channel", "Rebuild", "Extensions")
+_MORE_VERBS: tuple[str, ...] = ("Feed", "Channel", "Rebuild", "Extensions")
 
 _MORE_DESCS: dict[str, str] = {
     "Feed": "Read and write your channel's notes and files",
-    "Receive": "Watch your channel for incoming files",
     "Channel": "Show the channel relay + devices; add this device",
     "Rebuild": "Reconstruct a file tree from a bundle .txt",
     "Extensions": "Edit the text/binary/name/secret lists",
@@ -129,8 +125,6 @@ def _open_more_verb(name: str) -> Screen:
     """Map a `_MORE_VERBS` label to the Screen to drive."""
     if name == "Feed":
         return FeedScreen()
-    if name == "Receive":
-        return ReceiveScreen()
     if name == "Channel":
         return ChannelScreen()
     if name == "Rebuild":
@@ -267,11 +261,11 @@ def _run_picker_loop(
             if choice is not None:
                 _drive_screens(stdscr, _open_more_verb(choice))
                 # Rescan so the picker reflects filesystem/exclude changes the
-                # excursion made: Receive/Rebuild write files into cwd;
+                # excursion made: Rebuild writes files into cwd;
                 # Extensions can add secret/binary patterns that must drop
                 # files from the next bundle. Keep the old nodes if the rescan
                 # comes back empty (would otherwise busy-loop on an empty list).
-                if choice in ("Receive", "Rebuild", "Extensions"):
+                if choice in ("Rebuild", "Extensions"):
                     fresh, files = _scan_to_nodes(root)
                     if files:
                         nodes = fresh

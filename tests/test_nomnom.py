@@ -907,13 +907,12 @@ class TestMoreMenu:
         # `v` cycle; those must NOT be in the "more" overlay.
         for excluded in ("Bundle", "Send", "Commit", "PR", "Item"):
             assert excluded not in nomnom._MORE_VERBS
-        assert nomnom._MORE_VERBS == ("Feed", "Receive", "Channel", "Rebuild", "Extensions")
+        assert nomnom._MORE_VERBS == ("Feed", "Channel", "Rebuild", "Extensions")
 
     def test_open_more_verb_mapping(self, tmp_path, monkeypatch):
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
         expected = {
             "Feed": nomnom.FeedScreen,
-            "Receive": nomnom.ReceiveScreen,
             "Channel": nomnom.ChannelScreen,
             "Rebuild": nomnom.RebuildScreen,
             "Extensions": nomnom.ExtensionsScreen,
@@ -3857,18 +3856,6 @@ class TestAtomicWrite:
         assert "new" in target.read_text()
 
 
-class TestCmdReceiveNoFeed:
-    """cmd_receive errors when no channel is configured."""
-
-    def test_no_channel_errors(self, tmp_path, monkeypatch, capsys):
-        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-        rc = nomnom.cmd_receive()
-        assert rc == 1
-        err = capsys.readouterr().err.lower()
-        assert "no channel yet" in err
-        assert "nomnom init" in err
-
-
 class TestBarePickerEntry:
     """Bare `nomnom` on a TTY opens the picker on cwd; empty dirs bail early."""
 
@@ -4254,76 +4241,6 @@ class TestDevicePins:
         assert nomnom._ik_fingerprint("bb" * 32) in out.out + out.err
 
 
-class TestCmdSendFeed:
-    @pytest.fixture
-    def env(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-        ident = nomnom._load_identity()
-        member_id = "a" * 32
-        token = nomnom.secrets.token_urlsafe(9)
-        feed = nomnom.Feed(
-            name="home",
-            feed_id=token,
-            **_FEED_KW,
-            joined_at=1_700_000_000,
-            member_id=member_id,
-            members_cache=[
-                {
-                    "member_id": member_id,
-                    "identity_pubkey": ident["sig_pub"],
-                    "name": ident["name"],
-                },
-            ],
-        )
-        cfg = nomnom._empty_feeds_config()
-        nomnom._add_or_replace_feed(cfg, feed)
-        nomnom._save_feeds_config(cfg)
-        # Track what gets PUT to the Worker.
-        posts: list = []
-
-        def fake_list_members(host, fid, fkey, *, since_ts=0, wait_ms=0):
-            return {"members": feed.members_cache}
-
-        def fake_put_slot(host, fid, fkey, post_id, body, rev=1):
-            posts.append({"post_id": post_id, "body": body, "feed_id": fid})
-
-        monkeypatch.setattr(nomnom, "_relay_list_members", fake_list_members)
-        monkeypatch.setattr(nomnom, "_relay_put_post", fake_put_slot)
-        _capture_blobs(monkeypatch)
-        return tmp_path, feed, posts
-
-    def test_send_posts_to_default_feed(self, env, capsys):
-        tmp_path, feed, posts = env
-        f = tmp_path / "hello.txt"
-        f.write_text("hi from cmd_send")
-        rc = nomnom.cmd_send(str(f))
-        assert rc == 0
-        assert len(posts) == 1
-        assert posts[0]["feed_id"] == feed.feed_id
-        # The post is an empty note carrying the file as its one attachment.
-        opened, fn, body = _sent_file(posts[0], feed)
-        assert body == b"hi from cmd_send"
-        assert fn == "hello.txt"
-        assert opened["text"] == ""
-        assert opened["att"][0]["mime"] == "text/plain"
-        assert opened["smid"] == feed.member_id
-        # The sender will not download its own post back.
-        assert posts[0]["post_id"] in nomnom._the_channel().seen_slots
-
-    def test_send_warns_on_lonely_channel(self, env, capsys):
-        tmp_path, feed, _ = env
-        f = tmp_path / "ghost.txt"
-        f.write_bytes(b"x")
-        rc = nomnom.cmd_send(str(f))
-        assert rc == 0
-        err = capsys.readouterr().err
-        assert "no other devices" in err
-
-    def test_send_nonexistent_file_errors(self, env, capsys):
-        rc = nomnom.cmd_send("/nope/does/not/exist.txt")
-        assert rc == 1
-
-
 class TestSendDestination:
     """`Destination.SEND` — broadcasting bundle/commit/pr/item to a feed."""
 
@@ -4456,494 +4373,6 @@ class TestSendDestination:
         )
         assert rc == 1
         assert any("no channel yet" in line for line in lines)
-
-
-class TestReceiveOnePostSkipsOwn:
-    def test_own_broadcast_returns_none(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-        ident = nomnom._load_identity()
-        token = nomnom.secrets.token_urlsafe(9)
-        member_id = "a" * 32
-        feed = nomnom.Feed(
-            name="home",
-            feed_id=token,
-            **_FEED_KW,
-            joined_at=1_700_000_000,
-            member_id=member_id,
-        )
-        feed_key = _TEST_FEED_KEY
-        blob = _file_post(
-            post_id="s1",
-            feed_key=feed_key,
-            feed_id=feed.feed_id,
-            sender_member_id=member_id,
-            sender_sig_priv_hex=ident["sig_priv"],
-            sender_sig_pub_hex=ident["sig_pub"],
-            filename="mine.txt",
-            body=b"loopback",
-        )
-        monkeypatch.setattr(nomnom, "_relay_get_post", lambda *a, **k: blob)
-        monkeypatch.chdir(tmp_path)
-        res = nomnom._receive_one_post(
-            feed=feed,
-            relay={"url": "https://relay.example.com"},
-            auth_key=b"a" * 32,
-            feed_key=feed_key,
-            post_id="s1",
-        )
-        assert res is None
-        # Nothing written back to disk.
-        assert not list(tmp_path.glob("mine*.txt"))
-
-
-class TestCmdReceiveFeed:
-    @pytest.fixture
-    def env(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-        # Set up "alice" as the receiver and "bob" as the sender.
-        alice_ident = nomnom._load_identity()
-        bob_seed, bob_pub = nomnom.ed25519_keypair()
-        bob_member = "b" * 32
-        alice_member = "a" * 32
-        token = nomnom.secrets.token_urlsafe(9)
-        feed = nomnom.Feed(
-            name="home",
-            feed_id=token,
-            **_FEED_KW,
-            joined_at=1_700_000_000,
-            member_id=alice_member,
-            members_cache=[
-                {
-                    "member_id": alice_member,
-                    "identity_pubkey": alice_ident["sig_pub"],
-                    "name": "alice",
-                },
-                {"member_id": bob_member, "identity_pubkey": bob_pub.hex(), "name": "bob"},
-            ],
-        )
-        cfg = nomnom._empty_feeds_config()
-        nomnom._add_or_replace_feed(cfg, feed)
-        nomnom._save_feeds_config(cfg)
-
-        feed_key = _TEST_FEED_KEY
-        bob_post = _file_post(
-            post_id="slot-1",
-            feed_key=feed_key,
-            feed_id=token,
-            sender_member_id=bob_member,
-            sender_sig_priv_hex=bob_seed.hex(),
-            sender_sig_pub_hex=bob_pub.hex(),
-            filename="from-bob.txt",
-            body=b"hello alice",
-        )
-
-        slots: list = [{"seq": 2, "post_id": "slot-1", "created_at": 1, "body": bob_post}]
-
-        def fake_list_slots(host, fid, fkey, *, since_seq=0, wait_ms=0):
-            fresh = sorted(
-                (s for s in slots if s["seq"] > since_seq),
-                key=lambda s: s["seq"],
-            )
-            if not fresh and wait_ms > 0:
-                # Simulate a 30s timeout returning empty (avoid actually sleeping).
-                return []
-            return [
-                {"seq": s["seq"], "post_id": s["post_id"], "created_at": s["created_at"]}
-                for s in fresh
-            ]
-
-        def fake_get_slot(host, fid, fkey, post_id, rev=1):
-            for s in slots:
-                if s["post_id"] == post_id:
-                    return s["body"]
-            return None
-
-        monkeypatch.setattr(nomnom, "_relay_list_posts", fake_list_slots)
-        monkeypatch.setattr(nomnom, "_relay_get_post", fake_get_slot)
-        return tmp_path, feed, slots
-
-    def test_receive_once_decodes_post(self, env, capsys, monkeypatch):
-        tmp_path, feed, slots = env
-        monkeypatch.chdir(tmp_path)
-        rc = nomnom.cmd_receive(once=True)
-        assert rc == 0
-        err = capsys.readouterr().err
-        assert "from-bob.txt" in err
-        assert "from bob" in err
-        assert (tmp_path / "from-bob.txt").read_bytes() == b"hello alice"
-
-    def test_receive_skips_own_post(self, env, capsys, monkeypatch):
-        tmp_path, feed, slots = env
-        monkeypatch.chdir(tmp_path)
-        # Add a post authored by alice (this device); should be skipped.
-        alice_ident = nomnom._load_identity()
-        feed_key = _TEST_FEED_KEY
-        alice_post = _file_post(
-            post_id="slot-0",
-            feed_key=feed_key,
-            feed_id=feed.feed_id,
-            sender_member_id=feed.member_id,
-            sender_sig_priv_hex=alice_ident["sig_priv"],
-            sender_sig_pub_hex=alice_ident["sig_pub"],
-            filename="echo.txt",
-            body=b"my own",
-        )
-        slots.insert(0, {"seq": 1, "post_id": "slot-0", "created_at": 1, "body": alice_post})
-        rc = nomnom.cmd_receive(once=True)
-        assert rc == 0
-        # Only bob's file was written; alice's echo was skipped.
-        assert not (tmp_path / "echo.txt").exists()
-        assert (tmp_path / "from-bob.txt").exists()
-
-    def test_receive_once_no_post_returns_failure(
-        self,
-        tmp_path,
-        monkeypatch,
-        capsys,
-    ):
-        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-        token = nomnom.secrets.token_urlsafe(9)
-        feed = nomnom.Feed(
-            name="home",
-            feed_id=token,
-            **_FEED_KW,
-            joined_at=1_700_000_000,
-            member_id="a" * 32,
-            members_cache=[],
-        )
-        cfg = nomnom._empty_feeds_config()
-        nomnom._add_or_replace_feed(cfg, feed)
-        nomnom._save_feeds_config(cfg)
-        monkeypatch.setattr(
-            nomnom,
-            "_relay_list_posts",
-            lambda *a, **k: [],
-        )
-        rc = nomnom.cmd_receive(once=True)
-        assert rc == 1
-        assert "no transfer" in capsys.readouterr().err
-
-    def test_relay_get_post_maps_5xx_to_transient(self, monkeypatch):
-        monkeypatch.setattr(
-            nomnom,
-            "_feed_request",
-            lambda *a, **k: (503, b'{"error":"boom"}'),
-        )
-        with pytest.raises(nomnom.NomnomTransportError):
-            nomnom._relay_get_post("h", "fid", b"k" * 32, "slot-1")
-
-    def test_relay_get_post_maps_network_error_to_transient(self, monkeypatch):
-        def boom(*a, **k):
-            raise nomnom.NomnomError("relay request failed: connection reset")
-
-        monkeypatch.setattr(nomnom, "_feed_request", boom)
-        with pytest.raises(nomnom.NomnomTransportError):
-            nomnom._relay_get_post("h", "fid", b"k" * 32, "slot-1")
-
-    def test_relay_get_post_404_is_none(self, monkeypatch):
-        monkeypatch.setattr(nomnom, "_feed_request", lambda *a, **k: (404, b""))
-        assert nomnom._relay_get_post("h", "fid", b"k" * 32, "slot-1") is None
-
-    def test_receive_and_report_propagates_transient(self, monkeypatch):
-        def boom(*a, **k):
-            raise nomnom.NomnomTransportError("relay returned HTTP 503")
-
-        monkeypatch.setattr(nomnom, "_relay_get_post", boom)
-        feed = nomnom.Feed(
-            name="home",
-            feed_id="tok",
-            **_FEED_KW,
-            joined_at=1_700_000_000,
-            member_id="a" * 32,
-            members_cache=[],
-        )
-        with pytest.raises(nomnom.NomnomTransportError):
-            nomnom._receive_and_report(
-                feed=feed,
-                relay={"url": "https://h"},
-                auth_key=b"a" * 32,
-                feed_key=b"k" * 32,
-                post_id="s",
-            )
-
-    def test_receive_and_report_swallows_permanent(self, monkeypatch, capsys):
-        # A tamper/decode failure raises a plain NomnomError inside
-        # _receive_one_post — permanent, so it's warned and swallowed (False),
-        # which the loops treat as advance-safe.
-        monkeypatch.setattr(
-            nomnom,
-            "_relay_get_post",
-            lambda *a, **k: b"not-a-feed-blob",
-        )
-        feed = nomnom.Feed(
-            name="home",
-            feed_id="tok",
-            **_FEED_KW,
-            joined_at=1_700_000_000,
-            member_id="a" * 32,
-            members_cache=[],
-        )
-        landed = nomnom._receive_and_report(
-            feed=feed,
-            relay={"url": "https://h"},
-            auth_key=b"a" * 32,
-            feed_key=b"k" * 32,
-            post_id="s",
-        )
-        assert landed is False
-        assert "warning" in capsys.readouterr().err
-
-    def test_receive_retries_after_transient_error(self, env, capsys, monkeypatch):
-        # A transient slot fetch must NOT advance the cursor past the post; the
-        # next poll re-lists it and it lands on retry (vs. the old bug that
-        # advanced unconditionally and dropped it forever).
-        tmp_path, feed, slots = env
-        monkeypatch.chdir(tmp_path)
-        real_body = slots[0]["body"]
-        calls = {"n": 0}
-
-        def flaky_get_slot(host, fid, fkey, post_id, rev=1):
-            calls["n"] += 1
-            if calls["n"] == 1:
-                raise nomnom.NomnomTransportError("relay returned HTTP 503")
-            return real_body
-
-        monkeypatch.setattr(nomnom, "_relay_get_post", flaky_get_slot)
-        rc = nomnom.cmd_receive(once=True)
-        assert rc == 0
-        # The post was retried, not skipped.
-        assert (tmp_path / "from-bob.txt").read_bytes() == b"hello alice"
-        err = capsys.readouterr().err
-        assert "warning" in err
-        # The persisted cursor only advanced once the post actually landed.
-        ch = nomnom._the_channel()
-        assert ch is not None and ch.last_seq == 2
-
-    def test_transient_error_does_not_skip_later_entries(self, env, capsys, monkeypatch):
-        # Two posts in one batch; the FIRST fails transiently. The loop must
-        # stop consuming the batch (not process the second and advance past
-        # the first), then re-list and land both.
-        tmp_path, feed, slots = env
-        monkeypatch.chdir(tmp_path)
-        alice_ident = nomnom._load_identity()
-        feed_key = _TEST_FEED_KEY
-        bob_member = "b" * 32
-        bob_pub = feed.members_cache[1]["identity_pubkey"]
-        # Second post from bob needs bob's private key; seal with a fresh pair
-        # under the same member id is not possible, so reuse alice's echo as a
-        # skip-safe second entry: it must NOT be processed before slot-1 lands.
-        alice_post = _file_post(
-            post_id="slot-2",
-            feed_key=feed_key,
-            feed_id=feed.feed_id,
-            sender_member_id=feed.member_id,
-            sender_sig_priv_hex=alice_ident["sig_priv"],
-            sender_sig_pub_hex=alice_ident["sig_pub"],
-            filename="echo.txt",
-            body=b"my own",
-        )
-        del bob_member, bob_pub
-        slots.append({"seq": 3, "post_id": "slot-2", "created_at": 2, "body": alice_post})
-        real_bodies = {s["post_id"]: s["body"] for s in slots}
-        fetched: list = []
-
-        def flaky_get_slot(host, fid, fkey, post_id, rev=1):
-            fetched.append(post_id)
-            if len(fetched) == 1:
-                raise nomnom.NomnomTransportError("relay returned HTTP 503")
-            return real_bodies[post_id]
-
-        monkeypatch.setattr(nomnom, "_relay_get_post", flaky_get_slot)
-        rc = nomnom.cmd_receive(once=True)
-        assert rc == 0
-        # First attempt failed on slot-1 and stopped the batch; the re-list
-        # fetched slot-1 again before ever touching slot-2.
-        assert fetched[:2] == ["slot-1", "slot-1"]
-        assert (tmp_path / "from-bob.txt").read_bytes() == b"hello alice"
-        ch = nomnom._the_channel()
-        assert ch is not None and ch.last_seq == 2
-
-
-class TestCmdReceiveContinuous:
-    """Continuous (non --once) receive over the long-poll."""
-
-    @pytest.fixture
-    def env(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-        alice_ident = nomnom._load_identity()
-        bob_seed, bob_pub = nomnom.ed25519_keypair()
-        bob_member = "b" * 32
-        alice_member = "a" * 32
-        token = nomnom.secrets.token_urlsafe(9)
-        feed = nomnom.Feed(
-            name="home",
-            feed_id=token,
-            **_FEED_KW,
-            joined_at=1_700_000_000,
-            member_id=alice_member,
-            members_cache=[
-                {
-                    "member_id": alice_member,
-                    "identity_pubkey": alice_ident["sig_pub"],
-                    "name": "alice",
-                },
-                {"member_id": bob_member, "identity_pubkey": bob_pub.hex(), "name": "bob"},
-            ],
-        )
-        cfg = nomnom._empty_feeds_config()
-        nomnom._add_or_replace_feed(cfg, feed)
-        nomnom._save_feeds_config(cfg)
-        feed_key = _TEST_FEED_KEY
-        bob_post = _file_post(
-            post_id="slot-1",
-            feed_key=feed_key,
-            feed_id=token,
-            sender_member_id=bob_member,
-            sender_sig_priv_hex=bob_seed.hex(),
-            sender_sig_pub_hex=bob_pub.hex(),
-            filename="from-bob.txt",
-            body=b"hello alice",
-        )
-        monkeypatch.setattr(
-            nomnom,
-            "_refresh_roster",
-            lambda *a, **k: None,
-        )
-        monkeypatch.setattr(
-            nomnom,
-            "_relay_get_post",
-            lambda h, f, k, post_id, rev=1: bob_post,
-        )
-        return tmp_path, feed, bob_post
-
-    def test_delivers_a_batch_then_exits_cleanly_on_ctrl_c(self, env, monkeypatch, capsys):
-        tmp_path, feed, _ = env
-        monkeypatch.chdir(tmp_path)
-        seen_since: list[int] = []
-        batches = [[{"seq": 5, "post_id": "slot-1", "created_at": 1}]]
-
-        def fake_list(host, fid, fkey, *, since_seq=0, wait_ms=0):
-            seen_since.append(since_seq)
-            if batches:
-                return batches.pop(0)
-            raise KeyboardInterrupt  # the user stops the watch
-
-        monkeypatch.setattr(nomnom, "_relay_list_posts", fake_list)
-        rc = nomnom.cmd_receive()
-        assert rc == 0  # received something → clean exit
-        assert (tmp_path / "from-bob.txt").read_bytes() == b"hello alice"
-        # The second poll resumed from the seq the first batch advanced to.
-        assert seen_since == [0, 5]
-        ch = nomnom._the_channel()
-        assert ch is not None and ch.last_seq == 5
-        assert ch.seen_slots == ["slot-1"]
-        assert "from-bob.txt" in capsys.readouterr().err
-
-    def test_a_relisted_post_is_not_delivered_twice(self, env, monkeypatch):
-        # The relay lists a post again (new seq) when it is pinned or edited.
-        # That is a change to something already delivered, not a delivery.
-        tmp_path, feed, _ = env
-        monkeypatch.chdir(tmp_path)
-        batches = [
-            [{"seq": 5, "post_id": "slot-1", "created_at": 1, "rev": 1}],
-            [{"seq": 6, "post_id": "slot-1", "created_at": 1, "rev": 1, "pinned": 1}],
-        ]
-
-        def fake_list(host, fid, fkey, *, since_seq=0, wait_ms=0):
-            if batches:
-                return batches.pop(0)
-            raise KeyboardInterrupt
-
-        monkeypatch.setattr(nomnom, "_relay_list_posts", fake_list)
-        assert nomnom.cmd_receive() == 0
-        assert sorted(p.name for p in tmp_path.glob("from-bob*")) == ["from-bob.txt"]
-        assert nomnom._the_channel().last_seq == 6
-
-    def test_a_tombstone_advances_the_cursor_and_fetches_nothing(self, env, monkeypatch):
-        tmp_path, feed, _ = env
-        monkeypatch.chdir(tmp_path)
-        fetched: list[str] = []
-        monkeypatch.setattr(
-            nomnom,
-            "_relay_get_post",
-            lambda h, f, k, post_id, rev=1: fetched.append(post_id),
-        )
-        batches = [[{"seq": 9, "post_id": "gone", "created_at": 1, "deleted": 1}]]
-
-        def fake_list(host, fid, fkey, *, since_seq=0, wait_ms=0):
-            if batches:
-                return batches.pop(0)
-            raise KeyboardInterrupt
-
-        monkeypatch.setattr(nomnom, "_relay_list_posts", fake_list)
-        assert nomnom.cmd_receive() == 130
-        assert fetched == []
-        assert nomnom._the_channel().last_seq == 9
-
-    def test_a_note_is_reported_and_printed(self, env, monkeypatch, capsys):
-        tmp_path, feed, _ = env
-        monkeypatch.chdir(tmp_path)
-        seed, pub = nomnom.ed25519_keypair()
-        feed.members_cache.append(
-            {"member_id": "c" * 32, "identity_pubkey": pub.hex(), "name": "carol"},
-        )
-        cfg = nomnom._load_feeds_config()
-        cfg["feeds"][0].members_cache = feed.members_cache
-        nomnom._save_feeds_config(cfg)
-        note = nomnom.feed_seal(
-            feed_key=_TEST_FEED_KEY,
-            feed_id=feed.feed_id,
-            post_id="note-1",
-            sender_member_id="c" * 32,
-            sender_sig_priv_hex=seed.hex(),
-            sender_sig_pub_hex=pub.hex(),
-            text="# plan\n\nship it #todo",
-        )
-        monkeypatch.setattr(
-            nomnom,
-            "_relay_get_post",
-            lambda h, f, k, post_id, rev=1: note,
-        )
-        monkeypatch.setattr(
-            nomnom,
-            "_relay_list_posts",
-            lambda *a, **k: [{"seq": 7, "post_id": "note-1", "created_at": 1}],
-        )
-        assert nomnom.cmd_receive(once=True) == 0
-        out = capsys.readouterr()
-        assert "note from carol: # plan" in out.err
-        assert out.out == "# plan\n\nship it #todo\n"
-        assert list(tmp_path.glob("*.txt")) == []
-
-    def test_entries_at_or_below_cursor_are_not_refetched(self, env, monkeypatch):
-        tmp_path, feed, _ = env
-        monkeypatch.chdir(tmp_path)
-        cfg = nomnom._load_feeds_config()
-        cfg["feeds"][0].last_seq = 5
-        nomnom._save_feeds_config(cfg)
-        fetched: list[str] = []
-
-        def counting_get(host, fid, fkey, post_id, rev=1):
-            fetched.append(post_id)
-            return b""
-
-        monkeypatch.setattr(nomnom, "_relay_get_post", counting_get)
-        batches = [
-            [
-                {"seq": 4, "post_id": "old", "created_at": 1},
-                {"seq": 5, "post_id": "cur", "created_at": 1},
-            ]
-        ]
-
-        def fake_list(host, fid, fkey, *, since_seq=0, wait_ms=0):
-            if batches:
-                return batches.pop(0)
-            raise KeyboardInterrupt
-
-        monkeypatch.setattr(nomnom, "_relay_list_posts", fake_list)
-        rc = nomnom.cmd_receive()
-        assert rc == 130  # nothing received → SIGINT status
-        assert fetched == []
 
 
 class TestRelayConfig:
@@ -5606,14 +5035,14 @@ class TestFeedOverHttp:
         out = tmp_path / "inbox"
         out.mkdir()
         monkeypatch.chdir(out)
-        res = nomnom._receive_one_post(**self._ctx(cfg, key, bob), post_id=slot)
-        assert res["sender"] == "alice"
-        assert res["text"] == "see attached #work"
-        assert [(fn, n) for fn, n, _ in res["files"]] == [("a.txt", 5), ("photo.png", 8)]
+        post = nomnom._fetch_post(**self._ctx(cfg, key, bob), post_id=slot)
+        assert post["sender"] == "alice"
+        assert post["text"] == "see attached #work"
+        assert [(a["fn"], a["fs"]) for a in post["att"]] == [("a.txt", 5), ("photo.png", 8)]
+        saved = nomnom._feed_save_attachments(bob, post, out)
+        assert [p.name for p in saved] == ["a.txt", "photo.png"]
         assert (out / "a.txt").read_bytes() == b"alpha"
         assert (out / "photo.png").read_bytes() == b"\x89PNG...."
-        # The sender never downloads its own post.
-        assert nomnom._receive_one_post(**self._ctx(cfg, key, alice), post_id=slot) is None
         # The relay holds ciphertext only.
         assert all(b"alpha" not in v for v in mock_relay_bytes(cfg))
 
@@ -6547,14 +5976,12 @@ class TestFeedDataclass:
         with pytest.raises(ValueError, match="not a JSON object"):
             nomnom.Feed.from_dict("not-a-dict")
 
-    def test_from_dict_ignores_legacy_keys_and_defaults_last_seq(self):
+    def test_from_dict_ignores_legacy_keys(self):
         d = _make_feed().to_dict()
-        d.pop("last_seq")
-        d["expires_at"] = 2_000_000_000
-        d["last_post_ts"] = 12345
+        d.update(expires_at=2_000_000_000, last_post_ts=12345, last_seq=7, seen_slots=["a"])
         g = nomnom.Feed.from_dict(d)
-        assert g.last_seq == 0
-        assert not hasattr(g, "expires_at")
+        assert not hasattr(g, "expires_at") and not hasattr(g, "last_seq")
+        assert "seen_slots" not in g.to_dict()
 
 
 class TestFeedsConfig:
@@ -6632,7 +6059,6 @@ class TestFeedsConfig:
         old = dict(
             _make_feed(name="channel").to_dict(), expires_at=2_000_000_000, last_post_ts=12345
         )
-        old.pop("last_seq", None)
         path.write_text(json.dumps({"version": 1, "default": "channel", "feeds": [old]}))
         cfg = nomnom._load_feeds_config()
         assert cfg["feeds"] == []
@@ -6744,7 +6170,6 @@ class TestCmdInit:
         assert feed.feed_key == want_key.hex()
         assert feed.allow_private is True
         assert cfg["default"] == nomnom._CHANNEL_NAME
-        assert feed.last_seq == 0
         assert fake_relay_and_identity["card"]["member_id"] == feed.member_id
         out = capsys.readouterr()
         # Nothing secret is printed, and the hint names the non-default relay.

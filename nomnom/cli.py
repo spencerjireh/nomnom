@@ -70,10 +70,6 @@ from .crypto import (
 from .errors import (
     NomnomError,
 )
-from .posting import (
-    cmd_receive,
-    cmd_send,
-)
 from .store import (
     _load_feeds_config,
     _load_known_peers,
@@ -238,38 +234,6 @@ def _build_rebuild_parser() -> argparse.ArgumentParser:
         "--name",
         default=None,
         help=("Override the target folder name (default: the repo name from the bundle's header)."),
-    )
-    return sub
-
-
-def _build_send_parser() -> argparse.ArgumentParser:
-    sub = argparse.ArgumentParser(
-        prog="nomnom send",
-        description=(
-            "Send a file to every other device on your channel. The relay "
-            "sees only ciphertext; the sender's identity is signed per post."
-        ),
-    )
-    sub.add_argument("file", help="Path to the file to send.")
-    return sub
-
-
-def _build_receive_parser() -> argparse.ArgumentParser:
-    sub = argparse.ArgumentParser(
-        prog="nomnom receive",
-        description=(
-            "Watch your channel for new files and write each into the current "
-            "directory. Default: keep listening until Ctrl-C. Pass --once to "
-            "exit after the first received file."
-        ),
-    )
-    sub.add_argument(
-        "--once",
-        action="store_true",
-        help=(
-            "Exit after the first received file. Use for scripting; the "
-            "default is to keep listening for subsequent transfers."
-        ),
     )
     return sub
 
@@ -525,14 +489,6 @@ _DISPATCH = {
     "rebuild": (
         _build_rebuild_parser,
         lambda a: cmd_rebuild(a.bundle, a.name),
-    ),
-    "send": (
-        _build_send_parser,
-        lambda a: cmd_send(a.file),
-    ),
-    "receive": (
-        _build_receive_parser,
-        lambda a: cmd_receive(once=a.once),
     ),
     "feed": (
         _build_feed_parser,

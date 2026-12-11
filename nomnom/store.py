@@ -315,16 +315,18 @@ def _pin_feed_member(card: dict) -> bool:
 # Version 3 replaced the URL-token credential (`feed_token`, `url`) with keys
 # derived from a channel password (`relay_url`, `auth_key`, `feed_key`). A v2
 # file is ignored the same way: its channel cannot be reached any more.
+#
+# Version 4 came with relay protocol 3, which does not carry channels over. A
+# v3 file is ignored so every device joins the re-created channel afresh and
+# its card is on the new roster. The sync cursor moved to the post cache
+# (`cache.db`), which is the only place it lives now.
 
-_FEEDS_CONFIG_SCHEMA = 3
+_FEEDS_CONFIG_SCHEMA = 4
 
 # nomnom has exactly one "channel": a single feed shared across all of a user's
 # own devices. It's stored as the lone entry in feeds.json under this fixed
 # name. The relay keeps it, and every post in it, until they are deleted.
 _CHANNEL_NAME = "channel"
-
-
-_SEEN_SLOTS_MAX = 2000
 
 
 @dataclass
@@ -346,12 +348,7 @@ class Feed:
     joined_at: int
     member_id: str
     members_cache: list[dict] = field(default_factory=list)
-    last_seq: int = 0
     allow_private: bool = False
-    # Slot ids `receive` has already handled (newest last, bounded). The relay
-    # re-lists a post whenever it is edited or pinned; this is what stops its
-    # files being saved a second time.
-    seen_slots: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -370,11 +367,7 @@ class Feed:
                 joined_at=int(d["joined_at"]),
                 member_id=str(d["member_id"]),
                 members_cache=list(d.get("members_cache", [])),
-                last_seq=int(d.get("last_seq", 0)),
                 allow_private=d.get("allow_private") is True,
-                seen_slots=[x for x in d.get("seen_slots", []) if isinstance(x, str)][
-                    -_SEEN_SLOTS_MAX:
-                ],
             )
             for key in (feed.auth_key, feed.feed_key):
                 if len(bytes.fromhex(key)) != 32:
@@ -476,5 +469,4 @@ def _persist_members_cache(feed: Feed) -> None:
     existing = _find_feed(cfg, feed.name)
     if existing is not None:
         existing.members_cache = feed.members_cache
-        existing.seen_slots = feed.seen_slots
         _save_feeds_config(cfg)
