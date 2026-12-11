@@ -56,11 +56,9 @@ from .cache import (
 )
 from .commands import (
     cmd_channel,
-    cmd_feed,
     cmd_init,
     cmd_join,
     cmd_peers,
-    cmd_post,
     cmd_relay,
     cmd_reset,
 )
@@ -69,6 +67,16 @@ from .crypto import (
 )
 from .errors import (
     NomnomError,
+)
+from .feed_commands import (
+    cmd_delete,
+    cmd_edit,
+    cmd_export,
+    cmd_feed,
+    cmd_pin,
+    cmd_post,
+    cmd_save,
+    cmd_unpin,
 )
 from .store import (
     _load_feeds_config,
@@ -243,10 +251,10 @@ def _build_feed_parser() -> argparse.ArgumentParser:
         prog="nomnom feed",
         description=(
             "Print your channel's posts, newest first (pinned posts on top), "
-            "after syncing them from the relay. Posts are cached on this "
-            "device, so the feed still prints when the relay is unreachable. "
-            "For reading, writing, editing, pinning and deleting "
-            "interactively, open Feed from the TUI's `m` menu."
+            "after syncing them from the relay. Each post starts with a short "
+            "id; give it to edit, pin, unpin, delete or save. Posts are cached "
+            "on this device, so the feed still prints when the relay is "
+            "unreachable."
         ),
     )
     sub.add_argument(
@@ -267,6 +275,18 @@ def _build_feed_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not contact the relay; print the feed as last synced.",
     )
+    sub.add_argument("--json", action="store_true", help="Print the posts as a JSON array.")
+    sub.add_argument(
+        "-w",
+        "--watch",
+        action="store_true",
+        help="Stay running and print posts as they arrive or change. Ctrl-C to stop.",
+    )
+    sub.add_argument(
+        "--save-to",
+        metavar="DIR",
+        help="With --watch: save the files of posts arriving from other devices into DIR.",
+    )
     return sub
 
 
@@ -285,7 +305,64 @@ def _build_post_parser() -> argparse.ArgumentParser:
         "--attach",
         action="append",
         metavar="FILE",
-        help="Attach a file. Repeat for more (up to 32).",
+        help="Attach a file (100 MB at most). Repeat for more (up to 32).",
+    )
+    return sub
+
+
+_ID_HELP = "The post's id as `nomnom feed` prints it (the first 4 or more characters)."
+
+
+def _build_id_parser(verb: str, description: str) -> argparse.ArgumentParser:
+    sub = argparse.ArgumentParser(prog=f"nomnom {verb}", description=description)
+    sub.add_argument("id", metavar="ID", help=_ID_HELP)
+    return sub
+
+
+def _build_edit_parser() -> argparse.ArgumentParser:
+    sub = _build_id_parser(
+        "edit",
+        "Replace a post's text; its files stay. The new text comes from the "
+        "arguments, from stdin (when piped, or when the text is `-`), or from "
+        "$EDITOR when neither is given.",
+    )
+    sub.add_argument("text", nargs="*", help="The new text.")
+    return sub
+
+
+def _build_delete_parser() -> argparse.ArgumentParser:
+    sub = _build_id_parser(
+        "delete", "Delete a post and its files, for every device. This cannot be undone."
+    )
+    sub.add_argument("-y", "--yes", action="store_true", help="Do not ask first.")
+    return sub
+
+
+def _build_save_parser() -> argparse.ArgumentParser:
+    sub = _build_id_parser(
+        "save",
+        "Download a post's files into DIR. Existing files are never overwritten "
+        "(a numbered name is used). Prints each path written.",
+    )
+    sub.add_argument("dir", nargs="?", default=".", metavar="DIR", help="Default: here.")
+    return sub
+
+
+def _build_export_parser() -> argparse.ArgumentParser:
+    sub = argparse.ArgumentParser(
+        prog="nomnom export",
+        description=(
+            "Write every post and file, decrypted, into DIR: one markdown file "
+            "per post under posts/, files under attachments/. This is your "
+            "backup; the relay only holds ciphertext that needs the channel "
+            "password. Run it again into the same folder to update it."
+        ),
+    )
+    sub.add_argument("dir", metavar="DIR", help="Folder to write into (created if missing).")
+    sub.add_argument(
+        "--offline",
+        action="store_true",
+        help="Do not contact the relay: export the posts as last synced, without files.",
     )
     return sub
 
@@ -490,14 +567,17 @@ _DISPATCH = {
         _build_rebuild_parser,
         lambda a: cmd_rebuild(a.bundle, a.name),
     ),
-    "feed": (
-        _build_feed_parser,
-        cmd_feed,
+    "feed": (_build_feed_parser, cmd_feed),
+    "post": (_build_post_parser, cmd_post),
+    "edit": (_build_edit_parser, cmd_edit),
+    "pin": (
+        lambda: _build_id_parser("pin", "Pin a post to the top of the feed, on every device."),
+        cmd_pin,
     ),
-    "post": (
-        _build_post_parser,
-        cmd_post,
-    ),
+    "unpin": (lambda: _build_id_parser("unpin", "Unpin a post."), cmd_unpin),
+    "delete": (_build_delete_parser, cmd_delete),
+    "save": (_build_save_parser, cmd_save),
+    "export": (_build_export_parser, cmd_export),
     "init": (
         _build_init_parser,
         cmd_init,
@@ -557,13 +637,18 @@ _RETIRED_VERBS = {
         "`nomnom feeds` was retired. There's one channel now — use "
         "`nomnom channel` to show its secret and the devices on it."
     ),
-    "encrypt": (
-        "`nomnom encrypt` was renamed in v1.5 and removed. "
-        "Use `nomnom send` (send to your channel)."
+    "send": (
+        "`nomnom send` was folded into the feed. Use `nomnom post -a FILE` "
+        "(add a note if you like: `nomnom post -a FILE some words`)."
     ),
+    "receive": (
+        "`nomnom receive` was folded into the feed. Use `nomnom feed --watch "
+        "--save-to DIR` to save files as they arrive, or `nomnom save ID` for "
+        "one post's files."
+    ),
+    "encrypt": ("`nomnom encrypt` was renamed in v1.5 and removed. Use `nomnom post -a FILE`."),
     "decrypt": (
-        "`nomnom decrypt` was renamed in v1.5 and removed. "
-        "Use `nomnom receive` (watch your channel)."
+        "`nomnom decrypt` was renamed in v1.5 and removed. Use `nomnom feed --watch --save-to DIR`."
     ),
 }
 
@@ -588,8 +673,7 @@ def _maybe_print_v2_migration_notice() -> None:
     sys.stderr.write(
         f"nomnom: pair is retired. "
         f"{len(legacy)} legacy pin(s) preserved as identity records but no "
-        "longer transport. run `nomnom init` or `nomnom join` to "
-        "send/receive.\n",
+        "longer transport. run `nomnom init` or `nomnom join`.\n",
     )
 
 

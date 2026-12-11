@@ -31,6 +31,7 @@ import os
 import queue
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import subprocess
@@ -272,18 +273,18 @@ def ed25519_verify(msg: bytes, sig: bytes, pub: bytes) -> bool:
 # Exception types shared across nomnom.
 
 class NomnomError(Exception):
-    """Raised when a precondition fails. Carries a user-readable message.
+    """Raised when something cannot be done. Carries a user-readable message.
 
-    Catch at the CLI dispatcher to print + exit non-zero; catch at TUI
-    entry points to render the message in a modal."""
+    The CLI dispatcher prints it and exits with `exit_code`; the TUI shows it
+    on the status line."""
+
+    exit_code = 1
 
 
-class NomnomTransportError(NomnomError):
-    """A transient relay/network failure fetching a resource — the operation
-    might succeed on retry. The receive loops use this to distinguish "couldn't
-    fetch this slot right now" (leave the cursor put and retry) from a permanent
-    rejection like tamper or a 404 (advance past it). Being a NomnomError, it is
-    still caught by the CLI dispatcher's generic handler."""
+class NomnomNotJoined(NomnomError):
+    """This device has no channel yet: run `nomnom init` or `nomnom join`."""
+
+    exit_code = 3
 
 
 class NomnomAuthError(NomnomError):
@@ -292,10 +293,32 @@ class NomnomAuthError(NomnomError):
     against this network's address in the relay's guess throttle, so loops
     must stop on it rather than back off and try again."""
 
+    exit_code = 4
+
 
 class NomnomRateLimited(NomnomError):
     """The relay is throttling this network's address after too many failed
-    channel lookups. Loops must wait a good while before the next request."""
+    channel lookups. `retry_after` is how many seconds it asked us to wait."""
+
+    exit_code = 5
+
+    def __init__(self, message: str, retry_after: int = 0) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+class NomnomTransportError(NomnomError):
+    """The relay could not be reached, or answered with a fault that may pass
+    (a network error, a 502/503). The request might succeed later, so sync
+    leaves its cursor where it is instead of skipping the post."""
+
+    exit_code = 6
+
+
+class NomnomQuotaError(NomnomError):
+    """The channel is at the relay's storage limit."""
+
+    exit_code = 7
 
 
 # ========== nomnom/extensions.py ==========
@@ -1666,16 +1689,18 @@ def _pin_feed_member(card: dict) -> bool:
 # Version 3 replaced the URL-token credential (`feed_token`, `url`) with keys
 # derived from a channel password (`relay_url`, `auth_key`, `feed_key`). A v2
 # file is ignored the same way: its channel cannot be reached any more.
+#
+# Version 4 came with relay protocol 3, which does not carry channels over. A
+# v3 file is ignored so every device joins the re-created channel afresh and
+# its card is on the new roster. The sync cursor moved to the post cache
+# (`cache.db`), which is the only place it lives now.
 
-_FEEDS_CONFIG_SCHEMA = 3
+_FEEDS_CONFIG_SCHEMA = 4
 
 # nomnom has exactly one "channel": a single feed shared across all of a user's
 # own devices. It's stored as the lone entry in feeds.json under this fixed
 # name. The relay keeps it, and every post in it, until they are deleted.
 _CHANNEL_NAME = "channel"
-
-
-_SEEN_SLOTS_MAX = 2000
 
 
 @dataclass
@@ -1697,12 +1722,7 @@ class Feed:
     joined_at: int
     member_id: str
     members_cache: list[dict] = field(default_factory=list)
-    last_seq: int = 0
     allow_private: bool = False
-    # Slot ids `receive` has already handled (newest last, bounded). The relay
-    # re-lists a post whenever it is edited or pinned; this is what stops its
-    # files being saved a second time.
-    seen_slots: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -1721,11 +1741,7 @@ class Feed:
                 joined_at=int(d["joined_at"]),
                 member_id=str(d["member_id"]),
                 members_cache=list(d.get("members_cache", [])),
-                last_seq=int(d.get("last_seq", 0)),
                 allow_private=d.get("allow_private") is True,
-                seen_slots=[x for x in d.get("seen_slots", []) if isinstance(x, str)][
-                    -_SEEN_SLOTS_MAX:
-                ],
             )
             for key in (feed.auth_key, feed.feed_key):
                 if len(bytes.fromhex(key)) != 32:
@@ -1827,7 +1843,6 @@ def _persist_members_cache(feed: Feed) -> None:
     existing = _find_feed(cfg, feed.name)
     if existing is not None:
         existing.members_cache = feed.members_cache
-        existing.seen_slots = feed.seen_slots
         _save_feeds_config(cfg)
 
 
@@ -3302,25 +3317,22 @@ def _relay_full_path(relay: dict, path: str) -> str:
     return f"{base}{path}" if base else path
 
 
-def _http_send(
-    relay: dict,
-    method: str,
-    full_path: str,
-    *,
-    body: bytes | None,
-    headers: dict[str, str],
-    content_type: str = "application/octet-stream",
-) -> tuple[int, bytes]:
-    """Open a connection, send one request, return (status, body).
+# Waits between attempts when the relay cannot be reached or answers 502/503.
+# Two retries: enough to ride out a blip, short enough not to feel hung.
+_RELAY_RETRY_DELAYS: tuple[float, ...] = (0.5, 2.0)
 
-    Shared core for the HMAC (`_relay_request`) and feed-key (`_feed_request`)
-    schemes — they differ only in which auth headers they build. Enforces the
-    response-size ceiling (declared Content-Length and actual bytes) and maps
-    network errors to NomnomError. `_relay_open` is the injection seam for
-    tests (monkeypatch it to feed canned responses without a live socket)."""
-    if body is not None:
-        headers.setdefault("Content-Length", str(len(body)))
-        headers.setdefault("Content-Type", content_type)
+
+class _Reply(tuple):
+    """`(status, body)`, plus how many attempts it took. A PUT that needed a
+    retry may find its first attempt already landed; callers check `attempts`
+    to tell that from a real conflict."""
+
+    attempts: int = 1
+
+
+def _http_send_once(
+    relay: dict, method: str, full_path: str, body: bytes | None, headers: dict[str, str]
+) -> tuple[int, bytes]:
     conn = _relay_open(relay)
     try:
         try:
@@ -3345,12 +3357,48 @@ def _http_send(
                 )
             return resp.status, data
         except (OSError, http.client.HTTPException) as e:
-            raise NomnomError(f"relay request failed: {e}") from e
+            raise NomnomTransportError(f"could not reach the relay: {e}") from e
     finally:
         try:
             conn.close()
         except Exception:
             pass
+
+
+def _http_send(
+    relay: dict,
+    method: str,
+    full_path: str,
+    *,
+    body: bytes | None,
+    headers: dict[str, str],
+    content_type: str = "application/octet-stream",
+) -> _Reply:
+    """Send one request and return `(status, body)`.
+
+    Shared by both auth schemes. A network error or a 502/503 is retried after
+    a short wait (every relay request is safe to repeat); a long-poll is not,
+    because its caller is already a loop. Enforces the response-size ceiling.
+    `_relay_open` is the seam tests replace to answer without a socket."""
+    if body is not None:
+        headers.setdefault("Content-Length", str(len(body)))
+        headers.setdefault("Content-Type", content_type)
+    delays = () if "wait=" in full_path else _RELAY_RETRY_DELAYS
+    attempt = 0
+    while True:
+        attempt += 1
+        last = attempt > len(delays)
+        try:
+            status, data = _http_send_once(relay, method, full_path, body, headers)
+        except NomnomTransportError:
+            if last:
+                raise
+        else:
+            if status not in (502, 503) or last:
+                reply = _Reply((status, data))
+                reply.attempts = attempt
+                return reply
+        time.sleep(delays[attempt - 1])
 
 
 def _relay_request(
@@ -3361,7 +3409,7 @@ def _relay_request(
     body: bytes | None = None,
     extra_headers: dict[str, str] | None = None,
     signed: bool = True,
-) -> tuple[int, bytes]:
+) -> _Reply:
     """One-shot HMAC-signed relay request. Returns (status, body)."""
     full_path = _relay_full_path(relay, path)
     headers: dict[str, str] = {}
@@ -3404,7 +3452,7 @@ def _feed_request(
     *,
     body: bytes | None = None,
     content_type: str = "application/octet-stream",
-) -> tuple[int, bytes]:
+) -> _Reply:
     """One-shot auth-key-signed request against `relay`. Returns (status, body)."""
     full_path = _relay_full_path(relay, path)
     headers = _feed_auth_headers(auth_key, method, full_path, body)
@@ -3446,11 +3494,17 @@ def _raise_feed_error(status: int, body: bytes) -> NoReturn:
             "`nomnom init`.",
         )
     if status == 429:
+        wait = 0
+        try:
+            wait = max(0, int(json.loads(body).get("retry_after") or 0))
+        except (ValueError, AttributeError, TypeError):
+            pass
+        mins = max(1, round(wait / 60)) if wait else 15
         raise NomnomRateLimited(
             "the relay is throttling this network after too many failed "
-            "channel lookups. wait about 15 minutes and try again.",
+            f"channel lookups. wait about {mins} minute{'' if mins == 1 else 's'} and try again.",
+            retry_after=wait,
         )
-    # Malformed ids arrive as 400 (older relays sent 403); both stay specific.
     if status in (400, 403):
         raise NomnomError(f"relay refused feed request: {reason or '(no detail)'}")
     if status == 404:
@@ -3462,9 +3516,13 @@ def _raise_feed_error(status: int, body: bytes) -> NoReturn:
     if status == 409:
         raise NomnomError(f"relay returned 409: {reason or '(no detail)'}")
     if status == 413:
-        raise NomnomError("payload too large for relay")
+        raise NomnomError("that is too large for the relay (100 MB at most).")
+    if status in (502, 503):
+        raise NomnomTransportError(
+            f"the relay is having trouble ({reason or status}). try again in a moment."
+        )
     if status == 507:
-        raise NomnomError(
+        raise NomnomQuotaError(
             "your channel is full (the relay's storage quota is reached). "
             "delete some posts to make room.",
         )
@@ -3609,10 +3667,19 @@ def _post_path(feed_id: str, post_id: str, rev: int = 1) -> str:
 def _relay_put(relay: dict, auth_key: bytes, path: str, body: bytes) -> None:
     if len(body) > _RELAY_MAX_BODY:
         raise NomnomError(
-            f"payload too large for relay: {len(body)} > {_RELAY_MAX_BODY} bytes",
+            f"that is too large for the relay: {len(body) / 1048576:.0f} MB, "
+            f"and the limit is {_RELAY_MAX_BODY // 1048576} MB.",
         )
-    status, data = _feed_request(relay, auth_key, "PUT", path, body=body)
+    reply = _feed_request(relay, auth_key, "PUT", path, body=body)
+    status, data = reply
     if status == 204:
+        return
+    if (
+        status == 409
+        and reply.attempts > 1
+        and _decode_relay_reason(data) in ("post-exists", "blob-exists")
+    ):
+        # An earlier attempt got through and only its answer was lost.
         return
     _raise_feed_error(status, data)
 
@@ -3962,8 +4029,7 @@ def _feed_post(
     except ValueError as e:
         raise NomnomError(str(e)) from e
     _relay_put_post(relay, target.feed_id, auth_key, post_id, blob)
-    _mark_seen(target, post_id)
-    # Persist the roster refresh and the seen mark.
+    # Persist the roster refresh.
     _persist_members_cache(target)
     return post_id, len(others)
 
@@ -4009,38 +4075,6 @@ def _emit_to_feed(data: bytes, filename: str) -> tuple[int, list[str]]:
         return 0, _feed_send_bytes(target, data, _safe_filename(filename))
     except NomnomError as e:
         return 1, [f"send failed: {e}"]
-
-
-def cmd_send(path: str) -> int:
-    """Broadcast a file to every other device on your channel."""
-    p = Path(path).expanduser()
-    if not p.is_file():
-        sys.stderr.write(f"error: not a file: {p}\n")
-        return 1
-    try:
-        size = p.stat().st_size
-    except OSError as e:
-        sys.stderr.write(f"error: cannot stat {p}: {e}\n")
-        return 1
-    if size > _RELAY_MAX_BODY:
-        sys.stderr.write(
-            f"error: file too large for relay ({size} bytes; limit {_RELAY_MAX_BODY}).\n",
-        )
-        return 1
-    try:
-        data = p.read_bytes()
-    except OSError as e:
-        sys.stderr.write(f"error: cannot read {p}: {e}\n")
-        return 1
-
-    target = _resolve_target_feed()
-    if target is None:
-        return 1
-    # NomnomError propagates to the dispatcher, which prints + returns 1.
-    lines = _feed_send_bytes(target, data, p.name)
-    for ln in lines:
-        sys.stderr.write(ln + "\n")
-    return 0
 
 
 def _safe_filename(name: str) -> str:
@@ -4115,214 +4149,6 @@ def _fetch_attachment(
         return blob_open(feed_key=feed_key, blob=raw, attachment=attachment)
     except ValueError as e:
         raise NomnomError(f"feed attachment rejected: {e}") from e
-
-
-def _receive_one_post(
-    *,
-    feed: Feed,
-    relay: dict,
-    auth_key: bytes,
-    feed_key: bytes,
-    post_id: str,
-    rev: int = 1,
-) -> dict | None:
-    """Fetch and verify a single post and save its attachments to cwd.
-
-    Returns {"sender", "text", "files": [(filename, bytes, out_path)]}, or
-    None when the post is gone or is this device's own (nothing to write
-    back). Raises NomnomError on tamper / signature failure / spoofed sender.
-    """
-    post = _fetch_post(
-        feed=feed,
-        relay=relay,
-        auth_key=auth_key,
-        feed_key=feed_key,
-        post_id=post_id,
-        rev=rev,
-    )
-    if post is None or post["smid"] == feed.member_id:
-        return None
-    files = []
-    for att in post["att"]:
-        data = _fetch_attachment(
-            feed=feed,
-            relay=relay,
-            auth_key=auth_key,
-            feed_key=feed_key,
-            post_id=post_id,
-            attachment=att,
-        )
-        if data is None:
-            continue  # deleted between the post and this fetch
-        out = _pick_decrypted_path(Path.cwd(), _safe_filename(att["fn"]))
-        out.write_bytes(data)
-        files.append((att["fn"], len(data), str(out)))
-    return {"sender": post["sender"], "text": post["text"], "files": files}
-
-
-def _receive_lines(res: dict) -> list[str]:
-    """One human line per thing a received post brought."""
-    lines = [
-        f"received {fn!r} ({n} bytes) from {res['sender']} -> {out}" for fn, n, out in res["files"]
-    ]
-    if res["text"]:
-        first = res["text"].strip().splitlines()[0] if res["text"].strip() else ""
-        lines.append(f"note from {res['sender']}: {first}")
-    return lines
-
-
-def _receive_and_report(
-    *,
-    feed: Feed,
-    relay: dict,
-    auth_key: bytes,
-    feed_key: bytes,
-    post_id: str,
-    rev: int = 1,
-) -> bool:
-    """Fetch/verify/write one post and narrate to stderr. True iff something
-    landed (a file was written or a note arrived). A note's full text goes to
-    stdout so it can be piped.
-
-    Shared by `cmd_receive` and the TUI's receive screen so tamper handling
-    (raise -> warn + skip) stays identical between them.
-
-    Propagates NomnomTransportError (a transient fetch failure) so the caller can
-    leave its cursor put and retry; a permanent rejection (tamper/spoof) is warned
-    and swallowed (returns False), which the caller treats as advance-safe.
-    """
-    try:
-        res = _receive_one_post(
-            feed=feed,
-            relay=relay,
-            auth_key=auth_key,
-            feed_key=feed_key,
-            post_id=post_id,
-            rev=rev,
-        )
-    except (NomnomTransportError, NomnomAuthError, NomnomRateLimited):
-        raise
-    except NomnomError as e:
-        sys.stderr.write(f"warning: {e}\n")
-        return False
-    if res is None:
-        return False
-    for line in _receive_lines(res):
-        sys.stderr.write(line + "\n")
-    sys.stderr.flush()
-    if res["text"]:
-        sys.stdout.write(res["text"] + ("" if res["text"].endswith("\n") else "\n"))
-        sys.stdout.flush()
-    return bool(res["files"] or res["text"])
-
-
-def _receive_refresh_roster(feed: Feed, relay: dict, auth_key: bytes) -> None:
-    """Refresh the roster (pinning new devices) and persist it onto `feed`."""
-    roster = _refresh_roster(feed, relay, auth_key)
-    if roster is not None:
-        _persist_members_cache(feed)
-
-
-def _new_posts(entries: list, last_seq: int):
-    """Yield (seq, post_id, rev, fresh) for the rows past the cursor, in relay
-    order. `fresh` is False for a deleted post's tombstone.
-
-    Shared by `cmd_receive` and the TUI's receive screen so the row shape
-    and the at-or-below-cursor skip live in one place."""
-    for entry in entries:
-        post_id = entry.get("post_id")
-        seq = int(entry.get("seq") or 0)
-        if post_id and seq > last_seq:
-            yield seq, post_id, int(entry.get("rev") or 1), not entry.get("deleted")
-
-
-def _mark_seen(feed: Feed, post_id: str) -> None:
-    if post_id not in feed.seen_slots:
-        feed.seen_slots.append(post_id)
-        del feed.seen_slots[:-_SEEN_SLOTS_MAX]
-
-
-def _receive_persist_seq(feed: Feed, last_seq: int) -> None:
-    """Persist last_seq so a restart doesn't re-fetch already-seen posts."""
-    cfg = _load_feeds_config()
-    existing = _find_feed(cfg, feed.name)
-    if existing is not None and (
-        existing.last_seq != last_seq or existing.seen_slots != feed.seen_slots
-    ):
-        existing.last_seq = last_seq
-        existing.seen_slots = feed.seen_slots
-        _save_feeds_config(cfg)
-
-
-def cmd_receive(*, once: bool = False) -> int:
-    """Watch your channel for new files; write each to cwd.
-
-    Long-polls the relay's post index from the persisted `seq` cursor (the
-    Worker holds each request open for up to 30 s until a post lands). Each
-    new post is decrypted, signature-verified, and written to disk (collisions
-    auto-rename). Ctrl-C exits cleanly.
-    """
-    target = _resolve_target_feed()
-    if target is None:
-        return 1
-    relay, auth_key, feed_key = _feed_ctx(target)
-
-    received_any = False
-    if not once:
-        sys.stderr.write("watching for files (Ctrl-C to exit)...\n")
-        sys.stderr.flush()
-
-    last_seq = target.last_seq
-    while True:
-        # Roster refresh before each slot long-poll, so a device that joined
-        # since the last one is known by the time its post is checked.
-        _receive_refresh_roster(target, relay, auth_key)
-        try:
-            slots = _relay_list_posts(
-                relay,
-                target.feed_id,
-                auth_key,
-                since_seq=last_seq,
-                wait_ms=_RELAY_DEFAULT_WAIT_MS,
-            )
-        except KeyboardInterrupt:
-            sys.stderr.write("\n")
-            return 0 if received_any else 130
-        except NomnomError as e:
-            sys.stderr.write(f"error: {e}\n")
-            return 1
-        if not slots:
-            if once:
-                sys.stderr.write("no transfer (waited 30s)\n")
-                return 0 if received_any else 1
-            continue
-        for seq, post_id, rev, fresh in _new_posts(slots, last_seq):
-            # A row comes round again when its post is edited or pinned; only
-            # its first sighting is a delivery.
-            wanted = fresh and post_id not in target.seen_slots
-            try:
-                landed = wanted and _receive_and_report(
-                    feed=target,
-                    relay=relay,
-                    auth_key=auth_key,
-                    feed_key=feed_key,
-                    post_id=post_id,
-                    rev=rev,
-                )
-            except NomnomTransportError as e:
-                # Transport hiccup fetching this slot — leave the cursor put and
-                # stop consuming this batch, so the next long-poll re-lists it
-                # instead of a later entry advancing past it forever.
-                sys.stderr.write(f"warning: {e}\n")
-                break
-            if landed:
-                received_any = True
-            if fresh:
-                _mark_seen(target, post_id)
-            last_seq = seq
-            _receive_persist_seq(target, last_seq)
-            if once and landed:
-                return 0
 
 
 # ========== nomnom/bundler/git.py ==========
@@ -4760,18 +4586,23 @@ def _sync_rows(
     return list(put.values()), sorted(remove), cursor, complete
 
 
-def _feed_sync(feed: Feed, db, posts: dict[str, dict], cursor: int) -> tuple[int, bool]:
+def _feed_sync(
+    feed: Feed, db, posts: dict[str, dict], cursor: int, *, wait_ms: int = 0
+) -> tuple[int, bool]:
     """Bring `posts` (and the cache behind it) up to date with the relay.
 
     Asks for changes after `cursor` until the relay has no more. Mutates
     `posts` in place. Returns (cursor, complete); see `_sync_rows` for what an
     incomplete sync means. Raises NomnomError if the relay cannot be reached.
+    With `wait_ms`, the first request waits that long for something to change
+    (for `feed --watch`).
     """
     relay, auth_key, feed_key = _feed_ctx(feed)
     if _refresh_roster(feed, relay, auth_key) is not None:
         _persist_members_cache(feed)
     while True:
-        rows = _relay_list_posts(relay, feed.feed_id, auth_key, since_seq=cursor)
+        rows = _relay_list_posts(relay, feed.feed_id, auth_key, since_seq=cursor, wait_ms=wait_ms)
+        wait_ms = 0
         if not rows:
             return cursor, True
         put, remove, new_cursor, complete = _sync_rows(
@@ -4908,10 +4739,55 @@ def _post_summary(post: dict) -> str:
     return first
 
 
+_SHORT_ID_LEN = 6
+
+
+def _short_id(post_id: str) -> str:
+    """The few characters of a post's id that `nomnom feed` prints and the
+    edit / pin / delete / save commands accept. Leading dashes are dropped so
+    the id never looks like a command-line option."""
+    return post_id.lstrip("-")[:_SHORT_ID_LEN]
+
+
+def _find_post(posts, ref: str) -> dict:
+    """The one post whose id starts with `ref`. Raises NomnomError if there is
+    none, or more than one."""
+    ref = ref.strip().lstrip("-")
+    if len(ref) < 4:
+        raise NomnomError("give at least 4 characters of the post's id (see `nomnom feed`).")
+    hits = [p for p in posts if p["sid"].lstrip("-").startswith(ref)]
+    if not hits:
+        raise NomnomError(f"no post has an id starting with {ref!r}. run `nomnom feed` for ids.")
+    if len(hits) > 1:
+        raise NomnomError(f"{len(hits)} posts have ids starting with {ref!r}. give more of it.")
+    return hits[0]
+
+
+def _iso(ts: int) -> str:
+    """A timestamp as local ISO 8601 with its UTC offset."""
+    return datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+
+
+def _post_record(post: dict, feed: Feed) -> dict:
+    """A post as plain data, for `feed --json` and `export`."""
+    return {
+        "id": post["sid"],
+        "author": post["sender"],
+        "mine": post["smid"] == feed.member_id,
+        "created": _iso(post["pa"]),
+        "edited": _iso(post["ea"]) if post["ea"] else None,
+        "pinned": bool(post["pinned"]),
+        "text": post["text"],
+        "attachments": [
+            {"name": a["fn"], "size": a["fs"], "type": a.get("mime") or ""} for a in post["att"]
+        ],
+    }
+
+
 def _post_lines(post: dict, feed: Feed, *, now: float | None = None) -> list[str]:
     """A post printed in full, for `nomnom feed`."""
     who = "you" if post["smid"] == feed.member_id else post["sender"]
-    head = f"{_fmt_when(post['pa'], now)}  {who}"
+    head = f"{_short_id(post['sid'])}  {_fmt_when(post['pa'], now)}  {who}"
     if post["ea"]:
         head += "  (edited)"
     if post["pinned"]:
@@ -4920,223 +4796,6 @@ def _post_lines(post: dict, feed: Feed, *, now: float | None = None) -> list[str
     lines += ["  " + ln for ln in post["text"].splitlines()]
     lines += [f"  + {a['fn']} ({_fmt_size(a['fs'])})" for a in post["att"]]
     return lines
-
-
-# ========== nomnom/tui/receive.py ==========
-# The Receive screen.
-
-class ReceiveScreen(Screen):
-    """Watch your channel for incoming posts, writing each to cwd.
-
-    A background daemon thread runs the relay's 30 s long-poll and drops each
-    batch of new posts on a queue; `on_idle` (the curses thread) drains the
-    queue and does the fetch/verify/write — keeping all curses work on the
-    main thread. The worker waits for `_drained` before re-listing so the
-    cursor it polls from is the one the main thread has advanced to. Keys stay
-    responsive; Esc/q stops.
-    """
-
-    title = "Receive"
-    help_lines = [
-        "watching your channel; files land in the current directory",
-        "esc / q     stop and return to the picker",
-    ]
-    _TICK_MS = 250  # curses getch timeout: drain the queue, redraw
-    _RETRY_S = 2.0  # worker backoff after a relay error
-    _THROTTLED_S = 60.0  # worker backoff when the relay says rate-limited
-
-    def __init__(self) -> None:
-        self.received: list[str] = []
-        self.status = ""
-        self.error = ""
-        self.feed = _the_channel()
-        self.relay: dict = {}
-        self.auth_key = b""
-        self.feed_key = b""
-        self.last_seq = 0
-        self._queue: queue.Queue = queue.Queue()
-        self._stop = threading.Event()
-        self._drained = threading.Event()  # main -> worker: batch consumed
-        self._thread: threading.Thread | None = None
-        if self.feed is None:
-            self.error = _no_channel_hint()
-            return
-        self.relay, self.auth_key, self.feed_key = _feed_ctx(self.feed)
-        self.last_seq = self.feed.last_seq
-        self.status = "watching your channel..."
-
-    def render(self, stdscr) -> None:  # pragma: no cover - curses I/O
-        theme = _setup_theme()
-        try:
-            stdscr.timeout(self._TICK_MS)
-        except curses.error:
-            pass
-        h, w = stdscr.getmaxyx()
-        try:
-            stdscr.addstr(0, 0, f" {self.title} ".ljust(max(1, w - 1)), theme["filter"])
-        except curses.error:
-            pass
-        if self.error:
-            for i, line in enumerate(_wrap(self.error, max(10, w - 4))):
-                try:
-                    stdscr.addstr(2 + i, 2, line, theme["dim"])
-                except curses.error:
-                    pass
-        else:
-            if not self.received:
-                try:
-                    stdscr.addstr(2, 2, "nothing received yet — waiting...", theme["dim"])
-                except curses.error:
-                    pass
-            # Show the most recent arrivals that fit.
-            visible = self.received[-(h - 5) :] if h > 6 else self.received[-1:]
-            for i, line in enumerate(visible):
-                row = 2 + i
-                if row >= h - 2:
-                    break
-                try:
-                    stdscr.addstr(row, 2, line[: max(1, w - 3)], 0)
-                except curses.error:
-                    pass
-            if self.status:
-                try:
-                    stdscr.addstr(h - 2, 2, self.status[: max(1, w - 3)], theme["dim"])
-                except curses.error:
-                    pass
-        footer = "esc/q:stop  ?:help" if not self.error else "esc/q:back"
-        try:
-            stdscr.addstr(h - 1, 0, footer[: max(1, w - 1)], theme["dim"])
-        except curses.error:
-            pass
-
-    def _poll_worker(self) -> None:  # pragma: no cover - background thread/IO
-        """Long-poll the post index onto the queue. Network I/O only — all
-        curses/decrypt work stays on the main (curses) thread."""
-        while not self._stop.is_set():
-            try:
-                slots = _relay_list_posts(
-                    self.relay,
-                    self.feed.feed_id,
-                    self.auth_key,
-                    since_seq=self.last_seq,
-                    wait_ms=_RELAY_DEFAULT_WAIT_MS,
-                )
-            except NomnomAuthError as e:
-                # The channel is gone or the keys are wrong. Asking again
-                # cannot help and each try is counted against this network.
-                self._queue.put(("error", str(e)))
-                return
-            except NomnomRateLimited as e:
-                self._queue.put(("error", str(e)))
-                if self._stop.wait(self._THROTTLED_S):
-                    return
-                continue
-            except NomnomError as e:
-                self._queue.put(("error", str(e)))
-                if self._stop.wait(self._RETRY_S):
-                    return
-                continue
-            except Exception as e:  # keep the TUI alive on unexpected faults
-                self._queue.put(("error", str(e)))
-                return
-            if not slots:
-                continue
-            # Hand the batch over and wait until the main thread has advanced
-            # last_seq before re-listing, or we'd re-fetch the same posts.
-            self._drained.clear()
-            self._queue.put(("posts", slots))
-            self._drained.wait()
-
-    def _ensure_worker(self) -> None:  # pragma: no cover - curses I/O
-        if self._thread is None and not self._stop.is_set():
-            self._thread = threading.Thread(target=self._poll_worker, daemon=True)
-            self._thread.start()
-
-    def _handle_slot(self, post_id: str, rev: int = 1) -> bool:  # pragma: no cover - curses I/O
-        """Fetch/verify/write one slot. Caller wraps this in redirect_stderr
-        so narration stays off-screen.
-
-        False only on a transient fetch failure (NomnomTransportError): the
-        caller then leaves the cursor put so the post is re-listed. Anything
-        else — landed, own post, or a permanent rejection — is advance-safe."""
-        # Updates self.feed.members_cache in place (TUI intentionally doesn't
-        # persist per-slot; ReceiveScreen persists the cursor separately).
-        _refresh_roster(self.feed, self.relay, self.auth_key)
-        try:
-            res = _receive_one_post(
-                feed=self.feed,
-                relay=self.relay,
-                auth_key=self.auth_key,
-                feed_key=self.feed_key,
-                post_id=post_id,
-                rev=rev,
-            )
-        except (NomnomTransportError, NomnomAuthError, NomnomRateLimited) as e:
-            self.status = f"relay error: {e} (retrying)"
-            return False
-        except (NomnomError, OSError) as e:
-            self.status = f"dropped a post: {e}"
-            return True
-        if res is not None:
-            for fn, nbytes, out_path in res["files"]:
-                self.received.append(
-                    f"{fn} ({nbytes:,} bytes) from {res['sender']} -> {out_path}",
-                )
-                self.status = f"received {fn!r}"
-            if res["text"].strip():
-                first = res["text"].strip().splitlines()[0]
-                self.received.append(f"note from {res['sender']}: {first}")
-                self.status = f"note from {res['sender']}"
-        return True
-
-    def _persist_seq(self) -> None:  # pragma: no cover - curses I/O
-        _receive_persist_seq(self.feed, self.last_seq)
-
-    def on_idle(self, stdscr) -> ScreenAction:  # pragma: no cover - curses I/O
-        if self.feed is None:
-            return ScreenAction.CONTINUE
-        self._ensure_worker()
-        # Drain whatever the worker queued since the last tick.
-        items = []
-        while True:
-            try:
-                items.append(self._queue.get_nowait())
-            except queue.Empty:
-                break
-        if not items:
-            return ScreenAction.CONTINUE
-        # Redirect stderr: the feed helpers narrate to it, which would corrupt
-        # curses.
-        err_buf = io.StringIO()
-        with contextlib.redirect_stderr(err_buf):
-            for kind, payload in items:
-                if kind == "error":
-                    self.status = f"relay error: {payload}"
-                    continue
-                for seq, post_id, rev, fresh in _new_posts(
-                    payload, self.last_seq
-                ):  # kind == "posts"
-                    if fresh and post_id not in self.feed.seen_slots:
-                        if not self._handle_slot(post_id, rev):
-                            break  # leave the cursor put; the worker re-lists
-                    if fresh:
-                        _mark_seen(self.feed, post_id)
-                    self.last_seq = seq
-        self._persist_seq()
-        self._drained.set()
-        return ScreenAction.CONTINUE
-
-    def handle_key(self, ch: int, stdscr=None):
-        if ch in (ord("q"), 3, 27):
-            self._stop.set()  # wind the worker down (daemon; exits on next wake)
-            self._drained.set()  # unblock a worker parked on a handed-over batch
-            if stdscr is not None:
-                try:
-                    stdscr.timeout(-1)
-                except curses.error:
-                    pass
-            return ScreenAction.BACK
-        return ScreenAction.CONTINUE
 
 
 # ========== nomnom/bundler/gitcmds.py ==========
@@ -6677,78 +6336,6 @@ def cmd_item(
 # ========== nomnom/commands.py ==========
 # Channel command handlers: feed, post, relay, init, join, channel, reset, peers.
 
-def cmd_feed(args) -> int:
-    """Print the channel's feed, newest first, after syncing it."""
-    target = _resolve_target_feed()
-    if target is None:
-        return 1
-    db = _cache_open()
-    try:
-        posts, cursor = _cache_load(db, target.feed_id)
-        if not args.offline:
-            try:
-                _, complete = _feed_sync(target, db, posts, cursor)
-                if not complete:
-                    sys.stderr.write(
-                        "warning: some posts could not be downloaded; "
-                        "showing what this device has.\n",
-                    )
-            except (NomnomAuthError, NomnomRateLimited):
-                raise
-            except NomnomError as e:
-                sys.stderr.write(
-                    f"warning: {e}\nshowing the feed as last synced.\n",
-                )
-    finally:
-        db.close()
-    matching = _feed_filter(_feed_sorted(posts.values()), " ".join(args.query))
-    if not matching:
-        sys.stderr.write(
-            "no posts match.\n" if posts else "no posts yet. write one with `nomnom post`.\n",
-        )
-        return 0
-    limit = len(matching) if args.all else max(1, args.limit)
-    out: list[str] = []
-    for p in matching[:limit]:
-        out += _post_lines(p, target) + [""]
-    sys.stdout.write("\n".join(out))
-    if len(matching) > limit:
-        sys.stderr.write(
-            f"({len(matching) - limit} older not shown; -n N or --all for more)\n",
-        )
-    return 0
-
-
-def cmd_post(args) -> int:
-    """Publish a note, files, or both as one post."""
-    text = " ".join(args.text)
-    if text == "-" or (not text and not args.attach and not sys.stdin.isatty()):
-        text = sys.stdin.read()
-    text = text.strip()
-    files: list[tuple[str, bytes]] = []
-    for raw in args.attach or []:
-        p = Path(raw).expanduser()
-        if not p.is_file():
-            sys.stderr.write(f"error: not a file: {p}\n")
-            return 1
-        try:
-            files.append((p.name, p.read_bytes()))
-        except OSError as e:
-            sys.stderr.write(f"error: cannot read {p}: {e}\n")
-            return 1
-    if not text and not files:
-        sys.stderr.write(
-            "error: nothing to post. give some text, pipe it in, or attach a file with -a.\n",
-        )
-        return 1
-    target = _resolve_target_feed()
-    if target is None:
-        return 1
-    _slot, others = _feed_post(target, text, files)
-    sys.stderr.write(f"posted to your channel ({others} other device(s)).\n")
-    return 0
-
-
 # ---------- relay + peers subcommand handlers ----------
 
 
@@ -7255,6 +6842,350 @@ def _cmd_peers_fingerprint(args) -> int:
         return 1
     _pid, rec = matches[0]
     print(_ik_fingerprint(rec.get("sig_pub") or rec.get("ik_pub", "")))
+    return 0
+
+
+# ========== nomnom/feed_commands.py ==========
+# Feed commands: feed, post, edit, pin, unpin, delete, save, export.
+
+# How long `feed --watch` waits after the relay cannot be reached, doubling up
+# to the last value.
+_WATCH_BACKOFF = (5, 15, 60)
+
+
+def _require_channel() -> Feed:
+    feed = _the_channel()
+    if feed is None:
+        raise NomnomNotJoined(_no_channel_hint())
+    return feed
+
+
+class _Synced:
+    """The channel's posts as this device holds them, synced on request.
+
+    Opens the post cache, loads it, and (unless `offline`) brings it up to
+    date. A relay that cannot be reached is a warning, not an error: reading
+    works from the cache. Commands that change something pass `must_sync` so
+    they never act on a stale copy."""
+
+    def __init__(self, feed: Feed, *, offline: bool = False, must_sync: bool = False) -> None:
+        self.feed = feed
+        self.db = _cache_open()
+        try:
+            self.posts, self.cursor = _cache_load(self.db, feed.feed_id)
+            if not offline:
+                self.sync(must=must_sync)
+        except BaseException:
+            self.db.close()
+            raise
+
+    def sync(self, *, must: bool = False, wait_ms: int = 0) -> None:
+        try:
+            self.cursor, complete = _feed_sync(
+                self.feed, self.db, self.posts, self.cursor, wait_ms=wait_ms
+            )
+        except (NomnomAuthError, NomnomRateLimited):
+            raise
+        except NomnomError as e:
+            if must:
+                raise
+            sys.stderr.write(f"warning: {e}\nshowing the feed as last synced.\n")
+            return
+        if not complete:
+            sys.stderr.write(
+                "warning: some posts could not be downloaded; showing what this device has.\n"
+            )
+
+    def __enter__(self) -> _Synced:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.db.close()
+
+
+def _print_posts(posts: list[dict], feed: Feed) -> None:
+    out: list[str] = []
+    for p in posts:
+        out += _post_lines(p, feed) + [""]
+    sys.stdout.write("\n".join(out))
+    sys.stdout.flush()
+
+
+def _watch(state: _Synced, save_to: Path | None) -> int:
+    """Print posts as they arrive or change, until Ctrl-C."""
+    feed = state.feed
+    sys.stderr.write("watching your channel. ctrl-c to stop.\n")
+    failures = 0
+    while True:
+        before = {sid: (p["rev"], p["pinned"]) for sid, p in state.posts.items()}
+        try:
+            state.sync(must=True, wait_ms=_RELAY_DEFAULT_WAIT_MS)
+        except (NomnomAuthError, NomnomRateLimited):
+            raise
+        except NomnomError as e:
+            wait = _WATCH_BACKOFF[min(failures, len(_WATCH_BACKOFF) - 1)]
+            if failures == 0:
+                sys.stderr.write(f"warning: {e}\nstill watching; will keep retrying.\n")
+            failures += 1
+            time.sleep(wait)
+            continue
+        if failures:
+            sys.stderr.write("reconnected.\n")
+            failures = 0
+        for sid in before.keys() - state.posts.keys():
+            sys.stdout.write(f"{_short_id(sid)}  deleted\n\n")
+        changed = [
+            p for p in state.posts.values() if before.get(p["sid"]) != (p["rev"], p["pinned"])
+        ]
+        changed.sort(key=lambda p: p["seq"])
+        _print_posts(changed, feed)
+        if save_to is None:
+            continue
+        for p in changed:
+            if p["sid"] in before or p["smid"] == feed.member_id or not p["att"]:
+                continue
+            try:
+                for path in _feed_save_attachments(feed, p, save_to):
+                    sys.stderr.write(f"saved {path}\n")
+            except NomnomError as e:
+                sys.stderr.write(f"warning: could not save files of {_short_id(p['sid'])}: {e}\n")
+
+
+def cmd_feed(args) -> int:
+    """Print the channel's feed, newest first, after syncing it."""
+    feed = _require_channel()
+    save_to: Path | None = None
+    if args.save_to is not None:
+        if not args.watch:
+            raise NomnomError("--save-to goes with --watch. for one post, use `nomnom save ID`.")
+        save_to = Path(args.save_to).expanduser()
+        if not save_to.is_dir():
+            raise NomnomError(f"not a directory: {save_to}")
+    with _Synced(feed, offline=args.offline) as state:
+        matching = _feed_filter(_feed_sorted(state.posts.values()), " ".join(args.query))
+        limit = len(matching) if args.all else max(1, args.limit)
+        if args.json:
+            json.dump([_post_record(p, feed) for p in matching[:limit]], sys.stdout, indent=2)
+            sys.stdout.write("\n")
+            return 0
+        if matching:
+            _print_posts(matching[:limit], feed)
+            if len(matching) > limit:
+                sys.stderr.write(
+                    f"({len(matching) - limit} older not shown; -n N or --all for more)\n"
+                )
+        elif not args.watch:
+            sys.stderr.write(
+                "no posts match.\n"
+                if state.posts
+                else "no posts yet. write one with `nomnom post`.\n"
+            )
+        if args.watch:
+            return _watch(state, save_to)
+    return 0
+
+
+def cmd_post(args) -> int:
+    """Publish a note, files, or both as one post."""
+    text = " ".join(args.text)
+    if text == "-" or (not text and not args.attach and not sys.stdin.isatty()):
+        text = sys.stdin.read()
+    text = text.strip()
+    files: list[tuple[str, bytes]] = []
+    for raw in args.attach or []:
+        p = Path(raw).expanduser()
+        if not p.is_file():
+            raise NomnomError(f"not a file: {p}")
+        try:
+            files.append((p.name, p.read_bytes()))
+        except OSError as e:
+            raise NomnomError(f"cannot read {p}: {e}") from e
+    if not text and not files:
+        raise NomnomError("nothing to post. give some text, pipe it in, or attach a file with -a.")
+    feed = _require_channel()
+    post_id, others = _feed_post(feed, text, files)
+    sys.stderr.write(f"posted {_short_id(post_id)} to your channel ({others} other device(s)).\n")
+    return 0
+
+
+def _edit_in_editor(text: str) -> str | None:
+    """Open `text` in $VISUAL / $EDITOR and return the result, or None if the
+    editor failed or there is none to run."""
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR")
+    if not editor:
+        return None
+    fd, name = tempfile.mkstemp(prefix="nomnom-", suffix=".md")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        if subprocess.call([*shlex.split(editor), name]) != 0:
+            return None
+        return Path(name).read_text(encoding="utf-8")
+    finally:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
+
+
+def cmd_edit(args) -> int:
+    """Replace a post's text."""
+    feed = _require_channel()
+    with _Synced(feed, must_sync=True) as state:
+        post = _find_post(state.posts.values(), args.id)
+        text = " ".join(args.text)
+        if text == "-" or (not text and not sys.stdin.isatty()):
+            text = sys.stdin.read()
+        elif not text:
+            edited = _edit_in_editor(post["text"])
+            if edited is None:
+                raise NomnomError(
+                    "give the new text after the id, pipe it in, or set $EDITOR to edit it there."
+                )
+            text = edited
+        text = text.strip()
+        if text == post["text"]:
+            sys.stderr.write("no changes.\n")
+            return 0
+        _feed_edit(feed, post, text)
+        state.sync()
+    sys.stderr.write(f"edited {_short_id(post['sid'])}.\n")
+    return 0
+
+
+def _cmd_pin(args, pinned: bool) -> int:
+    feed = _require_channel()
+    with _Synced(feed, must_sync=True) as state:
+        post = _find_post(state.posts.values(), args.id)
+        word = "pinned" if pinned else "unpinned"
+        if bool(post["pinned"]) == pinned:
+            sys.stderr.write(f"{_short_id(post['sid'])} is already {word}.\n")
+            return 0
+        _feed_set_pinned(feed, post, pinned)
+        state.sync()
+    sys.stderr.write(f"{word} {_short_id(post['sid'])}.\n")
+    return 0
+
+
+def cmd_pin(args) -> int:
+    """Pin a post to the top of the feed, on every device."""
+    return _cmd_pin(args, True)
+
+
+def cmd_unpin(args) -> int:
+    return _cmd_pin(args, False)
+
+
+def cmd_delete(args) -> int:
+    """Delete a post, and its files, for every device."""
+    feed = _require_channel()
+    with _Synced(feed, must_sync=True) as state:
+        post = _find_post(state.posts.values(), args.id)
+        if not args.yes:
+            if not sys.stdin.isatty():
+                raise NomnomError("deleting is permanent. pass -y to confirm in a script.")
+            sys.stderr.write(f"{_post_summary(post)}\n")
+            try:
+                ans = input("delete this post for every device? [y/N]: ").strip().lower()
+            except EOFError:
+                ans = ""
+            if ans not in ("y", "yes"):
+                sys.stderr.write("kept.\n")
+                return 1
+        _feed_delete(feed, post)
+        state.sync()
+    sys.stderr.write(f"deleted {_short_id(post['sid'])}.\n")
+    return 0
+
+
+def cmd_save(args) -> int:
+    """Download a post's files."""
+    feed = _require_channel()
+    dest = Path(args.dir).expanduser()
+    if not dest.is_dir():
+        raise NomnomError(f"not a directory: {dest}")
+    with _Synced(feed) as state:
+        post = _find_post(state.posts.values(), args.id)
+    if not post["att"]:
+        raise NomnomError("that post has no files.")
+    for path in _feed_save_attachments(feed, post, dest):
+        sys.stdout.write(f"{path}\n")
+    return 0
+
+
+def _front_matter(record: dict, files: list[str]) -> str:
+    lines = [
+        "---",
+        f"id: {record['id']}",
+        f"author: {json.dumps(record['author'], ensure_ascii=False)}",
+        f"created: {record['created']}",
+    ]
+    if record["edited"]:
+        lines.append(f"edited: {record['edited']}")
+    if record["pinned"]:
+        lines.append("pinned: true")
+    if files:
+        lines.append("attachments:")
+        lines += [f"  - {json.dumps(f, ensure_ascii=False)}" for f in files]
+    lines.append("---")
+    return "\n".join(lines) + "\n"
+
+
+def cmd_export(args) -> int:
+    """Write every post and file, decrypted, into a folder.
+
+    One markdown file per post under `posts/`, named by date and id, and its
+    files under `attachments/<id>/`. Running it again into the same folder
+    updates changed posts and downloads only files that are missing."""
+    feed = _require_channel()
+    root = Path(args.dir).expanduser()
+    posts_dir = root / "posts"
+    posts_dir.mkdir(parents=True, exist_ok=True)
+    with _Synced(feed, offline=args.offline) as state:
+        posts = sorted(state.posts.values(), key=lambda p: (p["pa"], p["seq"]))
+    relay, auth_key, feed_key = _feed_ctx(feed)
+    files = missing = 0
+    for post in posts:
+        record = _post_record(post, feed)
+        short = _short_id(post["sid"])
+        listed: list[str] = []
+        for att in post["att"]:
+            rel = Path("attachments") / short / _safe_filename(att["fn"])
+            listed.append(rel.as_posix())
+            out = root / rel
+            if out.is_file() and out.stat().st_size == att["fs"]:
+                continue
+            data = None
+            if not args.offline:
+                try:
+                    data = _fetch_attachment(
+                        feed=feed,
+                        relay=relay,
+                        auth_key=auth_key,
+                        feed_key=feed_key,
+                        post_id=post["sid"],
+                        attachment=att,
+                    )
+                except (NomnomAuthError, NomnomRateLimited):
+                    raise
+                except NomnomError as e:
+                    sys.stderr.write(f"warning: {att['fn']!r} of {short}: {e}\n")
+            if data is None:
+                missing += 1
+                continue
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(data)
+            files += 1
+        name = f"{record['created'][:10]}-{short}.md"
+        (posts_dir / name).write_text(
+            _front_matter(record, listed) + "\n" + post["text"] + "\n", encoding="utf-8"
+        )
+    sys.stderr.write(f"exported {len(posts)} post(s) and downloaded {files} file(s) to {root}.\n")
+    if missing:
+        sys.stderr.write(
+            f"warning: {missing} file(s) could not be downloaded. run it again to retry.\n"
+        )
+        return 1
     return 0
 
 
@@ -8706,11 +8637,10 @@ def _drive_screens(stdscr, initial: Screen) -> None:  # pragma: no cover - curse
 # Verbs the file picker can't reach on its own (Bundle/Send are the picker's
 # `d` destinations; Commit/PR/Item are its `v` verb cycle). These live behind
 # the picker's `m` "more" overlay.
-_MORE_VERBS: tuple[str, ...] = ("Feed", "Receive", "Channel", "Rebuild", "Extensions")
+_MORE_VERBS: tuple[str, ...] = ("Feed", "Channel", "Rebuild", "Extensions")
 
 _MORE_DESCS: dict[str, str] = {
     "Feed": "Read and write your channel's notes and files",
-    "Receive": "Watch your channel for incoming files",
     "Channel": "Show the channel relay + devices; add this device",
     "Rebuild": "Reconstruct a file tree from a bundle .txt",
     "Extensions": "Edit the text/binary/name/secret lists",
@@ -8721,8 +8651,6 @@ def _open_more_verb(name: str) -> Screen:
     """Map a `_MORE_VERBS` label to the Screen to drive."""
     if name == "Feed":
         return FeedScreen()
-    if name == "Receive":
-        return ReceiveScreen()
     if name == "Channel":
         return ChannelScreen()
     if name == "Rebuild":
@@ -8859,11 +8787,11 @@ def _run_picker_loop(
             if choice is not None:
                 _drive_screens(stdscr, _open_more_verb(choice))
                 # Rescan so the picker reflects filesystem/exclude changes the
-                # excursion made: Receive/Rebuild write files into cwd;
+                # excursion made: Rebuild writes files into cwd;
                 # Extensions can add secret/binary patterns that must drop
                 # files from the next bundle. Keep the old nodes if the rescan
                 # comes back empty (would otherwise busy-loop on an empty list).
-                if choice in ("Receive", "Rebuild", "Extensions"):
+                if choice in ("Rebuild", "Extensions"):
                     fresh, files = _scan_to_nodes(root)
                     if files:
                         nodes = fresh
@@ -9044,47 +8972,15 @@ def _build_rebuild_parser() -> argparse.ArgumentParser:
     return sub
 
 
-def _build_send_parser() -> argparse.ArgumentParser:
-    sub = argparse.ArgumentParser(
-        prog="nomnom send",
-        description=(
-            "Send a file to every other device on your channel. The relay "
-            "sees only ciphertext; the sender's identity is signed per post."
-        ),
-    )
-    sub.add_argument("file", help="Path to the file to send.")
-    return sub
-
-
-def _build_receive_parser() -> argparse.ArgumentParser:
-    sub = argparse.ArgumentParser(
-        prog="nomnom receive",
-        description=(
-            "Watch your channel for new files and write each into the current "
-            "directory. Default: keep listening until Ctrl-C. Pass --once to "
-            "exit after the first received file."
-        ),
-    )
-    sub.add_argument(
-        "--once",
-        action="store_true",
-        help=(
-            "Exit after the first received file. Use for scripting; the "
-            "default is to keep listening for subsequent transfers."
-        ),
-    )
-    return sub
-
-
 def _build_feed_parser() -> argparse.ArgumentParser:
     sub = argparse.ArgumentParser(
         prog="nomnom feed",
         description=(
             "Print your channel's posts, newest first (pinned posts on top), "
-            "after syncing them from the relay. Posts are cached on this "
-            "device, so the feed still prints when the relay is unreachable. "
-            "For reading, writing, editing, pinning and deleting "
-            "interactively, open Feed from the TUI's `m` menu."
+            "after syncing them from the relay. Each post starts with a short "
+            "id; give it to edit, pin, unpin, delete or save. Posts are cached "
+            "on this device, so the feed still prints when the relay is "
+            "unreachable."
         ),
     )
     sub.add_argument(
@@ -9105,6 +9001,18 @@ def _build_feed_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not contact the relay; print the feed as last synced.",
     )
+    sub.add_argument("--json", action="store_true", help="Print the posts as a JSON array.")
+    sub.add_argument(
+        "-w",
+        "--watch",
+        action="store_true",
+        help="Stay running and print posts as they arrive or change. Ctrl-C to stop.",
+    )
+    sub.add_argument(
+        "--save-to",
+        metavar="DIR",
+        help="With --watch: save the files of posts arriving from other devices into DIR.",
+    )
     return sub
 
 
@@ -9123,7 +9031,64 @@ def _build_post_parser() -> argparse.ArgumentParser:
         "--attach",
         action="append",
         metavar="FILE",
-        help="Attach a file. Repeat for more (up to 32).",
+        help="Attach a file (100 MB at most). Repeat for more (up to 32).",
+    )
+    return sub
+
+
+_ID_HELP = "The post's id as `nomnom feed` prints it (the first 4 or more characters)."
+
+
+def _build_id_parser(verb: str, description: str) -> argparse.ArgumentParser:
+    sub = argparse.ArgumentParser(prog=f"nomnom {verb}", description=description)
+    sub.add_argument("id", metavar="ID", help=_ID_HELP)
+    return sub
+
+
+def _build_edit_parser() -> argparse.ArgumentParser:
+    sub = _build_id_parser(
+        "edit",
+        "Replace a post's text; its files stay. The new text comes from the "
+        "arguments, from stdin (when piped, or when the text is `-`), or from "
+        "$EDITOR when neither is given.",
+    )
+    sub.add_argument("text", nargs="*", help="The new text.")
+    return sub
+
+
+def _build_delete_parser() -> argparse.ArgumentParser:
+    sub = _build_id_parser(
+        "delete", "Delete a post and its files, for every device. This cannot be undone."
+    )
+    sub.add_argument("-y", "--yes", action="store_true", help="Do not ask first.")
+    return sub
+
+
+def _build_save_parser() -> argparse.ArgumentParser:
+    sub = _build_id_parser(
+        "save",
+        "Download a post's files into DIR. Existing files are never overwritten "
+        "(a numbered name is used). Prints each path written.",
+    )
+    sub.add_argument("dir", nargs="?", default=".", metavar="DIR", help="Default: here.")
+    return sub
+
+
+def _build_export_parser() -> argparse.ArgumentParser:
+    sub = argparse.ArgumentParser(
+        prog="nomnom export",
+        description=(
+            "Write every post and file, decrypted, into DIR: one markdown file "
+            "per post under posts/, files under attachments/. This is your "
+            "backup; the relay only holds ciphertext that needs the channel "
+            "password. Run it again into the same folder to update it."
+        ),
+    )
+    sub.add_argument("dir", metavar="DIR", help="Folder to write into (created if missing).")
+    sub.add_argument(
+        "--offline",
+        action="store_true",
+        help="Do not contact the relay: export the posts as last synced, without files.",
     )
     return sub
 
@@ -9328,22 +9293,17 @@ _DISPATCH = {
         _build_rebuild_parser,
         lambda a: cmd_rebuild(a.bundle, a.name),
     ),
-    "send": (
-        _build_send_parser,
-        lambda a: cmd_send(a.file),
+    "feed": (_build_feed_parser, cmd_feed),
+    "post": (_build_post_parser, cmd_post),
+    "edit": (_build_edit_parser, cmd_edit),
+    "pin": (
+        lambda: _build_id_parser("pin", "Pin a post to the top of the feed, on every device."),
+        cmd_pin,
     ),
-    "receive": (
-        _build_receive_parser,
-        lambda a: cmd_receive(once=a.once),
-    ),
-    "feed": (
-        _build_feed_parser,
-        cmd_feed,
-    ),
-    "post": (
-        _build_post_parser,
-        cmd_post,
-    ),
+    "unpin": (lambda: _build_id_parser("unpin", "Unpin a post."), cmd_unpin),
+    "delete": (_build_delete_parser, cmd_delete),
+    "save": (_build_save_parser, cmd_save),
+    "export": (_build_export_parser, cmd_export),
     "init": (
         _build_init_parser,
         cmd_init,
@@ -9383,7 +9343,9 @@ def _dispatch_subcommand(argv: list[str]) -> int:
         return handler(parser_factory().parse_args(argv[1:]))
     except NomnomError as e:
         print(f"error: {e}", file=sys.stderr)
-        return 1
+        return e.exit_code
+    except KeyboardInterrupt:
+        return 130
 
 
 _RETIRED_VERBS = {
@@ -9401,13 +9363,18 @@ _RETIRED_VERBS = {
         "`nomnom feeds` was retired. There's one channel now — use "
         "`nomnom channel` to show its secret and the devices on it."
     ),
-    "encrypt": (
-        "`nomnom encrypt` was renamed in v1.5 and removed. "
-        "Use `nomnom send` (send to your channel)."
+    "send": (
+        "`nomnom send` was folded into the feed. Use `nomnom post -a FILE` "
+        "(add a note if you like: `nomnom post -a FILE some words`)."
     ),
+    "receive": (
+        "`nomnom receive` was folded into the feed. Use `nomnom feed --watch "
+        "--save-to DIR` to save files as they arrive, or `nomnom save ID` for "
+        "one post's files."
+    ),
+    "encrypt": ("`nomnom encrypt` was renamed in v1.5 and removed. Use `nomnom post -a FILE`."),
     "decrypt": (
-        "`nomnom decrypt` was renamed in v1.5 and removed. "
-        "Use `nomnom receive` (watch your channel)."
+        "`nomnom decrypt` was renamed in v1.5 and removed. Use `nomnom feed --watch --save-to DIR`."
     ),
 }
 
@@ -9432,8 +9399,7 @@ def _maybe_print_v2_migration_notice() -> None:
     sys.stderr.write(
         f"nomnom: pair is retired. "
         f"{len(legacy)} legacy pin(s) preserved as identity records but no "
-        "longer transport. run `nomnom init` or `nomnom join` to "
-        "send/receive.\n",
+        "longer transport. run `nomnom init` or `nomnom join`.\n",
     )
 
 

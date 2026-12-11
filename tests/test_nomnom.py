@@ -4046,13 +4046,13 @@ class TestRetiredVerbs:
         monkeypatch.setattr(sys, "argv", ["nomnom", "encrypt"])
         rc = nomnom.main()
         assert rc == 2
-        assert "send" in capsys.readouterr().err.lower()
+        assert "post -a" in capsys.readouterr().err.lower()
 
     def test_decrypt_is_retired(self, monkeypatch, capsys):
         monkeypatch.setattr(sys, "argv", ["nomnom", "decrypt"])
         rc = nomnom.main()
         assert rc == 2
-        assert "receive" in capsys.readouterr().err.lower()
+        assert "feed --watch" in capsys.readouterr().err.lower()
 
     def test_pair_not_in_subcommands(self):
         assert "pair" not in nomnom.SUBCOMMANDS
@@ -6804,11 +6804,11 @@ class TestFeedViewHelpers:
             att=[{"bid": "b", "fn": "a.txt", "fs": 2048, "ch": "", "mime": ""}],
         )
         lines = nomnom._post_lines(post, feed, now=now)
-        assert lines[0] == "12-09 08:30  you  (edited)  [pinned]"
+        assert lines[0] == "s  12-09 08:30  you  (edited)  [pinned]"
         assert lines[1:3] == ["  line one", "  line two"]
         assert lines[3].startswith("  + a.txt (")
         other = nomnom._post_lines(_cached("s", pa=post["pa"]), feed, now=now)
-        assert other[0] == "12-09 08:30  bob"
+        assert other[0] == "s  12-09 08:30  bob"
 
     @pytest.mark.parametrize("text", ["é", "日本", "🙂", "a"])
     def test_utf8_key_assembles_characters_from_bytes(self, text):
@@ -6838,7 +6838,7 @@ class TestCmdFeedAndPost:
         f = tmp_path / "list.txt"
         f.write_bytes(b"milk")
         assert self._post(monkeypatch, "buy", "milk", "#errands", "-a", str(f)) == 0
-        assert "posted to your channel (1 other device(s))" in capsys.readouterr().err
+        assert "to your channel (1 other device(s))" in capsys.readouterr().err
         assert self._post(monkeypatch, stdin="from a pipe\nsecond line\n") == 0
         capsys.readouterr()
 
@@ -6890,12 +6890,214 @@ class TestCmdFeedAndPost:
 
     def test_both_need_a_channel(self, tmp_path, monkeypatch, capsys):
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-        assert self._feed() == 1
-        assert self._post(monkeypatch, "hi") == 1
-        assert capsys.readouterr().err.count("no channel yet") == 2
+        # 3 is the "not joined" exit code, so scripts can tell it apart.
+        assert self._feed() == 3
+        assert self._post(monkeypatch, "hi") == 3
+        assert nomnom._dispatch_subcommand(["export", str(tmp_path / "out")]) == 3
+        assert capsys.readouterr().err.count("no channel yet") == 3
 
     def test_are_subcommands(self):
         assert "feed" in nomnom.SUBCOMMANDS and "post" in nomnom.SUBCOMMANDS
+
+
+class TestFeedVerbs:
+    """edit / pin / unpin / delete / save / export / --json / --watch, driven
+    through the dispatcher against the mock relay."""
+
+    def run(self, *argv):
+        return nomnom._dispatch_subcommand(list(argv))
+
+    def posts(self, capsys):
+        capsys.readouterr()
+        assert self.run("feed", "--json") == 0
+        return json.loads(capsys.readouterr().out)
+
+    def short(self, feed, text, files=()):
+        post_id, _ = nomnom._feed_post(feed, text, list(files))
+        return nomnom._short_id(post_id)
+
+    def test_retired_send_and_receive_point_at_the_feed(self, monkeypatch, capsys):
+        for verb, want in (("send", "post -a"), ("receive", "feed --watch")):
+            monkeypatch.setattr(sys, "argv", ["nomnom", verb])
+            assert nomnom.main() == 2
+            assert want in capsys.readouterr().err
+        assert "send" not in nomnom.SUBCOMMANDS and "receive" not in nomnom.SUBCOMMANDS
+
+    def test_feed_prints_ids_and_json(self, feed_pair, capsys):
+        _, _, alice, _ = feed_pair
+        sid = self.short(alice, "hello there", [("a.txt", b"abc")])
+        assert self.run("feed") == 0
+        assert capsys.readouterr().out.startswith(f"{sid}  ")
+        (rec,) = self.posts(capsys)
+        assert rec["id"].lstrip("-").startswith(sid) and rec["mine"] is True
+        assert rec["text"] == "hello there" and rec["pinned"] is False and rec["edited"] is None
+        assert rec["attachments"] == [{"name": "a.txt", "size": 3, "type": "text/plain"}]
+        assert rec["created"][10] == "T"
+
+    def test_find_post_needs_one_unambiguous_match(self):
+        posts = [{"sid": "abcdef1"}, {"sid": "abcdzz2"}, {"sid": "-dash99"}]
+        assert nomnom._find_post(posts, "abcde")["sid"] == "abcdef1"
+        assert nomnom._find_post(posts, "dash")["sid"] == "-dash99"
+        assert nomnom._short_id("-dash99") == "dash99"
+        for ref, why in (("abc", "at least 4"), ("abcd", "2 posts"), ("zzzz", "no post")):
+            with pytest.raises(nomnom.NomnomError, match=why):
+                nomnom._find_post(posts, ref)
+
+    def test_edit_from_arguments_stdin_and_editor(self, feed_pair, monkeypatch, capsys, tmp_path):
+        _, _, alice, _ = feed_pair
+        sid = self.short(alice, "first", [("a.txt", b"abc")])
+        monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+        assert self.run("edit", sid, "second", "version") == 0
+        (rec,) = self.posts(capsys)
+        assert rec["text"] == "second version" and rec["edited"] and rec["attachments"]
+
+        monkeypatch.setattr(sys, "stdin", io.StringIO("third\nline\n"))
+        assert self.run("edit", sid, "-") == 0
+        assert self.posts(capsys)[0]["text"] == "third\nline"
+
+        # No text and a terminal: $EDITOR gets the current text to change.
+        script = tmp_path / "ed.sh"
+        script.write_text('#!/bin/sh\nprintf "from the editor" > "$1"\n')
+        script.chmod(0o755)
+        monkeypatch.setenv("EDITOR", str(script))
+        monkeypatch.delenv("VISUAL", raising=False)
+        tty = io.StringIO("")
+        tty.isatty = lambda: True
+        monkeypatch.setattr(sys, "stdin", tty)
+        assert self.run("edit", sid) == 0
+        assert self.posts(capsys)[0]["text"] == "from the editor"
+        assert self.run("edit", sid, "from the editor") == 0
+        assert "no changes" in capsys.readouterr().err
+
+    def test_pin_unpin_and_delete(self, feed_pair, monkeypatch, capsys):
+        _, _, alice, _ = feed_pair
+        keep = self.short(alice, "keep me")
+        gone = self.short(alice, "delete me")
+        assert self.run("pin", keep) == 0
+        assert self.run("pin", keep) == 0
+        assert "already pinned" in capsys.readouterr().err
+        assert [r["pinned"] for r in self.posts(capsys)] == [True, False]
+        assert self.run("unpin", keep) == 0
+        assert not any(r["pinned"] for r in self.posts(capsys))
+
+        # Deleting asks first; a script must say -y.
+        monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+        assert self.run("delete", gone) == 1
+        assert "pass -y" in capsys.readouterr().err
+        tty = io.StringIO("n\n")
+        tty.isatty = lambda: True
+        monkeypatch.setattr(sys, "stdin", tty)
+        assert self.run("delete", gone) == 1
+        assert len(self.posts(capsys)) == 2
+        assert self.run("delete", gone, "-y") == 0
+        assert [r["text"] for r in self.posts(capsys)] == ["keep me"]
+        assert self.run("delete", gone, "-y") == 1
+        assert "no post has an id" in capsys.readouterr().err
+
+    def test_changing_a_post_needs_the_relay(self, feed_pair, mock_relay, capsys):
+        _, _, alice, _ = feed_pair
+        sid = self.short(alice, "note")
+        assert self.run("feed") == 0
+        mock_relay.stop()
+        capsys.readouterr()
+        assert self.run("pin", sid) == nomnom.NomnomTransportError.exit_code
+        assert "could not reach the relay" in capsys.readouterr().err
+        # Reading still works from the cache, with a warning.
+        assert self.run("feed") == 0
+        got = capsys.readouterr()
+        assert "note" in got.out and "as last synced" in got.err
+
+    def test_save_writes_files_without_overwriting(self, feed_pair, capsys, tmp_path):
+        _, _, alice, _ = feed_pair
+        sid = self.short(alice, "", [("a.txt", b"abc"), ("b.bin", b"\x00\x01")])
+        bare = self.short(alice, "no files")
+        out = tmp_path / "dl"
+        out.mkdir()
+        assert self.run("save", sid, str(out)) == 0
+        assert capsys.readouterr().out.splitlines() == [str(out / "a.txt"), str(out / "b.bin")]
+        assert self.run("save", sid, str(out)) == 0
+        assert sorted(p.name for p in out.iterdir()) == ["a-1.txt", "a.txt", "b-1.bin", "b.bin"]
+        assert (out / "a-1.txt").read_bytes() == b"abc"
+        assert self.run("save", bare, str(out)) == 1
+        assert self.run("save", sid, str(tmp_path / "missing")) == 1
+
+    def test_export_writes_markdown_and_files_and_can_be_repeated(
+        self, feed_pair, capsys, tmp_path
+    ):
+        _, _, alice, _ = feed_pair
+        a = self.short(alice, "# Title\n\nbody text", [("pic.png", b"\x89PNG")])
+        b = self.short(alice, "plain note")
+        assert self.run("pin", b) == 0
+        out = tmp_path / "backup"
+        assert self.run("export", str(out)) == 0
+        assert "exported 2 post(s) and downloaded 1 file(s)" in capsys.readouterr().err
+        files = sorted(p.name for p in (out / "posts").iterdir())
+        assert len(files) == 2 and all(f.endswith(".md") for f in files)
+        doc = next(p for p in (out / "posts").iterdir() if a in p.name).read_text()
+        head, body = doc.split("---\n\n", 1)
+        assert head.startswith("---\nid: ") and 'author: "alice"' in head
+        assert f'  - "attachments/{a}/pic.png"' in head and "pinned" not in head
+        assert body == "# Title\n\nbody text\n"
+        assert (out / "attachments" / a / "pic.png").read_bytes() == b"\x89PNG"
+        pinned = next(p for p in (out / "posts").iterdir() if b in p.name).read_text()
+        assert "pinned: true" in pinned
+
+        # Again: nothing is downloaded twice, and an edit replaces the file.
+        assert self.run("edit", a, "changed") == 0
+        capsys.readouterr()
+        assert self.run("export", str(out)) == 0
+        assert "downloaded 0 file(s)" in capsys.readouterr().err
+        assert len(list((out / "posts").iterdir())) == 2
+        assert "changed" in next(p for p in (out / "posts").iterdir() if a in p.name).read_text()
+
+    def test_watch_prints_changes_saves_files_and_survives_a_blip(
+        self, feed_pair, monkeypatch, capsys, tmp_path
+    ):
+        cfg, key, alice, bob = feed_pair
+        # Let "bob" sign with this machine's identity so his posts verify.
+        ident = nomnom._load_identity()
+        nomnom._relay_put_member(
+            cfg,
+            bob.feed_id,
+            key,
+            bob.member_id,
+            {"member_id": bob.member_id, "identity_pubkey": ident["sig_pub"], "name": "bob"},
+        )
+        old = self.short(alice, "already here")
+        inbox = tmp_path / "inbox"
+        inbox.mkdir()
+        real_sync = nomnom._feed_sync
+        steps = []
+
+        def scripted(feed, db, posts, cursor, *, wait_ms=0):
+            steps.append(wait_ms)
+            if len(steps) == 2:  # first long-poll: a post from the other device
+                nomnom._feed_post(bob, "from bob", [("b.txt", b"bee")])
+            elif len(steps) == 3:
+                raise nomnom.NomnomTransportError("could not reach the relay: down")
+            elif len(steps) == 4:
+                nomnom._feed_delete(alice, _by(posts, old))
+            elif len(steps) == 5:
+                raise KeyboardInterrupt
+            return real_sync(feed, db, posts, cursor)
+
+        monkeypatch.setattr(nomnom, "_feed_sync", scripted)
+        monkeypatch.setattr(nomnom.time, "sleep", lambda _s: None)
+        assert self.run("feed", "--watch", "--save-to", str(inbox)) == 130
+        got = capsys.readouterr()
+        assert steps[0] == 0 and steps[1] == nomnom._RELAY_DEFAULT_WAIT_MS
+        assert "already here" in got.out and "from bob" in got.out
+        assert f"{old}  deleted" in got.out
+        assert "will keep retrying" in got.err and "reconnected" in got.err
+        assert (inbox / "b.txt").read_bytes() == b"bee"
+
+    def test_save_to_needs_watch(self, feed_pair, capsys, tmp_path):
+        assert self.run("feed", "--save-to", str(tmp_path)) == 1
+        assert "--save-to goes with --watch" in capsys.readouterr().err
+
+
+def _by(posts, short):
+    return next(p for p in posts.values() if nomnom._short_id(p["sid"]) == short)
 
 
 class TestFeedScreen:

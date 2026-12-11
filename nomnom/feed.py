@@ -144,10 +144,55 @@ def _post_summary(post: dict) -> str:
     return first
 
 
+_SHORT_ID_LEN = 6
+
+
+def _short_id(post_id: str) -> str:
+    """The few characters of a post's id that `nomnom feed` prints and the
+    edit / pin / delete / save commands accept. Leading dashes are dropped so
+    the id never looks like a command-line option."""
+    return post_id.lstrip("-")[:_SHORT_ID_LEN]
+
+
+def _find_post(posts, ref: str) -> dict:
+    """The one post whose id starts with `ref`. Raises NomnomError if there is
+    none, or more than one."""
+    ref = ref.strip().lstrip("-")
+    if len(ref) < 4:
+        raise NomnomError("give at least 4 characters of the post's id (see `nomnom feed`).")
+    hits = [p for p in posts if p["sid"].lstrip("-").startswith(ref)]
+    if not hits:
+        raise NomnomError(f"no post has an id starting with {ref!r}. run `nomnom feed` for ids.")
+    if len(hits) > 1:
+        raise NomnomError(f"{len(hits)} posts have ids starting with {ref!r}. give more of it.")
+    return hits[0]
+
+
+def _iso(ts: int) -> str:
+    """A timestamp as local ISO 8601 with its UTC offset."""
+    return datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+
+
+def _post_record(post: dict, feed: Feed) -> dict:
+    """A post as plain data, for `feed --json` and `export`."""
+    return {
+        "id": post["sid"],
+        "author": post["sender"],
+        "mine": post["smid"] == feed.member_id,
+        "created": _iso(post["pa"]),
+        "edited": _iso(post["ea"]) if post["ea"] else None,
+        "pinned": bool(post["pinned"]),
+        "text": post["text"],
+        "attachments": [
+            {"name": a["fn"], "size": a["fs"], "type": a.get("mime") or ""} for a in post["att"]
+        ],
+    }
+
+
 def _post_lines(post: dict, feed: Feed, *, now: float | None = None) -> list[str]:
     """A post printed in full, for `nomnom feed`."""
     who = "you" if post["smid"] == feed.member_id else post["sender"]
-    head = f"{_fmt_when(post['pa'], now)}  {who}"
+    head = f"{_short_id(post['sid'])}  {_fmt_when(post['pa'], now)}  {who}"
     if post["ea"]:
         head += "  (edited)"
     if post["pinned"]:

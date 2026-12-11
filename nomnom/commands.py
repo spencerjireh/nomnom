@@ -9,13 +9,9 @@ import shutil
 import sys
 import time
 from datetime import datetime
-from pathlib import Path
 
 from .cache import (
     _cache_drop,
-    _cache_load,
-    _cache_open,
-    _feed_sync,
 )
 from .crypto import (
     _DEFAULT_RELAY_URL,
@@ -23,19 +19,10 @@ from .crypto import (
     _relay_split_url,
 )
 from .errors import (
-    NomnomAuthError,
     NomnomError,
-    NomnomRateLimited,
-)
-from .feed import (
-    _feed_filter,
-    _feed_sorted,
-    _post_lines,
 )
 from .posting import (
-    _feed_post,
     _no_channel_hint,
-    _resolve_target_feed,
 )
 from .relay import (
     _format_join_token,
@@ -66,79 +53,6 @@ from .store import (
     _save_feeds_config,
     _set_peer_nickname,
 )
-
-
-def cmd_feed(args) -> int:
-    """Print the channel's feed, newest first, after syncing it."""
-    target = _resolve_target_feed()
-    if target is None:
-        return 1
-    db = _cache_open()
-    try:
-        posts, cursor = _cache_load(db, target.feed_id)
-        if not args.offline:
-            try:
-                _, complete = _feed_sync(target, db, posts, cursor)
-                if not complete:
-                    sys.stderr.write(
-                        "warning: some posts could not be downloaded; "
-                        "showing what this device has.\n",
-                    )
-            except (NomnomAuthError, NomnomRateLimited):
-                raise
-            except NomnomError as e:
-                sys.stderr.write(
-                    f"warning: {e}\nshowing the feed as last synced.\n",
-                )
-    finally:
-        db.close()
-    matching = _feed_filter(_feed_sorted(posts.values()), " ".join(args.query))
-    if not matching:
-        sys.stderr.write(
-            "no posts match.\n" if posts else "no posts yet. write one with `nomnom post`.\n",
-        )
-        return 0
-    limit = len(matching) if args.all else max(1, args.limit)
-    out: list[str] = []
-    for p in matching[:limit]:
-        out += _post_lines(p, target) + [""]
-    sys.stdout.write("\n".join(out))
-    if len(matching) > limit:
-        sys.stderr.write(
-            f"({len(matching) - limit} older not shown; -n N or --all for more)\n",
-        )
-    return 0
-
-
-def cmd_post(args) -> int:
-    """Publish a note, files, or both as one post."""
-    text = " ".join(args.text)
-    if text == "-" or (not text and not args.attach and not sys.stdin.isatty()):
-        text = sys.stdin.read()
-    text = text.strip()
-    files: list[tuple[str, bytes]] = []
-    for raw in args.attach or []:
-        p = Path(raw).expanduser()
-        if not p.is_file():
-            sys.stderr.write(f"error: not a file: {p}\n")
-            return 1
-        try:
-            files.append((p.name, p.read_bytes()))
-        except OSError as e:
-            sys.stderr.write(f"error: cannot read {p}: {e}\n")
-            return 1
-    if not text and not files:
-        sys.stderr.write(
-            "error: nothing to post. give some text, pipe it in, or attach a file with -a.\n",
-        )
-        return 1
-    target = _resolve_target_feed()
-    if target is None:
-        return 1
-    _slot, others = _feed_post(target, text, files)
-    sys.stderr.write(f"posted to your channel ({others} other device(s)).\n")
-    return 0
-
 
 # ---------- relay + peers subcommand handlers ----------
 

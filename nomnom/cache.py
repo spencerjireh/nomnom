@@ -258,18 +258,23 @@ def _sync_rows(
     return list(put.values()), sorted(remove), cursor, complete
 
 
-def _feed_sync(feed: Feed, db, posts: dict[str, dict], cursor: int) -> tuple[int, bool]:
+def _feed_sync(
+    feed: Feed, db, posts: dict[str, dict], cursor: int, *, wait_ms: int = 0
+) -> tuple[int, bool]:
     """Bring `posts` (and the cache behind it) up to date with the relay.
 
     Asks for changes after `cursor` until the relay has no more. Mutates
     `posts` in place. Returns (cursor, complete); see `_sync_rows` for what an
     incomplete sync means. Raises NomnomError if the relay cannot be reached.
+    With `wait_ms`, the first request waits that long for something to change
+    (for `feed --watch`).
     """
     relay, auth_key, feed_key = _feed_ctx(feed)
     if _refresh_roster(feed, relay, auth_key) is not None:
         _persist_members_cache(feed)
     while True:
-        rows = _relay_list_posts(relay, feed.feed_id, auth_key, since_seq=cursor)
+        rows = _relay_list_posts(relay, feed.feed_id, auth_key, since_seq=cursor, wait_ms=wait_ms)
+        wait_ms = 0
         if not rows:
             return cursor, True
         put, remove, new_cursor, complete = _sync_rows(
