@@ -35,7 +35,7 @@ def _hkdf(*, salt: bytes, ikm: bytes, info: bytes, length: int) -> bytes:
 # don't pull in libsodium/PyNaCl. This is the *reference* that generates the
 # interop test vectors the browser client (which uses the audited @noble/curves)
 # is checked against — so the cross-impl agreement tests, including the
-# adversarial verify vectors (tests/test_nomnom.py::TestEd25519AdversarialVectors
+# adversarial verify vectors (tests/test_crypto.py::TestEd25519AdversarialVectors
 # and nomnom-web's feeds.vectors.test.ts), are the safety net that this and the
 # audited library can't diverge unnoticed. `ed25519_verify` uses the strict
 # cofactorless equation [S]B == R + [k]A with canonical-S enforcement (s < L);
