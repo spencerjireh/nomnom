@@ -216,25 +216,6 @@ def _request_mac(key: bytes, method: str, path: str, ts: int, body: bytes | None
     return hmac.new(key, msg, hashlib.sha256).hexdigest()
 
 
-# A tag is `#` + a letter + letters/digits/`_`/`-`/`/`, not glued to the end of
-# a word, URL fragment or HTML entity. ASCII only and case-folded, so both
-# clients agree without sharing Unicode tables (the web client's copy of this
-# pattern is pinned by the fixtures).
-_POST_TAG_RE = re.compile(
-    r"(?<![A-Za-z0-9_#&/])#([A-Za-z][A-Za-z0-9_/-]{0,63})(?![A-Za-z0-9_/-]|[^\x00-\x7f])"
-)
-
-
-def _post_tags(text: str) -> list[str]:
-    """The tags in a post's text, lower-cased, in order of first appearance."""
-    out: list[str] = []
-    for m in _POST_TAG_RE.finditer(text):
-        tag = m.group(1).rstrip("-/").lower()
-        if tag and tag not in out:
-            out.append(tag)
-    return out
-
-
 def _check_attachment(att) -> dict:
     """Validate one attachment entry of a post header; return a clean copy.
 

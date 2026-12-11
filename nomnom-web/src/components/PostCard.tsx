@@ -1,6 +1,5 @@
 import { memo, useState } from "react";
 import { deletePost, editPost, pinPost } from "../state/actions";
-import { postTags } from "../crypto/feeds";
 import { timeLabel } from "../feedView";
 import { AttachmentView } from "./AttachmentView";
 import { MarkdownBody } from "./Viewer";
@@ -14,20 +13,18 @@ function isLong(text: string): boolean {
   return text.length > FOLD_CHARS || text.split("\n").length > FOLD_LINES;
 }
 
-/** One post: who and when, its text as markdown, its files, its tags, and what
+/** One post: who and when, its text as markdown, its files, and what
  * can be done to it. Any device on the channel can edit, pin or delete any
  * post; the name shown is the device that wrote the current version. */
 export const PostCard = memo(function PostCard({
   post,
   mine,
   now,
-  onTag,
 }: {
   post: FeedPost;
   mine: boolean;
   /** A coarse clock passed down so every card's "5 min ago" ticks together. */
   now: number;
-  onTag: (tag: string) => void;
 }) {
   const [mode, setMode] = useState<"view" | "edit" | "confirm-delete">("view");
   const [draft, setDraft] = useState("");
@@ -36,7 +33,6 @@ export const PostCard = memo(function PostCard({
   const [copied, setCopied] = useState(false);
   const [unfolded, setUnfolded] = useState(false);
 
-  const tags = postTags(post.text);
   const folded = isLong(post.text) && !unfolded;
 
   async function run(action: () => Promise<void>, then?: () => void) {
@@ -130,16 +126,6 @@ export const PostCard = memo(function PostCard({
         <div className="post-files">
           {post.att.map((a) => (
             <AttachmentView key={a.bid} post={post} att={a} />
-          ))}
-        </div>
-      )}
-
-      {tags.length > 0 && mode !== "edit" && (
-        <div className="post-tags">
-          {tags.map((t) => (
-            <button key={t} type="button" className="tag" onClick={() => onTag(t)}>
-              #{t}
-            </button>
           ))}
         </div>
       )}

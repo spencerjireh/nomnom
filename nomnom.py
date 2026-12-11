@@ -2256,25 +2256,6 @@ def _request_mac(key: bytes, method: str, path: str, ts: int, body: bytes | None
     return hmac.new(key, msg, hashlib.sha256).hexdigest()
 
 
-# A tag is `#` + a letter + letters/digits/`_`/`-`/`/`, not glued to the end of
-# a word, URL fragment or HTML entity. ASCII only and case-folded, so both
-# clients agree without sharing Unicode tables (the web client's copy of this
-# pattern is pinned by the fixtures).
-_POST_TAG_RE = re.compile(
-    r"(?<![A-Za-z0-9_#&/])#([A-Za-z][A-Za-z0-9_/-]{0,63})(?![A-Za-z0-9_/-]|[^\x00-\x7f])"
-)
-
-
-def _post_tags(text: str) -> list[str]:
-    """The tags in a post's text, lower-cased, in order of first appearance."""
-    out: list[str] = []
-    for m in _POST_TAG_RE.finditer(text):
-        tag = m.group(1).rstrip("-/").lower()
-        if tag and tag not in out:
-            out.append(tag)
-    return out
-
-
 def _check_attachment(att) -> dict:
     """Validate one attachment entry of a post header; return a clean copy.
 
@@ -4890,26 +4871,16 @@ def _feed_sorted(posts) -> list[dict]:
 
 
 def _feed_filter(posts: list[dict], query: str) -> list[dict]:
-    """Posts matching every word of `query` (case-insensitive).
-
-    A word starting with `#` must be one of the post's tags, or a parent of
-    one (`#work` matches `#work/urgent`). Any other word must appear in the
-    text, a file name or the author's name. Same rules as the web app."""
+    """Posts matching every word of `query` (case-insensitive): each word must
+    appear in the text, a file name or the author's name. Same rule as the
+    web app."""
     words = query.lower().split()
     if not words:
         return list(posts)
     out = []
     for p in posts:
-        tags = _post_tags(p["text"])
         hay = "\n".join([p["text"], p["sender"], *(a["fn"] for a in p["att"])]).lower()
-        for w in words:
-            if w.startswith("#") and len(w) > 1:
-                t = w[1:]
-                if not any(x == t or x.startswith(t + "/") for x in tags):
-                    break
-            elif w not in hay:
-                break
-        else:
+        if all(w in hay for w in words):
             out.append(p)
     return out
 
@@ -7308,7 +7279,7 @@ class FeedScreen(Screen):
         "n            new post        e         edit the post's text",
         "p            pin / unpin     d         delete (asks first)",
         "s            save the post's files into the current directory",
-        "/            search: words, and #tags",
+        "/            search the text, file names and authors",
         "writing:  enter = new line, ctrl-d = publish, esc = cancel",
         "          ctrl-t = attach a file (new posts)",
     ]
@@ -9119,11 +9090,7 @@ def _build_feed_parser() -> argparse.ArgumentParser:
     sub.add_argument(
         "query",
         nargs="*",
-        help=(
-            "Only posts matching every word. A word starting with # must be "
-            "one of the post's tags (quote it: '#work'); other words match "
-            "the text, file names and the author."
-        ),
+        help=("Only posts matching every word, looked for in the text, file names and the author."),
     )
     sub.add_argument(
         "-n",
@@ -9145,7 +9112,7 @@ def _build_post_parser() -> argparse.ArgumentParser:
     sub = argparse.ArgumentParser(
         prog="nomnom post",
         description=(
-            "Publish a post to your channel: a note (markdown, #tags), files, "
+            "Publish a post to your channel: a note (markdown), files, "
             "or both. Text comes from the arguments, or from stdin when there "
             "are none (or when the text is `-`)."
         ),

@@ -80,7 +80,7 @@ class FeedScreen(Screen):
         "n            new post        e         edit the post's text",
         "p            pin / unpin     d         delete (asks first)",
         "s            save the post's files into the current directory",
-        "/            search: words, and #tags",
+        "/            search the text, file names and authors",
         "writing:  enter = new line, ctrl-d = publish, esc = cancel",
         "          ctrl-t = attach a file (new posts)",
     ]

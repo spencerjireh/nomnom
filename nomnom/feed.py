@@ -11,7 +11,6 @@ from .bundler.scan import (
 )
 from .crypto import (
     _pick_decrypted_path,
-    _post_tags,
     feed_seal,
 )
 from .errors import (
@@ -108,26 +107,16 @@ def _feed_sorted(posts) -> list[dict]:
 
 
 def _feed_filter(posts: list[dict], query: str) -> list[dict]:
-    """Posts matching every word of `query` (case-insensitive).
-
-    A word starting with `#` must be one of the post's tags, or a parent of
-    one (`#work` matches `#work/urgent`). Any other word must appear in the
-    text, a file name or the author's name. Same rules as the web app."""
+    """Posts matching every word of `query` (case-insensitive): each word must
+    appear in the text, a file name or the author's name. Same rule as the
+    web app."""
     words = query.lower().split()
     if not words:
         return list(posts)
     out = []
     for p in posts:
-        tags = _post_tags(p["text"])
         hay = "\n".join([p["text"], p["sender"], *(a["fn"] for a in p["att"])]).lower()
-        for w in words:
-            if w.startswith("#") and len(w) > 1:
-                t = w[1:]
-                if not any(x == t or x.startswith(t + "/") for x in tags):
-                    break
-            elif w not in hay:
-                break
-        else:
+        if all(w in hay for w in words):
             out.append(p)
     return out
 

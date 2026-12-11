@@ -5769,11 +5769,6 @@ class TestSharedFixtures:
                 == v["dataHex"]
             )
 
-    def test_tags(self, vectors):
-        assert vectors["tags"]
-        for v in vectors["tags"]:
-            assert nomnom._post_tags(v["text"]) == v["tags"], v["text"]
-
     def test_channel_keys(self, vectors):
         v = vectors["channel"][0]
         fid, auth, key = nomnom._derive_channel(v["password"], v["relayUrl"])
@@ -7336,7 +7331,7 @@ class TestFeedViewHelpers:
             "old",
         ]
 
-    def test_filter_needs_every_word_and_understands_tags(self):
+    def test_filter_needs_every_word(self):
         p = _cached(
             "s",
             text="Dentist on Tuesday #health/teeth and #Todo",
@@ -7350,10 +7345,8 @@ class TestFeedViewHelpers:
         assert hit("") and hit("   ")
         assert hit("tuesday DENTIST") and not hit("dentist friday")
         assert hit("invoice") and hit("macmini")
-        assert hit("#todo") and hit("#health") and hit("#health/teeth")
-        assert not hit("#heal") and not hit("#work")
-        assert hit("#todo dentist") and not hit("#todo plumber")
-        assert hit("#")  # a lone # is just a character to look for
+        # `#` is an ordinary character: these are plain substring matches.
+        assert hit("#todo") and hit("#heal") and not hit("#work")
 
     def test_summary_is_the_first_line_or_the_file_names(self):
         att = [
@@ -7681,7 +7674,7 @@ class TestFeedScreen:
         assert screen.mode == "edit" and screen.buf == "v1 mine"
         assert "changed on another device" in screen.error
 
-    def test_search_and_tags(self, feed_pair):
+    def test_search(self, feed_pair):
         _, _, alice, _ = feed_pair
         for text in ("groceries #errands", "invoice due #work/billing", "call mum"):
             nomnom._feed_post(alice, text, [])

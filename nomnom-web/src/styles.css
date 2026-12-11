@@ -326,38 +326,6 @@ body {
   width: 100%;
 }
 
-.feed-tags,
-.post-tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.tag {
-  appearance: none;
-  font: inherit;
-  font-family: var(--mono);
-  font-size: 0.8rem;
-  cursor: pointer;
-  padding: 1px 7px;
-  border: 1px solid transparent;
-  background: rgba(201, 138, 18, 0.12);
-  color: var(--ink);
-}
-
-.tag:hover {
-  border-color: var(--mustard);
-}
-
-.tag.active {
-  background: var(--mustard);
-  color: #fff8ee;
-}
-
-.tag.active .dim {
-  color: inherit;
-}
-
 .feed-count {
   margin: 0;
 }

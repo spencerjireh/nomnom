@@ -270,7 +270,7 @@ test.describe("nomnom-web single-channel UI smoke (offline, secret-free)", () =>
     await expect(page.getByRole("article")).toHaveCount(3);
   });
 
-  test("search and tags narrow the cached feed", async ({ page }) => {
+  test("search narrows the cached feed", async ({ page }) => {
     await seed(page, { withPosts: true });
     await page.goto("/");
     await expect(page.getByRole("article")).toHaveCount(3);
@@ -285,15 +285,11 @@ test.describe("nomnom-web single-channel UI smoke (offline, secret-free)", () =>
     await page.getByRole("button", { name: "clear" }).click();
     await expect(page.getByRole("article")).toHaveCount(3);
 
-    // A tag in the filter bar toggles; a tag on a post selects it too.
-    const tags = page.getByLabel("tags");
-    await tags.getByRole("button", { name: /#home/ }).click();
+    // `#word` is plain text: it is searched like anything else, and no tag
+    // chips are drawn.
+    await search.fill("#errands");
     await expect(page.getByRole("article")).toHaveCount(1);
-    await expect(page.getByRole("article")).toContainText("guest wifi");
-    await tags.getByRole("button", { name: /#home/ }).click();
-    await expect(page.getByRole("article")).toHaveCount(3);
-    await page.getByRole("article").filter({ hasText: "oat milk" }).getByRole("button", { name: "#errands" }).click();
-    await expect(page.getByRole("article")).toHaveCount(1);
+    await expect(page.getByRole("button", { name: "#errands" })).toHaveCount(0);
   });
 
   test("editing offline fails with a message and leaves the post as it was", async ({ page }) => {

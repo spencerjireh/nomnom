@@ -25,7 +25,6 @@ import {
   feedUnpackHeader,
   blobSeal,
   blobOpen,
-  postTags,
   streamXorInPlace,
   hmacSha256,
   FEED_MAGIC,
@@ -315,14 +314,6 @@ describe("attachment blob (seal/open)", () => {
       feedOpen({ feedKey, feedId: v.feedId, blob: hexToBytes(v.blobs[1].blobHex) }),
     ).rejects.toThrow("bad magic");
   });
-});
-
-describe("tags", () => {
-  for (const t of v.tags) {
-    it(`matches the CLI on ${JSON.stringify(t.text.slice(0, 40))}`, () => {
-      expect(postTags(t.text)).toEqual(t.tags);
-    });
-  }
 });
 
 describe("request signing", () => {

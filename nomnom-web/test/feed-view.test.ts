@@ -1,4 +1,4 @@
-// The feed's pure rules: order, search, tags, day grouping, time labels, and
+// The feed's pure rules: order, search, day grouping, time labels, and
 // which attachments may be shown inline.
 
 import { describe, expect, it } from "vitest";
@@ -7,9 +7,8 @@ import {
   groupByDay,
   inlineImageType,
   looksViewable,
-  matchesFilter,
+  matchesQuery,
   sortPosts,
-  tagCounts,
   timeLabel,
   INLINE_IMAGE_MAX_BYTES,
 } from "../src/feedView";
@@ -35,51 +34,27 @@ describe("sortPosts", () => {
   });
 });
 
-describe("matchesFilter", () => {
+describe("matchesQuery", () => {
   const p = post("s", {
     text: "Dentist on Tuesday #health/teeth and #Todo",
     att: [att("Invoice-March.pdf")],
   });
 
   it("matches everything with no filter", () => {
-    expect(matchesFilter(p, { query: "", tag: "" })).toBe(true);
-    expect(matchesFilter(p, { query: "   ", tag: "" })).toBe(true);
+    expect(matchesQuery(p, "")).toBe(true);
+    expect(matchesQuery(p, "   ")).toBe(true);
   });
 
   it("needs every word, in any order, ignoring case; file and author names count", () => {
-    expect(matchesFilter(p, { query: "tuesday DENTIST", tag: "" })).toBe(true);
-    expect(matchesFilter(p, { query: "dentist friday", tag: "" })).toBe(false);
-    expect(matchesFilter(p, { query: "invoice", tag: "" })).toBe(true);
-    expect(matchesFilter(p, { query: "macmini", tag: "" })).toBe(true);
+    expect(matchesQuery(p, "tuesday DENTIST")).toBe(true);
+    expect(matchesQuery(p, "dentist friday")).toBe(false);
+    expect(matchesQuery(p, "invoice")).toBe(true);
+    expect(matchesQuery(p, "macmini")).toBe(true);
   });
 
-  it("a tag matches itself and anything nested under it, not a longer name", () => {
-    expect(matchesFilter(p, { query: "", tag: "todo" })).toBe(true);
-    expect(matchesFilter(p, { query: "", tag: "health" })).toBe(true);
-    expect(matchesFilter(p, { query: "", tag: "health/teeth" })).toBe(true);
-    expect(matchesFilter(p, { query: "", tag: "heal" })).toBe(false);
-    expect(matchesFilter(p, { query: "", tag: "work" })).toBe(false);
-  });
-
-  it("tag and text narrow together", () => {
-    expect(matchesFilter(p, { query: "dentist", tag: "todo" })).toBe(true);
-    expect(matchesFilter(p, { query: "plumber", tag: "todo" })).toBe(false);
-  });
-});
-
-describe("tagCounts", () => {
-  it("counts posts per tag, most used first, then by name", () => {
-    const counts = tagCounts([
-      post("1", { text: "#b #a" }),
-      post("2", { text: "#a again #a" }), // one post counts once
-      post("3", { text: "#c #A" }),
-      post("4", { text: "no tags" }),
-    ]);
-    expect(counts).toEqual([
-      { tag: "a", count: 3 },
-      { tag: "b", count: 1 },
-      { tag: "c", count: 1 },
-    ]);
+  it("# is an ordinary character", () => {
+    expect(matchesQuery(p, "#todo")).toBe(true);
+    expect(matchesQuery(p, "#work")).toBe(false);
   });
 });
 

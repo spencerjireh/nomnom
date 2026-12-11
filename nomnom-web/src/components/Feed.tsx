@@ -1,15 +1,14 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useStore } from "../state/store";
 import { dismissPending } from "../state/actions";
-import { groupByDay, matchesFilter, sortPosts, tagCounts } from "../feedView";
+import { groupByDay, matchesQuery, sortPosts } from "../feedView";
 import { fmtSize } from "../util/format";
 import { PostCard } from "./PostCard";
 import type { PendingPost } from "../types";
 
-// How many posts are rendered before "show older". Search and tag filters
+// How many posts are rendered before "show older". Searches
 // always look at every post, not just the ones on screen.
 const PAGE = 60;
-const TAGS_SHOWN = 14;
 
 /** A clock that ticks once a minute, for the relative times. */
 function useMinute(): number {
@@ -54,7 +53,7 @@ function PendingRow({ post }: { post: PendingPost }) {
   );
 }
 
-/** The channel's feed: a search box and tag filter, posts being published,
+/** The channel's feed: a search box, posts being published,
  * pinned posts, then everything else newest first, grouped by day. */
 export function Feed() {
   const postsById = useStore((s) => s.posts);
@@ -62,26 +61,23 @@ export function Feed() {
   const loaded = useStore((s) => s.postsLoaded);
   const memberId = useStore((s) => s.channel?.member_id);
   const [query, setQuery] = useState("");
-  const [tag, setTag] = useState("");
   const [shown, setShown] = useState(PAGE);
   const now = useMinute();
 
   const all = useMemo(() => sortPosts(Object.values(postsById)), [postsById]);
-  const tags = useMemo(() => tagCounts(all), [all]);
-  const filtering = query.trim() !== "" || tag !== "";
+  const filtering = query.trim() !== "";
   const matching = useMemo(
-    () => (filtering ? all.filter((p) => matchesFilter(p, { query, tag })) : all),
-    [all, filtering, query, tag],
+    () => (filtering ? all.filter((p) => matchesQuery(p, query)) : all),
+    [all, filtering, query],
   );
   const pinned = useMemo(() => matching.filter((p) => p.pinned), [matching]);
   const rest = useMemo(() => matching.filter((p) => !p.pinned), [matching]);
   const groups = useMemo(() => groupByDay(rest.slice(0, shown), now), [rest, shown, now]);
 
   // A new filter starts from the top again.
-  useEffect(() => setShown(PAGE), [query, tag]);
+  useEffect(() => setShown(PAGE), [query]);
 
   // Stable, so memoised cards do not re-render when the search box changes.
-  const pickTag = useCallback((t: string) => setTag((cur) => (cur === t ? "" : t)), []);
 
   return (
     <div className="feed">
@@ -95,36 +91,13 @@ export function Feed() {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
-          {tags.length > 0 && (
-            <div className="feed-tags" aria-label="tags">
-              {tags.slice(0, TAGS_SHOWN).map(({ tag: t, count }) => (
-                <button
-                  key={t}
-                  type="button"
-                  className={t === tag ? "tag active" : "tag"}
-                  aria-pressed={t === tag}
-                  onClick={() => pickTag(t)}
-                >
-                  #{t} <span className="dim">{count}</span>
-                </button>
-              ))}
-              {tag !== "" && !tags.slice(0, TAGS_SHOWN).some((t) => t.tag === tag) && (
-                <button type="button" className="tag active" aria-pressed onClick={() => setTag("")}>
-                  #{tag} ✕
-                </button>
-              )}
-            </div>
-          )}
           {filtering && (
             <p className="dim small feed-count">
               {matching.length} of {all.length} post{all.length === 1 ? "" : "s"}{" "}
               <button
                 type="button"
                 className="linklike"
-                onClick={() => {
-                  setQuery("");
-                  setTag("");
-                }}
+                onClick={() => setQuery("")}
               >
                 clear
               </button>
@@ -159,7 +132,7 @@ export function Feed() {
         <section className="feed-section" aria-label="pinned posts">
           <h3 className="feed-day">pinned</h3>
           {pinned.map((p) => (
-            <PostCard key={p.sid} post={p} mine={p.smid === memberId} now={now} onTag={pickTag} />
+            <PostCard key={p.sid} post={p} mine={p.smid === memberId} now={now} />
           ))}
         </section>
       )}
@@ -168,7 +141,7 @@ export function Feed() {
         <section key={g.label} className="feed-section" aria-label={`posts from ${g.label}`}>
           <h3 className="feed-day">{g.label}</h3>
           {g.posts.map((p) => (
-            <PostCard key={p.sid} post={p} mine={p.smid === memberId} now={now} onTag={pickTag} />
+            <PostCard key={p.sid} post={p} mine={p.smid === memberId} now={now} />
           ))}
         </section>
       ))}

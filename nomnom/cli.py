@@ -288,11 +288,7 @@ def _build_feed_parser() -> argparse.ArgumentParser:
     sub.add_argument(
         "query",
         nargs="*",
-        help=(
-            "Only posts matching every word. A word starting with # must be "
-            "one of the post's tags (quote it: '#work'); other words match "
-            "the text, file names and the author."
-        ),
+        help=("Only posts matching every word, looked for in the text, file names and the author."),
     )
     sub.add_argument(
         "-n",
@@ -314,7 +310,7 @@ def _build_post_parser() -> argparse.ArgumentParser:
     sub = argparse.ArgumentParser(
         prog="nomnom post",
         description=(
-            "Publish a post to your channel: a note (markdown, #tags), files, "
+            "Publish a post to your channel: a note (markdown), files, "
             "or both. Text comes from the arguments, or from stdin when there "
             "are none (or when the text is `-`)."
         ),

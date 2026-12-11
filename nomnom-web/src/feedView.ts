@@ -1,7 +1,6 @@
-// Pure helpers behind the feed view: ordering, search, tags, day grouping and
+// Pure helpers behind the feed view: ordering, search, day grouping and
 // time labels. No React, no store, so the rules are testable on their own.
 
-import { postTags } from "./crypto/feeds";
 import type { Attachment } from "./crypto/feeds";
 import type { FeedPost } from "./types";
 
@@ -11,33 +10,13 @@ export function sortPosts(posts: Iterable<FeedPost>): FeedPost[] {
   return [...posts].sort((a, b) => b.pa - a.pa || (a.sid < b.sid ? 1 : a.sid > b.sid ? -1 : 0));
 }
 
-export interface PostFilter {
-  /** Free text: every word must appear in the post's text, a file name or the
-   * author's name (case-insensitive). */
-  query: string;
-  /** A tag (without `#`), or "" for none. Matches the tag and anything nested
-   * under it: `work` matches `#work` and `#work/urgent`. */
-  tag: string;
-}
-
-export function matchesFilter(post: FeedPost, f: PostFilter): boolean {
-  if (f.tag) {
-    const tag = f.tag.toLowerCase();
-    if (!postTags(post.text).some((t) => t === tag || t.startsWith(`${tag}/`))) return false;
-  }
-  const words = f.query.toLowerCase().split(/\s+/).filter(Boolean);
+/** Whether a post matches a search: every word must appear in its text, a
+ * file name or the author's name (case-insensitive). Same rule as the CLI. */
+export function matchesQuery(post: FeedPost, query: string): boolean {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   if (words.length === 0) return true;
   const hay = [post.text, post.senderName, ...post.att.map((a) => a.fn)].join("\n").toLowerCase();
   return words.every((w) => hay.includes(w));
-}
-
-/** Every tag in use with how many posts carry it, most used first. */
-export function tagCounts(posts: Iterable<FeedPost>): { tag: string; count: number }[] {
-  const counts = new Map<string, number>();
-  for (const p of posts) for (const t of postTags(p.text)) counts.set(t, (counts.get(t) ?? 0) + 1);
-  return [...counts]
-    .map(([tag, count]) => ({ tag, count }))
-    .sort((a, b) => b.count - a.count || (a.tag < b.tag ? -1 : 1));
 }
 
 function startOfDay(ms: number): number {
