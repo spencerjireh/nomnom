@@ -26,7 +26,6 @@ import {
   POST_MAX_ATTACHMENTS,
   POST_MAX_MIME_BYTES,
   POST_MAX_NAME_BYTES,
-  POST_TAG_RE,
   POST_VERSION,
 } from "./constants";
 import { hkdf } from "./hkdf";
@@ -433,16 +432,6 @@ export async function feedOpen(p: FeedOpenParams): Promise<Post> {
     throw new Error("feed post text is not UTF-8");
   }
   return { sid, rev, smid, sik, pa, ea, text, att: atts };
-}
-
-/** The tags in a post's text, lower-cased, in order of first appearance. */
-export function postTags(text: string): string[] {
-  const out: string[] = [];
-  for (const m of text.matchAll(POST_TAG_RE)) {
-    const tag = m[1].replace(/[-/]+$/, "").toLowerCase();
-    if (tag && !out.includes(tag)) out.push(tag);
-  }
-  return out;
 }
 
 function randomBytes(n: number): Uint8Array {

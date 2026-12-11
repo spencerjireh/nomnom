@@ -68,7 +68,7 @@ export function Composer() {
       <textarea
         className="textbox composer-text"
         aria-label="new post"
-        placeholder="write a note… markdown works, #tags too"
+        placeholder="write a note… markdown works"
         value={text}
         disabled={sending}
         rows={3}

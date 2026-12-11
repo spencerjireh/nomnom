@@ -8,7 +8,7 @@
 import { verifyHmac } from "./auth";
 import { limiterPolicy, type Env } from "./env";
 import { parseFeedAuth, verifyFeedMac } from "./feed-auth";
-import { errorResponse, feedTag, log } from "./http";
+import { errorResponse, feedTag, jsonResponse, log } from "./http";
 import type { LimiterVerdict } from "./limiter";
 
 // Per-isolate caches. Both are optimisations only; correctness never depends
@@ -79,7 +79,9 @@ export function clientKey(req: Request): string {
 }
 
 function blockedResponse(verdict: LimiterVerdict): Response {
-  const res = errorResponse("rate-limited", 429);
+  // The wait is in the body as well as the header: a browser cannot read
+  // Retry-After across origins unless it is exposed, and a body always works.
+  const res = jsonResponse({ error: "rate-limited", retry_after: verdict.retryAfter }, 429);
   res.headers.set("Retry-After", String(verdict.retryAfter));
   return res;
 }

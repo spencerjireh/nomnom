@@ -277,68 +277,6 @@
       }
     }
   ],
-  "tags": [
-    {
-      "text": "",
-      "tags": []
-    },
-    {
-      "text": "no tags here",
-      "tags": []
-    },
-    {
-      "text": "#todo buy #Milk and #todo again",
-      "tags": [
-        "todo",
-        "milk"
-      ]
-    },
-    {
-      "text": "start #a/b-c_d, end#notatag mid #x.",
-      "tags": [
-        "a/b-c_d",
-        "x"
-      ]
-    },
-    {
-      "text": "issue #123 and colour #fff and #9lives",
-      "tags": [
-        "fff"
-      ]
-    },
-    {
-      "text": "url https://example.com/page#frag &#amp; ##double #ok",
-      "tags": [
-        "ok"
-      ]
-    },
-    {
-      "text": "(#paren) [#bracket] #trailing- #slash/ #-lead",
-      "tags": [
-        "paren",
-        "bracket",
-        "trailing",
-        "slash"
-      ]
-    },
-    {
-      "text": "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "tags": []
-    },
-    {
-      "text": "unicode #日本 #café #ok2",
-      "tags": [
-        "ok2"
-      ]
-    },
-    {
-      "text": "line one #one\nline two\t#two",
-      "tags": [
-        "one",
-        "two"
-      ]
-    }
-  ],
   "requests": [
     {
       "method": "GET",

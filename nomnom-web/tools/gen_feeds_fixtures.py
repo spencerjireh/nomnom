@@ -193,23 +193,6 @@ def main() -> int:
         )
         post_vectors.append({"name": name, "blobHex": sealed.hex(), "post": post})
 
-    # --- tags ---
-    tag_vectors = [
-        {"text": t, "tags": m._post_tags(t)}
-        for t in [
-            "",
-            "no tags here",
-            "#todo buy #Milk and #todo again",
-            "start #a/b-c_d, end#notatag mid #x.",
-            "issue #123 and colour #fff and #9lives",
-            "url https://example.com/page#frag &#amp; ##double #ok",
-            "(#paren) [#bracket] #trailing- #slash/ #-lead",
-            "#" + "a" * 70,
-            "unicode #日本 #café #ok2",
-            "line one #one\nline two\t#two",
-        ]
-    ]
-
     # --- request signing ---
     ts = 1_717_459_200
     request_vectors = []
@@ -250,7 +233,6 @@ def main() -> int:
         "verify": verify_vectors,
         "blobs": blob_vectors,
         "posts": post_vectors,
-        "tags": tag_vectors,
         "requests": request_vectors,
     }
 

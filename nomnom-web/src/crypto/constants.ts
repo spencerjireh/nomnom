@@ -24,11 +24,6 @@ export const POST_MAX_ATTACHMENTS = 32;
 export const POST_MAX_NAME_BYTES = 255;
 export const POST_MAX_MIME_BYTES = 127;
 export const POST_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
-// A tag is `#` + a letter + letters/digits/`_`/`-`/`/`, not glued to the end of
-// a word, URL fragment or HTML entity. ASCII only, so both clients agree
-// without sharing Unicode tables. (nomnom.py _POST_TAG_RE.)
-export const POST_TAG_RE =
-  /(?<![A-Za-z0-9_#&/])#([A-Za-z][A-Za-z0-9_/-]{0,63})(?![A-Za-z0-9_/-]|[^\x00-\x7f])/g;
 export const FEED_AUTH_PREFIX = "NMNM-FEEDKEY-SHA256 ";
 export const FEED_NICKNAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 

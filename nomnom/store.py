@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -10,11 +11,20 @@ import socket
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
+
 from .ed25519 import (
     ed25519_keypair,
+)
+from .errors import (
+    NomnomError,
 )
 from .tui.state import (
     _in_tui,
@@ -34,8 +44,79 @@ def _resolve_nomnom_dir() -> Path:
 def _nomnom_config_dir() -> Path:
     """The config dir, created on first use."""
     d = _resolve_nomnom_dir()
-    d.mkdir(parents=True, exist_ok=True)
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        # It holds the signing key and the channel keys: owner only, even if
+        # an older version or a loose umask created it wider.
+        if d.stat().st_mode & 0o077:
+            d.chmod(0o700)
+    except OSError:
+        pass
     return d
+
+
+def _warn(message: str) -> None:
+    """A warning on stderr, unless curses owns the terminal."""
+    if not _in_tui():
+        sys.stderr.write(f"warning: {message}\n")
+
+
+@contextlib.contextmanager
+def _config_lock() -> Iterator[None]:
+    """Hold the config dir's lock while reading, changing and writing a file
+    in it, so two nomnom processes (a `feed --watch` and a `post`, say) cannot
+    overwrite each other's change. A no-op where `fcntl` does not exist."""
+    if fcntl is None:
+        yield
+        return
+    with open(_nomnom_config_dir() / ".lock", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _load_json_file(path: Path) -> object | None:
+    """Parse a config file. A missing file is None. A file that is there but
+    is not JSON is moved aside (never deleted, never silently replaced) and
+    reported, then treated as missing."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        _warn(f"cannot read {path}: {e}")
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        aside = path.with_name(f"{path.name}.corrupt-{int(time.time())}")
+        try:
+            os.replace(path, aside)
+            _warn(f"{path.name} was not readable. kept it as {aside}.")
+        except OSError as e:
+            _warn(f"{path.name} is not readable ({e}).")
+        return None
+
+
+def _member_id_for(ident: dict) -> str:
+    """This device's id on a channel's roster. It comes from the device's
+    public key, so joining again (after a reset of the channel config, or
+    after the channel is re-created) replaces the device's card instead of
+    leaving a stale second one."""
+    return hashlib.sha256(bytes.fromhex(ident["sig_pub"])).hexdigest()[:32]
+
+
+def _set_device_name(name: str) -> dict:
+    """Store a new display name for this device and return the identity."""
+    name = " ".join(name.split())
+    if not name or len(name.encode("utf-8")) > 64:
+        raise NomnomError("a device name is 1 to 64 bytes.")
+    ident = _load_identity()
+    ident["name"] = name
+    _atomic_write_text(_nomnom_config_dir() / "identity.json", json.dumps(ident))
+    return ident
 
 
 def _load_identity() -> dict:
@@ -48,13 +129,8 @@ def _load_identity() -> dict:
         crypto came from this machine and not from another URL holder.
     """
     path = _nomnom_config_dir() / "identity.json"
-    ident: dict = {}
-    try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            ident = loaded
-    except (OSError, json.JSONDecodeError):
-        pass
+    loaded = _load_json_file(path)
+    ident: dict = loaded if isinstance(loaded, dict) else {}
     changed = False
     if not ident.get("device_id"):
         ident["device_id"] = secrets.token_hex(8)
@@ -315,16 +391,18 @@ def _pin_feed_member(card: dict) -> bool:
 # Version 3 replaced the URL-token credential (`feed_token`, `url`) with keys
 # derived from a channel password (`relay_url`, `auth_key`, `feed_key`). A v2
 # file is ignored the same way: its channel cannot be reached any more.
+#
+# Version 4 came with relay protocol 3, which does not carry channels over. A
+# v3 file is ignored so every device joins the re-created channel afresh and
+# its card is on the new roster. The sync cursor moved to the post cache
+# (`cache.db`), which is the only place it lives now.
 
-_FEEDS_CONFIG_SCHEMA = 3
+_FEEDS_CONFIG_SCHEMA = 4
 
 # nomnom has exactly one "channel": a single feed shared across all of a user's
 # own devices. It's stored as the lone entry in feeds.json under this fixed
 # name. The relay keeps it, and every post in it, until they are deleted.
 _CHANNEL_NAME = "channel"
-
-
-_SEEN_SLOTS_MAX = 2000
 
 
 @dataclass
@@ -346,12 +424,7 @@ class Feed:
     joined_at: int
     member_id: str
     members_cache: list[dict] = field(default_factory=list)
-    last_seq: int = 0
     allow_private: bool = False
-    # Slot ids `receive` has already handled (newest last, bounded). The relay
-    # re-lists a post whenever it is edited or pinned; this is what stops its
-    # files being saved a second time.
-    seen_slots: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -370,11 +443,7 @@ class Feed:
                 joined_at=int(d["joined_at"]),
                 member_id=str(d["member_id"]),
                 members_cache=list(d.get("members_cache", [])),
-                last_seq=int(d.get("last_seq", 0)),
                 allow_private=d.get("allow_private") is True,
-                seen_slots=[x for x in d.get("seen_slots", []) if isinstance(x, str)][
-                    -_SEEN_SLOTS_MAX:
-                ],
             )
             for key in (feed.auth_key, feed.feed_key):
                 if len(bytes.fromhex(key)) != 32:
@@ -407,10 +476,7 @@ def _empty_feeds_config() -> dict:
 def _load_feeds_config() -> dict:
     """Return the current feeds config; empty config on missing/malformed file."""
     path = _feeds_config_path()
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return _empty_feeds_config()
+    data = _load_json_file(path)
     if not isinstance(data, dict):
         return _empty_feeds_config()
     if data.get("version") != _FEEDS_CONFIG_SCHEMA:
@@ -472,9 +538,9 @@ def _add_or_replace_feed(config: dict, feed: Feed) -> dict:
 
 def _persist_members_cache(feed: Feed) -> None:
     """Write feed.members_cache through to the stored copy in feeds.json."""
-    cfg = _load_feeds_config()
-    existing = _find_feed(cfg, feed.name)
-    if existing is not None:
-        existing.members_cache = feed.members_cache
-        existing.seen_slots = feed.seen_slots
-        _save_feeds_config(cfg)
+    with _config_lock():
+        cfg = _load_feeds_config()
+        existing = _find_feed(cfg, feed.name)
+        if existing is not None:
+            existing.members_cache = feed.members_cache
+            _save_feeds_config(cfg)

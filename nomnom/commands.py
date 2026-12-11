@@ -9,13 +9,9 @@ import shutil
 import sys
 import time
 from datetime import datetime
-from pathlib import Path
 
 from .cache import (
     _cache_drop,
-    _cache_load,
-    _cache_open,
-    _feed_sync,
 )
 from .crypto import (
     _DEFAULT_RELAY_URL,
@@ -23,25 +19,18 @@ from .crypto import (
     _relay_split_url,
 )
 from .errors import (
-    NomnomAuthError,
     NomnomError,
-    NomnomRateLimited,
-)
-from .feed import (
-    _feed_filter,
-    _feed_sorted,
-    _post_lines,
+    NomnomNotJoined,
 )
 from .posting import (
-    _feed_post,
     _no_channel_hint,
-    _resolve_target_feed,
 )
 from .relay import (
     _format_join_token,
     _load_relay_config,
     _relay_clear_config,
     _relay_config_path,
+    _relay_delete_member,
     _relay_get_feed_meta,
     _relay_list_members,
     _relay_mint_feed,
@@ -53,92 +42,22 @@ from .relay import (
 from .store import (
     _CHANNEL_NAME,
     Feed,
+    _config_lock,
     _feed_ctx,
     _forget_peer,
     _ik_fingerprint,
     _load_feeds_config,
     _load_identity,
     _load_known_peers,
+    _member_id_for,
     _persist_members_cache,
     _pin_feed_member,
     _resolve_nomnom_dir,
     _resolve_peer,
     _save_feeds_config,
+    _set_device_name,
     _set_peer_nickname,
 )
-
-
-def cmd_feed(args) -> int:
-    """Print the channel's feed, newest first, after syncing it."""
-    target = _resolve_target_feed()
-    if target is None:
-        return 1
-    db = _cache_open()
-    try:
-        posts, cursor = _cache_load(db, target.feed_id)
-        if not args.offline:
-            try:
-                _, complete = _feed_sync(target, db, posts, cursor)
-                if not complete:
-                    sys.stderr.write(
-                        "warning: some posts could not be downloaded; "
-                        "showing what this device has.\n",
-                    )
-            except (NomnomAuthError, NomnomRateLimited):
-                raise
-            except NomnomError as e:
-                sys.stderr.write(
-                    f"warning: {e}\nshowing the feed as last synced.\n",
-                )
-    finally:
-        db.close()
-    matching = _feed_filter(_feed_sorted(posts.values()), " ".join(args.query))
-    if not matching:
-        sys.stderr.write(
-            "no posts match.\n" if posts else "no posts yet. write one with `nomnom post`.\n",
-        )
-        return 0
-    limit = len(matching) if args.all else max(1, args.limit)
-    out: list[str] = []
-    for p in matching[:limit]:
-        out += _post_lines(p, target) + [""]
-    sys.stdout.write("\n".join(out))
-    if len(matching) > limit:
-        sys.stderr.write(
-            f"({len(matching) - limit} older not shown; -n N or --all for more)\n",
-        )
-    return 0
-
-
-def cmd_post(args) -> int:
-    """Publish a note, files, or both as one post."""
-    text = " ".join(args.text)
-    if text == "-" or (not text and not args.attach and not sys.stdin.isatty()):
-        text = sys.stdin.read()
-    text = text.strip()
-    files: list[tuple[str, bytes]] = []
-    for raw in args.attach or []:
-        p = Path(raw).expanduser()
-        if not p.is_file():
-            sys.stderr.write(f"error: not a file: {p}\n")
-            return 1
-        try:
-            files.append((p.name, p.read_bytes()))
-        except OSError as e:
-            sys.stderr.write(f"error: cannot read {p}: {e}\n")
-            return 1
-    if not text and not files:
-        sys.stderr.write(
-            "error: nothing to post. give some text, pipe it in, or attach a file with -a.\n",
-        )
-        return 1
-    target = _resolve_target_feed()
-    if target is None:
-        return 1
-    _slot, others = _feed_post(target, text, files)
-    sys.stderr.write(f"posted to your channel ({others} other device(s)).\n")
-    return 0
-
 
 # ---------- relay + peers subcommand handlers ----------
 
@@ -287,12 +206,13 @@ def _store_channel(
         members_cache=members,
         allow_private=bool(relay.get("allow_private")),
     )
-    cfg = _load_feeds_config()
-    if any(f.feed_id != feed_id for f in cfg.get("feeds") or []):
-        _cache_drop()  # the cached posts belong to the channel being replaced
-    cfg["feeds"] = [feed]
-    cfg["default"] = _CHANNEL_NAME
-    _save_feeds_config(cfg)
+    with _config_lock():
+        cfg = _load_feeds_config()
+        if any(f.feed_id != feed_id for f in cfg.get("feeds") or []):
+            _cache_drop()  # the cached posts belong to the channel being replaced
+        cfg["feeds"] = [feed]
+        cfg["default"] = _CHANNEL_NAME
+        _save_feeds_config(cfg)
     return feed
 
 
@@ -339,7 +259,7 @@ def cmd_init(args) -> int:
     feed_id, auth_key, feed_key = _derive_channel(password, relay["url"])
 
     ident = _load_identity()
-    member_id = secrets.token_hex(16)
+    member_id = _member_id_for(ident)
     card = {
         "member_id": member_id,
         "identity_pubkey": ident["sig_pub"],
@@ -384,15 +304,136 @@ def _refresh_channel_roster(feed: Feed) -> list[dict]:
     return members
 
 
-def cmd_channel(_args) -> int:
-    """Show where your channel lives and which devices are on it.
+def _forget_channel() -> None:
+    """Drop the channel and its cached posts from this device."""
+    with _config_lock():
+        cfg = _load_feeds_config()
+        cfg["feeds"] = []
+        cfg["default"] = None
+        _save_feeds_config(cfg)
+    _cache_drop()
+
+
+def _leave_channel(feed: Feed) -> None:
+    """Take this device off the channel's roster, then forget the channel.
+
+    The roster entry goes first: if the relay cannot be reached the device
+    stays joined, instead of leaving a card nobody can remove from here.
+    Shared by `nomnom channel leave` and the TUI."""
+    relay, auth_key, _ = _feed_ctx(feed)
+    _relay_delete_member(relay, feed.feed_id, auth_key, feed.member_id, strict=True)
+    _forget_channel()
+
+
+def _rename_device(feed: Feed | None, name: str) -> str:
+    """Rename this device, here and on the channel's roster. Returns the name."""
+    ident = _set_device_name(name)
+    if feed is not None:
+        relay, auth_key, _ = _feed_ctx(feed)
+        card = {
+            "member_id": feed.member_id,
+            "identity_pubkey": ident["sig_pub"],
+            "name": ident["name"],
+        }
+        _relay_put_member(relay, feed.feed_id, auth_key, feed.member_id, card)
+        _refresh_channel_roster(feed)
+    return ident["name"]
+
+
+def _find_device(members: list[dict], ref: str) -> dict:
+    """The one roster entry `ref` names: an exact name, or the start of a
+    fingerprint as `nomnom channel` prints it."""
+    want = ref.strip().lower()
+    by_name = [m for m in members if str(m.get("name", "")).lower() == want]
+    by_fp = [
+        m
+        for m in members
+        if want.replace(":", "")
+        and _ik_fingerprint(m.get("identity_pubkey", ""))
+        .replace(":", "")
+        .startswith(want.replace(":", ""))
+    ]
+    hits = by_name or by_fp
+    if not hits:
+        raise NomnomError(f"no device named {ref!r}. run `nomnom channel` to list them.")
+    if len(hits) > 1:
+        raise NomnomError(
+            f"{len(hits)} devices match {ref!r}. give the start of the fingerprint instead."
+        )
+    return hits[0]
+
+
+def _remove_device(feed: Feed, member: dict) -> None:
+    relay, auth_key, _ = _feed_ctx(feed)
+    _relay_delete_member(relay, feed.feed_id, auth_key, str(member["member_id"]), strict=True)
+
+
+def _confirm(question: str, *, yes: bool) -> bool:
+    if yes:
+        return True
+    if not sys.stdin.isatty():
+        raise NomnomError("pass -y to confirm in a script.")
+    try:
+        return input(f"{question} [y/N]: ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def _print_devices(feed: Feed, members: list[dict]) -> None:
+    sys.stderr.write(f"\ndevices ({len(members)}):\n")
+    for m in members:
+        marker = " *" if m.get("member_id") == feed.member_id else "  "
+        fp = (
+            _ik_fingerprint(m.get("identity_pubkey", ""))
+            if m.get("identity_pubkey")
+            else "(no key)"
+        )
+        sys.stderr.write(f"{marker} {m.get('name', '?'):<28} {fp}\n")
+
+
+def cmd_channel(args) -> int:
+    """Show the channel and its devices, or rename / remove / leave.
 
     There is no secret to print: the channel is its password, which is not
     stored. To add a device, run `nomnom join` there and type the password."""
+    action = getattr(args, "action", None)
+    value = getattr(args, "value", None)
+    yes = bool(getattr(args, "yes", False))
     feed = _the_channel()
+    if action == "rename":
+        if not value:
+            raise NomnomError("usage: nomnom channel rename NAME")
+        name = _rename_device(feed, value)
+        sys.stderr.write(f"this device is now {name!r}.\n")
+        return 0
     if feed is None:
-        sys.stderr.write(f"error: {_no_channel_hint()}\n")
-        return 1
+        raise NomnomNotJoined(_no_channel_hint())
+    if action == "leave":
+        if not _confirm(
+            "take this device off the channel? its posts stay; rejoin with the password.",
+            yes=yes,
+        ):
+            sys.stderr.write("still joined.\n")
+            return 1
+        _leave_channel(feed)
+        sys.stderr.write("left the channel.\n")
+        return 0
+    if action == "remove":
+        if not value:
+            raise NomnomError("usage: nomnom channel remove DEVICE")
+        member = _find_device(_refresh_channel_roster(feed), value)
+        if member.get("member_id") == feed.member_id:
+            raise NomnomError("that is this device. use `nomnom channel leave`.")
+        if not _confirm(
+            f"remove {member.get('name', '?')!r} from the device list? "
+            "it can rejoin while it knows the password.",
+            yes=yes,
+        ):
+            sys.stderr.write("kept.\n")
+            return 1
+        _remove_device(feed, member)
+        sys.stderr.write(f"removed {member.get('name', '?')!r}.\n")
+        return 0
     print(f"relay: {feed.relay_url}")
     sys.stderr.write(
         f"to add a device, run {_join_hint(feed.relay_url)} on it and enter "
@@ -403,15 +444,7 @@ def cmd_channel(_args) -> int:
     except NomnomError as e:
         sys.stderr.write(f"\nwarning: could not fetch devices: {e}\n")
         return 0
-    sys.stderr.write(f"\ndevices ({len(members)}):\n")
-    for m in members:
-        marker = " *" if m.get("member_id") == feed.member_id else "  "
-        fp = (
-            _ik_fingerprint(m.get("identity_pubkey", ""))
-            if m.get("identity_pubkey")
-            else "(no key)"
-        )
-        sys.stderr.write(f"{marker} {m.get('name', '?'):<28} {fp}\n")
+    _print_devices(feed, members)
     return 0
 
 
@@ -434,7 +467,7 @@ def _join_channel(
     # Probe before publishing a member card: a wrong password stops here.
     _relay_get_feed_meta(relay, feed_id, auth_key)
     ident = _load_identity()
-    member_id = secrets.token_hex(16)
+    member_id = _member_id_for(ident)
     card = {
         "member_id": member_id,
         "identity_pubkey": ident["sig_pub"],
@@ -551,8 +584,9 @@ def cmd_reset(_args) -> int:
         f"about to delete {target} and {len(entries)} entries "
         f"({', '.join(entries)}).\n"
         f"this wipes identity, pinned identities, the channel, its cached "
-        f"posts, and relay config. your channel itself is untouched: rejoin it with "
-        f"`nomnom join` and its password.\n",
+        f"posts, and relay config, and takes this device off the channel's list. "
+        f"the channel and its posts are untouched: rejoin with `nomnom join` and "
+        f"the password.\n",
     )
     try:
         ans = input("proceed? [y/N]: ").strip().lower()
@@ -561,6 +595,15 @@ def cmd_reset(_args) -> int:
     if ans not in ("y", "yes"):
         sys.stderr.write("aborted.\n")
         return 1
+    feed = _the_channel()
+    if feed is not None:
+        try:
+            _leave_channel(feed)
+        except NomnomError as e:
+            sys.stderr.write(
+                f"warning: could not take this device off the channel's list ({e}). "
+                "remove it from another device with `nomnom channel remove`.\n"
+            )
     try:
         shutil.rmtree(target)
     except OSError as e:

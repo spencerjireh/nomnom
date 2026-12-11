@@ -56,11 +56,9 @@ from .cache import (
 )
 from .commands import (
     cmd_channel,
-    cmd_feed,
     cmd_init,
     cmd_join,
     cmd_peers,
-    cmd_post,
     cmd_relay,
     cmd_reset,
 )
@@ -70,9 +68,15 @@ from .crypto import (
 from .errors import (
     NomnomError,
 )
-from .posting import (
-    cmd_receive,
-    cmd_send,
+from .feed_commands import (
+    cmd_delete,
+    cmd_edit,
+    cmd_export,
+    cmd_feed,
+    cmd_pin,
+    cmd_post,
+    cmd_save,
+    cmd_unpin,
 )
 from .store import (
     _load_feeds_config,
@@ -83,6 +87,9 @@ from .tui.app import (
     _scan_to_nodes,
 )
 from .tui.state import _set_tui_active
+from .version import (
+    __version__,
+)
 
 # ---------- main ----------
 
@@ -242,57 +249,21 @@ def _build_rebuild_parser() -> argparse.ArgumentParser:
     return sub
 
 
-def _build_send_parser() -> argparse.ArgumentParser:
-    sub = argparse.ArgumentParser(
-        prog="nomnom send",
-        description=(
-            "Send a file to every other device on your channel. The relay "
-            "sees only ciphertext; the sender's identity is signed per post."
-        ),
-    )
-    sub.add_argument("file", help="Path to the file to send.")
-    return sub
-
-
-def _build_receive_parser() -> argparse.ArgumentParser:
-    sub = argparse.ArgumentParser(
-        prog="nomnom receive",
-        description=(
-            "Watch your channel for new files and write each into the current "
-            "directory. Default: keep listening until Ctrl-C. Pass --once to "
-            "exit after the first received file."
-        ),
-    )
-    sub.add_argument(
-        "--once",
-        action="store_true",
-        help=(
-            "Exit after the first received file. Use for scripting; the "
-            "default is to keep listening for subsequent transfers."
-        ),
-    )
-    return sub
-
-
 def _build_feed_parser() -> argparse.ArgumentParser:
     sub = argparse.ArgumentParser(
         prog="nomnom feed",
         description=(
             "Print your channel's posts, newest first (pinned posts on top), "
-            "after syncing them from the relay. Posts are cached on this "
-            "device, so the feed still prints when the relay is unreachable. "
-            "For reading, writing, editing, pinning and deleting "
-            "interactively, open Feed from the TUI's `m` menu."
+            "after syncing them from the relay. Each post starts with a short "
+            "id; give it to edit, pin, unpin, delete or save. Posts are cached "
+            "on this device, so the feed still prints when the relay is "
+            "unreachable."
         ),
     )
     sub.add_argument(
         "query",
         nargs="*",
-        help=(
-            "Only posts matching every word. A word starting with # must be "
-            "one of the post's tags (quote it: '#work'); other words match "
-            "the text, file names and the author."
-        ),
+        help=("Only posts matching every word, looked for in the text, file names and the author."),
     )
     sub.add_argument(
         "-n",
@@ -307,6 +278,18 @@ def _build_feed_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not contact the relay; print the feed as last synced.",
     )
+    sub.add_argument("--json", action="store_true", help="Print the posts as a JSON array.")
+    sub.add_argument(
+        "-w",
+        "--watch",
+        action="store_true",
+        help="Stay running and print posts as they arrive or change. Ctrl-C to stop.",
+    )
+    sub.add_argument(
+        "--save-to",
+        metavar="DIR",
+        help="With --watch: save the files of posts arriving from other devices into DIR.",
+    )
     return sub
 
 
@@ -314,7 +297,7 @@ def _build_post_parser() -> argparse.ArgumentParser:
     sub = argparse.ArgumentParser(
         prog="nomnom post",
         description=(
-            "Publish a post to your channel: a note (markdown, #tags), files, "
+            "Publish a post to your channel: a note (markdown), files, "
             "or both. Text comes from the arguments, or from stdin when there "
             "are none (or when the text is `-`)."
         ),
@@ -325,7 +308,64 @@ def _build_post_parser() -> argparse.ArgumentParser:
         "--attach",
         action="append",
         metavar="FILE",
-        help="Attach a file. Repeat for more (up to 32).",
+        help="Attach a file (100 MB at most). Repeat for more (up to 32).",
+    )
+    return sub
+
+
+_ID_HELP = "The post's id as `nomnom feed` prints it (the first 4 or more characters)."
+
+
+def _build_id_parser(verb: str, description: str) -> argparse.ArgumentParser:
+    sub = argparse.ArgumentParser(prog=f"nomnom {verb}", description=description)
+    sub.add_argument("id", metavar="ID", help=_ID_HELP)
+    return sub
+
+
+def _build_edit_parser() -> argparse.ArgumentParser:
+    sub = _build_id_parser(
+        "edit",
+        "Replace a post's text; its files stay. The new text comes from the "
+        "arguments, from stdin (when piped, or when the text is `-`), or from "
+        "$EDITOR when neither is given.",
+    )
+    sub.add_argument("text", nargs="*", help="The new text.")
+    return sub
+
+
+def _build_delete_parser() -> argparse.ArgumentParser:
+    sub = _build_id_parser(
+        "delete", "Delete a post and its files, for every device. This cannot be undone."
+    )
+    sub.add_argument("-y", "--yes", action="store_true", help="Do not ask first.")
+    return sub
+
+
+def _build_save_parser() -> argparse.ArgumentParser:
+    sub = _build_id_parser(
+        "save",
+        "Download a post's files into DIR. Existing files are never overwritten "
+        "(a numbered name is used). Prints each path written.",
+    )
+    sub.add_argument("dir", nargs="?", default=".", metavar="DIR", help="Default: here.")
+    return sub
+
+
+def _build_export_parser() -> argparse.ArgumentParser:
+    sub = argparse.ArgumentParser(
+        prog="nomnom export",
+        description=(
+            "Write every post and file, decrypted, into DIR: one markdown file "
+            "per post under posts/, files under attachments/. This is your "
+            "backup; the relay only holds ciphertext that needs the channel "
+            "password. Run it again into the same folder to update it."
+        ),
+    )
+    sub.add_argument("dir", metavar="DIR", help="Folder to write into (created if missing).")
+    sub.add_argument(
+        "--offline",
+        action="store_true",
+        help="Do not contact the relay: export the posts as last synced, without files.",
     )
     return sub
 
@@ -446,14 +486,21 @@ def _build_init_parser() -> argparse.ArgumentParser:
 
 
 def _build_channel_parser() -> argparse.ArgumentParser:
-    return argparse.ArgumentParser(
+    sub = argparse.ArgumentParser(
         prog="nomnom channel",
         description=(
-            "Show the relay your channel lives on and the list of devices "
-            "currently on it. To add a device, run `nomnom join` there and "
-            "enter the channel password."
+            "With no action: show the relay your channel lives on and the "
+            "devices on it. `rename NAME` changes what this device is called "
+            "everywhere. `remove DEVICE` takes another device off the list (by "
+            "name, or the start of its fingerprint). `leave` takes this device "
+            "off the list and forgets the channel here. To add a device, run "
+            "`nomnom join` on it and enter the channel password."
         ),
     )
+    sub.add_argument("action", nargs="?", choices=["rename", "remove", "leave"])
+    sub.add_argument("value", nargs="?", metavar="NAME|DEVICE")
+    sub.add_argument("-y", "--yes", action="store_true", help="Do not ask first.")
+    return sub
 
 
 def _build_peers_parser() -> argparse.ArgumentParser:
@@ -530,22 +577,17 @@ _DISPATCH = {
         _build_rebuild_parser,
         lambda a: cmd_rebuild(a.bundle, a.name),
     ),
-    "send": (
-        _build_send_parser,
-        lambda a: cmd_send(a.file),
+    "feed": (_build_feed_parser, cmd_feed),
+    "post": (_build_post_parser, cmd_post),
+    "edit": (_build_edit_parser, cmd_edit),
+    "pin": (
+        lambda: _build_id_parser("pin", "Pin a post to the top of the feed, on every device."),
+        cmd_pin,
     ),
-    "receive": (
-        _build_receive_parser,
-        lambda a: cmd_receive(once=a.once),
-    ),
-    "feed": (
-        _build_feed_parser,
-        cmd_feed,
-    ),
-    "post": (
-        _build_post_parser,
-        cmd_post,
-    ),
+    "unpin": (lambda: _build_id_parser("unpin", "Unpin a post."), cmd_unpin),
+    "delete": (_build_delete_parser, cmd_delete),
+    "save": (_build_save_parser, cmd_save),
+    "export": (_build_export_parser, cmd_export),
     "init": (
         _build_init_parser,
         cmd_init,
@@ -585,7 +627,9 @@ def _dispatch_subcommand(argv: list[str]) -> int:
         return handler(parser_factory().parse_args(argv[1:]))
     except NomnomError as e:
         print(f"error: {e}", file=sys.stderr)
-        return 1
+        return e.exit_code
+    except KeyboardInterrupt:
+        return 130
 
 
 _RETIRED_VERBS = {
@@ -603,13 +647,18 @@ _RETIRED_VERBS = {
         "`nomnom feeds` was retired. There's one channel now — use "
         "`nomnom channel` to show its secret and the devices on it."
     ),
-    "encrypt": (
-        "`nomnom encrypt` was renamed in v1.5 and removed. "
-        "Use `nomnom send` (send to your channel)."
+    "send": (
+        "`nomnom send` was folded into the feed. Use `nomnom post -a FILE` "
+        "(add a note if you like: `nomnom post -a FILE some words`)."
     ),
+    "receive": (
+        "`nomnom receive` was folded into the feed. Use `nomnom feed --watch "
+        "--save-to DIR` to save files as they arrive, or `nomnom save ID` for "
+        "one post's files."
+    ),
+    "encrypt": ("`nomnom encrypt` was renamed in v1.5 and removed. Use `nomnom post -a FILE`."),
     "decrypt": (
-        "`nomnom decrypt` was renamed in v1.5 and removed. "
-        "Use `nomnom receive` (watch your channel)."
+        "`nomnom decrypt` was renamed in v1.5 and removed. Use `nomnom feed --watch --save-to DIR`."
     ),
 }
 
@@ -634,16 +683,53 @@ def _maybe_print_v2_migration_notice() -> None:
     sys.stderr.write(
         f"nomnom: pair is retired. "
         f"{len(legacy)} legacy pin(s) preserved as identity records but no "
-        "longer transport. run `nomnom init` or `nomnom join` to "
-        "send/receive.\n",
+        "longer transport. run `nomnom init` or `nomnom join`.\n",
     )
 
 
+_OVERVIEW = """\
+nomnom: a private feed of notes and files across your own devices, end-to-end
+encrypted through a relay you run. It also bundles a repo into one text file
+for an LLM.
+
+your feed
+  post [text] [-a FILE]     write a note, attach files, or both
+  feed [words]              read the feed (--watch to follow, --json for scripts)
+  edit ID [text]            change a post's text
+  pin ID / unpin ID         keep a post at the top
+  delete ID                 delete a post for every device
+  save ID [DIR]             download a post's files
+  export DIR                write every post and file, decrypted, to a folder
+
+your channel
+  init                      first device: set up the relay and create the channel
+  join                      another device: join with the channel password
+  channel                   show the relay and devices (rename, remove, leave)
+  relay                     manage the relay configuration
+  peers                     list the devices this one has seen
+  reset                     wipe this device's nomnom data
+
+bundle a repo for an LLM
+  nomnom [repo]             pick files interactively, or script it with --all
+  commit / pr / item        bundle a commit, a pull request, or an issue
+  rebuild BUNDLE            recreate the files from a bundle
+  register / unregister     edit the file-type lists
+
+with no arguments in a terminal, nomnom opens the interactive view.
+"""
+
+
 def main() -> int:
+    if len(sys.argv) == 2 and sys.argv[1] in ("-V", "--version"):
+        # Before anything that reads or creates the config directory.
+        print(f"nomnom {__version__}")
+        return 0
     # The notice helper loads the pin store, tripping any migration up front
     # so its message lands on stderr before either entry point claims the
     # terminal (curses or CLI).
-    _maybe_print_v2_migration_notice()
+    if not {"-h", "--help"} & set(sys.argv[1:]):
+        # Asking for help must not create the config directory.
+        _maybe_print_v2_migration_notice()
 
     if len(sys.argv) >= 2 and sys.argv[1] in _RETIRED_VERBS:
         print(f"error: {_RETIRED_VERBS[sys.argv[1]]}", file=sys.stderr)
@@ -694,21 +780,13 @@ def main() -> int:
         return _refuse_copy_bare()
 
     parser = argparse.ArgumentParser(
-        description="nomnom: feed your repo to the LLM, one .txt snack at a time.",
-        epilog=(
-            "subcommands: register / unregister edit the auto-managed "
-            "extension lists; commit / pr / item bundle git context for "
-            "an LLM; rebuild reconstructs a file tree from a bundle .txt; "
-            "init sets up the relay and creates your one permanent channel "
-            "(first device); join adds another device to it with just the "
-            "channel password; channel shows its relay + devices; send / "
-            "receive move files "
-            "across your devices via the Cloudflare Worker relay you deploy "
-            "yourself (receive listens until Ctrl-C); relay manages the relay "
-            "config; peers manages pinned identities; reset wipes "
-            "~/.config/nomnom/. run `nomnom <subcommand> --help`."
-        ),
+        prog="nomnom",
+        usage="nomnom <command> [options]   |   nomnom [repo] [bundle options]",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=_OVERVIEW,
+        epilog="run `nomnom <command> --help` for a command's options.",
     )
+    parser.add_argument("-V", "--version", action="version", version=f"nomnom {__version__}")
     _add_repo_positional(parser)
     parser.add_argument(
         "--all",
