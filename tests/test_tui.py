@@ -865,8 +865,7 @@ class TestChannelScreenActions:
         screen = nomnom.ChannelScreen()
         screen.handle_key(ord("n"))
         assert screen.typing
-        for _ in range(40):
-            screen.handle_key(curses.KEY_BACKSPACE)
+        screen.handle_key(21)  # ctrl-u clears the current name, however long
         for c in "desk?":
             screen.handle_key(ord(c))
         screen.handle_key(10)
