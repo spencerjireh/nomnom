@@ -87,6 +87,9 @@ from .tui.app import (
     _scan_to_nodes,
 )
 from .tui.state import _set_tui_active
+from .version import (
+    __version__,
+)
 
 # ---------- main ----------
 
@@ -483,14 +486,21 @@ def _build_init_parser() -> argparse.ArgumentParser:
 
 
 def _build_channel_parser() -> argparse.ArgumentParser:
-    return argparse.ArgumentParser(
+    sub = argparse.ArgumentParser(
         prog="nomnom channel",
         description=(
-            "Show the relay your channel lives on and the list of devices "
-            "currently on it. To add a device, run `nomnom join` there and "
-            "enter the channel password."
+            "With no action: show the relay your channel lives on and the "
+            "devices on it. `rename NAME` changes what this device is called "
+            "everywhere. `remove DEVICE` takes another device off the list (by "
+            "name, or the start of its fingerprint). `leave` takes this device "
+            "off the list and forgets the channel here. To add a device, run "
+            "`nomnom join` on it and enter the channel password."
         ),
     )
+    sub.add_argument("action", nargs="?", choices=["rename", "remove", "leave"])
+    sub.add_argument("value", nargs="?", metavar="NAME|DEVICE")
+    sub.add_argument("-y", "--yes", action="store_true", help="Do not ask first.")
+    return sub
 
 
 def _build_peers_parser() -> argparse.ArgumentParser:
@@ -677,11 +687,49 @@ def _maybe_print_v2_migration_notice() -> None:
     )
 
 
+_OVERVIEW = """\
+nomnom: a private feed of notes and files across your own devices, end-to-end
+encrypted through a relay you run. It also bundles a repo into one text file
+for an LLM.
+
+your feed
+  post [text] [-a FILE]     write a note, attach files, or both
+  feed [words]              read the feed (--watch to follow, --json for scripts)
+  edit ID [text]            change a post's text
+  pin ID / unpin ID         keep a post at the top
+  delete ID                 delete a post for every device
+  save ID [DIR]             download a post's files
+  export DIR                write every post and file, decrypted, to a folder
+
+your channel
+  init                      first device: set up the relay and create the channel
+  join                      another device: join with the channel password
+  channel                   show the relay and devices (rename, remove, leave)
+  relay                     manage the relay configuration
+  peers                     list the devices this one has seen
+  reset                     wipe this device's nomnom data
+
+bundle a repo for an LLM
+  nomnom [repo]             pick files interactively, or script it with --all
+  commit / pr / item        bundle a commit, a pull request, or an issue
+  rebuild BUNDLE            recreate the files from a bundle
+  register / unregister     edit the file-type lists
+
+with no arguments in a terminal, nomnom opens the interactive view.
+"""
+
+
 def main() -> int:
+    if len(sys.argv) == 2 and sys.argv[1] in ("-V", "--version"):
+        # Before anything that reads or creates the config directory.
+        print(f"nomnom {__version__}")
+        return 0
     # The notice helper loads the pin store, tripping any migration up front
     # so its message lands on stderr before either entry point claims the
     # terminal (curses or CLI).
-    _maybe_print_v2_migration_notice()
+    if not {"-h", "--help"} & set(sys.argv[1:]):
+        # Asking for help must not create the config directory.
+        _maybe_print_v2_migration_notice()
 
     if len(sys.argv) >= 2 and sys.argv[1] in _RETIRED_VERBS:
         print(f"error: {_RETIRED_VERBS[sys.argv[1]]}", file=sys.stderr)
@@ -732,21 +780,13 @@ def main() -> int:
         return _refuse_copy_bare()
 
     parser = argparse.ArgumentParser(
-        description="nomnom: feed your repo to the LLM, one .txt snack at a time.",
-        epilog=(
-            "subcommands: register / unregister edit the auto-managed "
-            "extension lists; commit / pr / item bundle git context for "
-            "an LLM; rebuild reconstructs a file tree from a bundle .txt; "
-            "init sets up the relay and creates your one permanent channel "
-            "(first device); join adds another device to it with just the "
-            "channel password; channel shows its relay + devices; send / "
-            "receive move files "
-            "across your devices via the Cloudflare Worker relay you deploy "
-            "yourself (receive listens until Ctrl-C); relay manages the relay "
-            "config; peers manages pinned identities; reset wipes "
-            "~/.config/nomnom/. run `nomnom <subcommand> --help`."
-        ),
+        prog="nomnom",
+        usage="nomnom <command> [options]   |   nomnom [repo] [bundle options]",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=_OVERVIEW,
+        epilog="run `nomnom <command> --help` for a command's options.",
     )
+    parser.add_argument("-V", "--version", action="version", version=f"nomnom {__version__}")
     _add_repo_positional(parser)
     parser.add_argument(
         "--all",

@@ -4,25 +4,19 @@ from __future__ import annotations
 
 import curses
 
-from ..cache import (
-    _cache_drop,
-)
 from ..commands import (
     _join_channel,
+    _leave_channel,
     _refresh_channel_roster,
 )
 from ..errors import (
     NomnomError,
 )
 from ..relay import (
-    _relay_delete_member,
     _the_channel,
 )
 from ..store import (
-    _feed_ctx,
     _ik_fingerprint,
-    _load_feeds_config,
-    _save_feeds_config,
 )
 from .screen import (
     Screen,
@@ -191,21 +185,10 @@ class ChannelScreen(Screen):
                 self.error = str(e)
         elif ch == ord("l") and self.feed is not None:
             try:
-                relay, auth_key, _ = _feed_ctx(self.feed)
-                _relay_delete_member(
-                    relay,
-                    self.feed.feed_id,
-                    auth_key,
-                    self.feed.member_id,
-                )
+                _leave_channel(self.feed)
             except NomnomError as e:
                 self.error = str(e)
                 return ScreenAction.CONTINUE
-            cfg = _load_feeds_config()
-            cfg["feeds"] = []
-            cfg["default"] = None
-            _save_feeds_config(cfg)
-            _cache_drop()
             self.feed = None
             self.devices = []
             self.message = "left the channel; type its password to re-pair"

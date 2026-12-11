@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "nomnom"
-version = "0.1.0"
+dynamic = ["version"]
 description = "A private, end-to-end encrypted feed for your own devices, plus a repo bundler for LLMs."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -52,3 +52,6 @@ warn_unused_ignores = true
 # the caller. Tighten when the screens are reworked.
 module = ["nomnom.tui.receive", "nomnom.tui.feed"]
 disable_error_code = ["union-attr", "arg-type", "index"]
+
+[tool.hatch.version]
+path = "nomnom/version.py"

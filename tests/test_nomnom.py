@@ -6394,9 +6394,168 @@ class TestCmdChannel:
 
     def test_channel_errors_without_channel(self, tmp_path, monkeypatch, capsys):
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-        rc = nomnom.cmd_channel(argparse.Namespace())
-        assert rc == 1
+        assert nomnom._dispatch_subcommand(["channel"]) == 3
         assert "no channel yet" in capsys.readouterr().err
+
+
+class TestChannelDevices:
+    """rename / remove / leave against the mock relay, and what a re-join does."""
+
+    def run(self, *argv):
+        return nomnom._dispatch_subcommand(["channel", *argv])
+
+    def names(self, cfg, feed, key):
+        members = nomnom._relay_list_members(cfg, feed.feed_id, key)["members"]
+        return sorted(m["name"] for m in members)
+
+    def test_rename_reaches_the_roster(self, feed_pair, capsys):
+        cfg, key, alice, _ = feed_pair
+        assert self.run("rename", "  kitchen   laptop ") == 0
+        assert nomnom._load_identity()["name"] == "kitchen laptop"
+        assert self.names(cfg, alice, key) == ["bob", "kitchen laptop"]
+        assert self.run("rename") == 1
+        assert self.run("rename", "x" * 65) == 1
+
+    def test_remove_another_device_by_name_or_fingerprint(self, feed_pair, monkeypatch, capsys):
+        cfg, key, alice, bob = feed_pair
+        monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+        assert self.run("remove", "bob") == 1  # a script must pass -y
+        assert "pass -y" in capsys.readouterr().err
+        assert self.run("remove", "nobody", "-y") == 1
+        assert self.run("remove", "alice", "-y") == 1
+        assert "channel leave" in capsys.readouterr().err
+        fp = nomnom._ik_fingerprint("11" * 32)
+        assert self.run("remove", fp[:9], "-y") == 0
+        assert self.names(cfg, alice, key) == ["alice"]
+
+    def test_leave_takes_the_card_then_forgets_the_channel(self, feed_pair, capsys):
+        cfg, key, alice, _ = feed_pair
+        nomnom._feed_post(alice, "cached", [])
+        assert nomnom._dispatch_subcommand(["feed"]) == 0
+        assert nomnom._cache_path().exists()
+        assert self.run("leave", "-y") == 0
+        assert self.names(cfg, alice, key) == ["bob"]
+        assert nomnom._the_channel() is None and not nomnom._cache_path().exists()
+
+    def test_leave_keeps_the_channel_when_the_relay_is_down(self, feed_pair, mock_relay, capsys):
+        mock_relay.stop()
+        assert self.run("leave", "-y") == nomnom.NomnomTransportError.exit_code
+        assert nomnom._the_channel() is not None
+
+    def test_joining_twice_keeps_one_card(self, mock_relay, tmp_path, monkeypatch):
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "dev"))
+        cfg = mock_relay.cfg()
+        nomnom._save_relay_config(cfg["url"], cfg["secret"], allow_private=True)
+        monkeypatch.setenv("NOMNOM_PASSWORD", "correct horse battery")
+        assert nomnom._dispatch_subcommand(["init", "--allow-private"]) == 0
+        first = nomnom._the_channel()
+        # The channel config is lost; the identity is not.
+        nomnom._feeds_config_path().unlink()
+        assert nomnom._dispatch_subcommand(["join", "--allow-private"]) == 0
+        again = nomnom._the_channel()
+        assert again.member_id == first.member_id
+        assert len(again.members_cache) == 1
+
+
+class TestHelpAndVersion:
+    def run(self, monkeypatch, *argv):
+        monkeypatch.setattr(sys, "argv", ["nomnom", *argv])
+        try:
+            return nomnom.main()
+        except SystemExit as e:
+            return e.code
+
+    def test_help_leads_with_the_feed_and_touches_nothing(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "fresh"))
+        assert self.run(monkeypatch, "--help") == 0
+        out = capsys.readouterr().out
+        assert out.index("your feed") < out.index("your channel") < out.index("bundle a repo")
+        for verb in ("post", "feed", "edit", "pin", "delete", "save", "export", "join"):
+            assert f"\n  {verb} " in out
+        assert self.run(monkeypatch, "feed", "--help") == 0
+        assert self.run(monkeypatch, "--version") == 0
+        assert capsys.readouterr().out.strip().endswith(f"nomnom {nomnom.__version__}")
+        assert not (tmp_path / "fresh").exists()
+
+    def test_every_listed_command_exists(self):
+        for verb in ("post", "feed", "edit", "pin", "unpin", "delete", "save", "export"):
+            assert verb in nomnom.SUBCOMMANDS
+
+
+class TestConfigSafety:
+    def test_config_dir_is_owner_only_even_if_it_was_created_wider(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+        (tmp_path / "nomnom").mkdir(mode=0o755)
+        (tmp_path / "nomnom").chmod(0o755)
+        d = nomnom._nomnom_config_dir()
+        assert d.stat().st_mode & 0o777 == 0o700
+
+    def test_unreadable_channel_config_is_kept_aside_not_replaced(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+        path = nomnom._feeds_config_path()
+        path.write_text("{ not json")
+        assert nomnom._the_channel() is None
+        kept = [p for p in path.parent.iterdir() if p.name.startswith("feeds.json.corrupt-")]
+        assert len(kept) == 1 and kept[0].read_text() == "{ not json"
+        assert "kept it as" in capsys.readouterr().err
+
+    def test_unreadable_identity_is_kept_aside(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+        ident_path = nomnom._nomnom_config_dir() / "identity.json"
+        ident_path.write_text("garbage")
+        ident = nomnom._load_identity()
+        assert (
+            ident["sig_pub"] and json.loads(ident_path.read_text())["sig_pub"] == ident["sig_pub"]
+        )
+        assert any(p.name.startswith("identity.json.corrupt-") for p in ident_path.parent.iterdir())
+
+    def test_an_old_version_config_is_left_alone(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+        path = nomnom._feeds_config_path()
+        path.write_text(json.dumps({"version": 3, "feeds": []}))
+        assert nomnom._the_channel() is None
+        assert [p.name for p in path.parent.iterdir() if "corrupt" in p.name] == []
+
+    def test_retry_then_success_and_lost_answer(self, monkeypatch):
+        calls = []
+
+        def once(relay, method, path, body, headers):
+            calls.append(method)
+            if len(calls) == 1:
+                raise nomnom.NomnomTransportError("could not reach the relay: reset")
+            if len(calls) == 2:
+                return 503, b'{"error":"feed-unavailable"}'
+            return 409, b'{"error":"post-exists"}'
+
+        monkeypatch.setattr(nomnom, "_http_send_once", once)
+        relay = {"url": "https://r.example"}
+        # Third attempt says the post exists: the first one landed after all.
+        nomnom._relay_put_post(relay, "f" * 22, b"k" * 32, "p1", b"body")
+        assert len(calls) == 3
+        # Without a retry, the same answer is a real conflict.
+        calls[:] = [1, 2]
+        with pytest.raises(nomnom.NomnomError, match="409"):
+            nomnom._relay_put_post(relay, "f" * 22, b"k" * 32, "p2", b"body")
+
+    def test_long_polls_are_not_retried_and_throttle_carries_the_wait(self, monkeypatch):
+        calls = []
+
+        def once(relay, method, path, body, headers):
+            calls.append(path)
+            if "wait=" in path:
+                raise nomnom.NomnomTransportError("could not reach the relay: down")
+            return 429, b'{"error":"rate-limited","retry_after":420}'
+
+        monkeypatch.setattr(nomnom, "_http_send_once", once)
+        relay = {"url": "https://r.example"}
+        with pytest.raises(nomnom.NomnomTransportError):
+            nomnom._relay_list_posts(relay, "f" * 22, b"k" * 32, wait_ms=1000)
+        assert len(calls) == 1
+        with pytest.raises(nomnom.NomnomRateLimited, match="about 7 minutes") as err:
+            nomnom._relay_get_feed_meta(relay, "f" * 22, b"k" * 32)
+        assert err.value.retry_after == 420 and err.value.exit_code == 5
 
 
 # ---------- the feed: cache, sync, commands, TUI screen ----------

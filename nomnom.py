@@ -41,6 +41,7 @@ import threading
 import time
 import unicodedata
 import urllib.parse
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 from dataclasses import dataclass
 from dataclasses import dataclass, field
@@ -787,6 +788,12 @@ def _modal_yn(stdscr, default: bool) -> bool:  # pragma: no cover - curses I/O
             return default
 
 
+# ========== nomnom/version.py ==========
+# The one place the version is written.
+
+__version__ = "2.0.0"
+
+
 # ========== nomnom/bundler/gitignore.py ==========
 # .gitignore parsing and matching.
 
@@ -1394,6 +1401,12 @@ def cmd_register(
 # ========== nomnom/store.py ==========
 # Local state: device identity, known devices and the channel config.
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
+
+
 # ----- identity + known-peer (pin) store -----
 
 
@@ -1408,8 +1421,79 @@ def _resolve_nomnom_dir() -> Path:
 def _nomnom_config_dir() -> Path:
     """The config dir, created on first use."""
     d = _resolve_nomnom_dir()
-    d.mkdir(parents=True, exist_ok=True)
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        # It holds the signing key and the channel keys: owner only, even if
+        # an older version or a loose umask created it wider.
+        if d.stat().st_mode & 0o077:
+            d.chmod(0o700)
+    except OSError:
+        pass
     return d
+
+
+def _warn(message: str) -> None:
+    """A warning on stderr, unless curses owns the terminal."""
+    if not _in_tui():
+        sys.stderr.write(f"warning: {message}\n")
+
+
+@contextlib.contextmanager
+def _config_lock() -> Iterator[None]:
+    """Hold the config dir's lock while reading, changing and writing a file
+    in it, so two nomnom processes (a `feed --watch` and a `post`, say) cannot
+    overwrite each other's change. A no-op where `fcntl` does not exist."""
+    if fcntl is None:
+        yield
+        return
+    with open(_nomnom_config_dir() / ".lock", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _load_json_file(path: Path) -> object | None:
+    """Parse a config file. A missing file is None. A file that is there but
+    is not JSON is moved aside (never deleted, never silently replaced) and
+    reported, then treated as missing."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        _warn(f"cannot read {path}: {e}")
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        aside = path.with_name(f"{path.name}.corrupt-{int(time.time())}")
+        try:
+            os.replace(path, aside)
+            _warn(f"{path.name} was not readable. kept it as {aside}.")
+        except OSError as e:
+            _warn(f"{path.name} is not readable ({e}).")
+        return None
+
+
+def _member_id_for(ident: dict) -> str:
+    """This device's id on a channel's roster. It comes from the device's
+    public key, so joining again (after a reset of the channel config, or
+    after the channel is re-created) replaces the device's card instead of
+    leaving a stale second one."""
+    return hashlib.sha256(bytes.fromhex(ident["sig_pub"])).hexdigest()[:32]
+
+
+def _set_device_name(name: str) -> dict:
+    """Store a new display name for this device and return the identity."""
+    name = " ".join(name.split())
+    if not name or len(name.encode("utf-8")) > 64:
+        raise NomnomError("a device name is 1 to 64 bytes.")
+    ident = _load_identity()
+    ident["name"] = name
+    _atomic_write_text(_nomnom_config_dir() / "identity.json", json.dumps(ident))
+    return ident
 
 
 def _load_identity() -> dict:
@@ -1422,13 +1506,8 @@ def _load_identity() -> dict:
         crypto came from this machine and not from another URL holder.
     """
     path = _nomnom_config_dir() / "identity.json"
-    ident: dict = {}
-    try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            ident = loaded
-    except (OSError, json.JSONDecodeError):
-        pass
+    loaded = _load_json_file(path)
+    ident: dict = loaded if isinstance(loaded, dict) else {}
     changed = False
     if not ident.get("device_id"):
         ident["device_id"] = secrets.token_hex(8)
@@ -1774,10 +1853,7 @@ def _empty_feeds_config() -> dict:
 def _load_feeds_config() -> dict:
     """Return the current feeds config; empty config on missing/malformed file."""
     path = _feeds_config_path()
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return _empty_feeds_config()
+    data = _load_json_file(path)
     if not isinstance(data, dict):
         return _empty_feeds_config()
     if data.get("version") != _FEEDS_CONFIG_SCHEMA:
@@ -1839,11 +1915,12 @@ def _add_or_replace_feed(config: dict, feed: Feed) -> dict:
 
 def _persist_members_cache(feed: Feed) -> None:
     """Write feed.members_cache through to the stored copy in feeds.json."""
-    cfg = _load_feeds_config()
-    existing = _find_feed(cfg, feed.name)
-    if existing is not None:
-        existing.members_cache = feed.members_cache
-        _save_feeds_config(cfg)
+    with _config_lock():
+        cfg = _load_feeds_config()
+        existing = _find_feed(cfg, feed.name)
+        if existing is not None:
+            existing.members_cache = feed.members_cache
+            _save_feeds_config(cfg)
 
 
 # ========== nomnom/bundler/rebuild.py ==========
@@ -3627,7 +3704,12 @@ def _relay_delete_member(
     feed_id: str,
     auth_key: bytes,
     member_id: str,
+    *,
+    strict: bool = False,
 ) -> None:
+    """Remove a device's card from the roster. Removing one that is not there
+    is fine. With `strict`, a relay that cannot be reached raises instead of
+    being ignored."""
     try:
         status, data = _feed_request(
             relay,
@@ -3636,7 +3718,9 @@ def _relay_delete_member(
             f"/feeds/{feed_id}/members/{member_id}",
         )
     except NomnomError:
-        return  # leave is best-effort
+        if strict:
+            raise
+        return
     if status not in (204, 404):
         _raise_feed_error(status, data)
 
@@ -6483,12 +6567,13 @@ def _store_channel(
         members_cache=members,
         allow_private=bool(relay.get("allow_private")),
     )
-    cfg = _load_feeds_config()
-    if any(f.feed_id != feed_id for f in cfg.get("feeds") or []):
-        _cache_drop()  # the cached posts belong to the channel being replaced
-    cfg["feeds"] = [feed]
-    cfg["default"] = _CHANNEL_NAME
-    _save_feeds_config(cfg)
+    with _config_lock():
+        cfg = _load_feeds_config()
+        if any(f.feed_id != feed_id for f in cfg.get("feeds") or []):
+            _cache_drop()  # the cached posts belong to the channel being replaced
+        cfg["feeds"] = [feed]
+        cfg["default"] = _CHANNEL_NAME
+        _save_feeds_config(cfg)
     return feed
 
 
@@ -6535,7 +6620,7 @@ def cmd_init(args) -> int:
     feed_id, auth_key, feed_key = _derive_channel(password, relay["url"])
 
     ident = _load_identity()
-    member_id = secrets.token_hex(16)
+    member_id = _member_id_for(ident)
     card = {
         "member_id": member_id,
         "identity_pubkey": ident["sig_pub"],
@@ -6580,15 +6665,136 @@ def _refresh_channel_roster(feed: Feed) -> list[dict]:
     return members
 
 
-def cmd_channel(_args) -> int:
-    """Show where your channel lives and which devices are on it.
+def _forget_channel() -> None:
+    """Drop the channel and its cached posts from this device."""
+    with _config_lock():
+        cfg = _load_feeds_config()
+        cfg["feeds"] = []
+        cfg["default"] = None
+        _save_feeds_config(cfg)
+    _cache_drop()
+
+
+def _leave_channel(feed: Feed) -> None:
+    """Take this device off the channel's roster, then forget the channel.
+
+    The roster entry goes first: if the relay cannot be reached the device
+    stays joined, instead of leaving a card nobody can remove from here.
+    Shared by `nomnom channel leave` and the TUI."""
+    relay, auth_key, _ = _feed_ctx(feed)
+    _relay_delete_member(relay, feed.feed_id, auth_key, feed.member_id, strict=True)
+    _forget_channel()
+
+
+def _rename_device(feed: Feed | None, name: str) -> str:
+    """Rename this device, here and on the channel's roster. Returns the name."""
+    ident = _set_device_name(name)
+    if feed is not None:
+        relay, auth_key, _ = _feed_ctx(feed)
+        card = {
+            "member_id": feed.member_id,
+            "identity_pubkey": ident["sig_pub"],
+            "name": ident["name"],
+        }
+        _relay_put_member(relay, feed.feed_id, auth_key, feed.member_id, card)
+        _refresh_channel_roster(feed)
+    return ident["name"]
+
+
+def _find_device(members: list[dict], ref: str) -> dict:
+    """The one roster entry `ref` names: an exact name, or the start of a
+    fingerprint as `nomnom channel` prints it."""
+    want = ref.strip().lower()
+    by_name = [m for m in members if str(m.get("name", "")).lower() == want]
+    by_fp = [
+        m
+        for m in members
+        if want.replace(":", "")
+        and _ik_fingerprint(m.get("identity_pubkey", ""))
+        .replace(":", "")
+        .startswith(want.replace(":", ""))
+    ]
+    hits = by_name or by_fp
+    if not hits:
+        raise NomnomError(f"no device named {ref!r}. run `nomnom channel` to list them.")
+    if len(hits) > 1:
+        raise NomnomError(
+            f"{len(hits)} devices match {ref!r}. give the start of the fingerprint instead."
+        )
+    return hits[0]
+
+
+def _remove_device(feed: Feed, member: dict) -> None:
+    relay, auth_key, _ = _feed_ctx(feed)
+    _relay_delete_member(relay, feed.feed_id, auth_key, str(member["member_id"]), strict=True)
+
+
+def _confirm(question: str, *, yes: bool) -> bool:
+    if yes:
+        return True
+    if not sys.stdin.isatty():
+        raise NomnomError("pass -y to confirm in a script.")
+    try:
+        return input(f"{question} [y/N]: ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def _print_devices(feed: Feed, members: list[dict]) -> None:
+    sys.stderr.write(f"\ndevices ({len(members)}):\n")
+    for m in members:
+        marker = " *" if m.get("member_id") == feed.member_id else "  "
+        fp = (
+            _ik_fingerprint(m.get("identity_pubkey", ""))
+            if m.get("identity_pubkey")
+            else "(no key)"
+        )
+        sys.stderr.write(f"{marker} {m.get('name', '?'):<28} {fp}\n")
+
+
+def cmd_channel(args) -> int:
+    """Show the channel and its devices, or rename / remove / leave.
 
     There is no secret to print: the channel is its password, which is not
     stored. To add a device, run `nomnom join` there and type the password."""
+    action = getattr(args, "action", None)
+    value = getattr(args, "value", None)
+    yes = bool(getattr(args, "yes", False))
     feed = _the_channel()
+    if action == "rename":
+        if not value:
+            raise NomnomError("usage: nomnom channel rename NAME")
+        name = _rename_device(feed, value)
+        sys.stderr.write(f"this device is now {name!r}.\n")
+        return 0
     if feed is None:
-        sys.stderr.write(f"error: {_no_channel_hint()}\n")
-        return 1
+        raise NomnomNotJoined(_no_channel_hint())
+    if action == "leave":
+        if not _confirm(
+            "take this device off the channel? its posts stay; rejoin with the password.",
+            yes=yes,
+        ):
+            sys.stderr.write("still joined.\n")
+            return 1
+        _leave_channel(feed)
+        sys.stderr.write("left the channel.\n")
+        return 0
+    if action == "remove":
+        if not value:
+            raise NomnomError("usage: nomnom channel remove DEVICE")
+        member = _find_device(_refresh_channel_roster(feed), value)
+        if member.get("member_id") == feed.member_id:
+            raise NomnomError("that is this device. use `nomnom channel leave`.")
+        if not _confirm(
+            f"remove {member.get('name', '?')!r} from the device list? "
+            "it can rejoin while it knows the password.",
+            yes=yes,
+        ):
+            sys.stderr.write("kept.\n")
+            return 1
+        _remove_device(feed, member)
+        sys.stderr.write(f"removed {member.get('name', '?')!r}.\n")
+        return 0
     print(f"relay: {feed.relay_url}")
     sys.stderr.write(
         f"to add a device, run {_join_hint(feed.relay_url)} on it and enter "
@@ -6599,15 +6805,7 @@ def cmd_channel(_args) -> int:
     except NomnomError as e:
         sys.stderr.write(f"\nwarning: could not fetch devices: {e}\n")
         return 0
-    sys.stderr.write(f"\ndevices ({len(members)}):\n")
-    for m in members:
-        marker = " *" if m.get("member_id") == feed.member_id else "  "
-        fp = (
-            _ik_fingerprint(m.get("identity_pubkey", ""))
-            if m.get("identity_pubkey")
-            else "(no key)"
-        )
-        sys.stderr.write(f"{marker} {m.get('name', '?'):<28} {fp}\n")
+    _print_devices(feed, members)
     return 0
 
 
@@ -6630,7 +6828,7 @@ def _join_channel(
     # Probe before publishing a member card: a wrong password stops here.
     _relay_get_feed_meta(relay, feed_id, auth_key)
     ident = _load_identity()
-    member_id = secrets.token_hex(16)
+    member_id = _member_id_for(ident)
     card = {
         "member_id": member_id,
         "identity_pubkey": ident["sig_pub"],
@@ -6747,8 +6945,9 @@ def cmd_reset(_args) -> int:
         f"about to delete {target} and {len(entries)} entries "
         f"({', '.join(entries)}).\n"
         f"this wipes identity, pinned identities, the channel, its cached "
-        f"posts, and relay config. your channel itself is untouched: rejoin it with "
-        f"`nomnom join` and its password.\n",
+        f"posts, and relay config, and takes this device off the channel's list. "
+        f"the channel and its posts are untouched: rejoin with `nomnom join` and "
+        f"the password.\n",
     )
     try:
         ans = input("proceed? [y/N]: ").strip().lower()
@@ -6757,6 +6956,15 @@ def cmd_reset(_args) -> int:
     if ans not in ("y", "yes"):
         sys.stderr.write("aborted.\n")
         return 1
+    feed = _the_channel()
+    if feed is not None:
+        try:
+            _leave_channel(feed)
+        except NomnomError as e:
+            sys.stderr.write(
+                f"warning: could not take this device off the channel's list ({e}). "
+                "remove it from another device with `nomnom channel remove`.\n"
+            )
     try:
         shutil.rmtree(target)
     except OSError as e:
@@ -7819,21 +8027,10 @@ class ChannelScreen(Screen):
                 self.error = str(e)
         elif ch == ord("l") and self.feed is not None:
             try:
-                relay, auth_key, _ = _feed_ctx(self.feed)
-                _relay_delete_member(
-                    relay,
-                    self.feed.feed_id,
-                    auth_key,
-                    self.feed.member_id,
-                )
+                _leave_channel(self.feed)
             except NomnomError as e:
                 self.error = str(e)
                 return ScreenAction.CONTINUE
-            cfg = _load_feeds_config()
-            cfg["feeds"] = []
-            cfg["default"] = None
-            _save_feeds_config(cfg)
-            _cache_drop()
             self.feed = None
             self.devices = []
             self.message = "left the channel; type its password to re-pair"
@@ -9209,14 +9406,21 @@ def _build_init_parser() -> argparse.ArgumentParser:
 
 
 def _build_channel_parser() -> argparse.ArgumentParser:
-    return argparse.ArgumentParser(
+    sub = argparse.ArgumentParser(
         prog="nomnom channel",
         description=(
-            "Show the relay your channel lives on and the list of devices "
-            "currently on it. To add a device, run `nomnom join` there and "
-            "enter the channel password."
+            "With no action: show the relay your channel lives on and the "
+            "devices on it. `rename NAME` changes what this device is called "
+            "everywhere. `remove DEVICE` takes another device off the list (by "
+            "name, or the start of its fingerprint). `leave` takes this device "
+            "off the list and forgets the channel here. To add a device, run "
+            "`nomnom join` on it and enter the channel password."
         ),
     )
+    sub.add_argument("action", nargs="?", choices=["rename", "remove", "leave"])
+    sub.add_argument("value", nargs="?", metavar="NAME|DEVICE")
+    sub.add_argument("-y", "--yes", action="store_true", help="Do not ask first.")
+    return sub
 
 
 def _build_peers_parser() -> argparse.ArgumentParser:
@@ -9403,11 +9607,49 @@ def _maybe_print_v2_migration_notice() -> None:
     )
 
 
+_OVERVIEW = """\
+nomnom: a private feed of notes and files across your own devices, end-to-end
+encrypted through a relay you run. It also bundles a repo into one text file
+for an LLM.
+
+your feed
+  post [text] [-a FILE]     write a note, attach files, or both
+  feed [words]              read the feed (--watch to follow, --json for scripts)
+  edit ID [text]            change a post's text
+  pin ID / unpin ID         keep a post at the top
+  delete ID                 delete a post for every device
+  save ID [DIR]             download a post's files
+  export DIR                write every post and file, decrypted, to a folder
+
+your channel
+  init                      first device: set up the relay and create the channel
+  join                      another device: join with the channel password
+  channel                   show the relay and devices (rename, remove, leave)
+  relay                     manage the relay configuration
+  peers                     list the devices this one has seen
+  reset                     wipe this device's nomnom data
+
+bundle a repo for an LLM
+  nomnom [repo]             pick files interactively, or script it with --all
+  commit / pr / item        bundle a commit, a pull request, or an issue
+  rebuild BUNDLE            recreate the files from a bundle
+  register / unregister     edit the file-type lists
+
+with no arguments in a terminal, nomnom opens the interactive view.
+"""
+
+
 def main() -> int:
+    if len(sys.argv) == 2 and sys.argv[1] in ("-V", "--version"):
+        # Before anything that reads or creates the config directory.
+        print(f"nomnom {__version__}")
+        return 0
     # The notice helper loads the pin store, tripping any migration up front
     # so its message lands on stderr before either entry point claims the
     # terminal (curses or CLI).
-    _maybe_print_v2_migration_notice()
+    if not {"-h", "--help"} & set(sys.argv[1:]):
+        # Asking for help must not create the config directory.
+        _maybe_print_v2_migration_notice()
 
     if len(sys.argv) >= 2 and sys.argv[1] in _RETIRED_VERBS:
         print(f"error: {_RETIRED_VERBS[sys.argv[1]]}", file=sys.stderr)
@@ -9458,21 +9700,13 @@ def main() -> int:
         return _refuse_copy_bare()
 
     parser = argparse.ArgumentParser(
-        description="nomnom: feed your repo to the LLM, one .txt snack at a time.",
-        epilog=(
-            "subcommands: register / unregister edit the auto-managed "
-            "extension lists; commit / pr / item bundle git context for "
-            "an LLM; rebuild reconstructs a file tree from a bundle .txt; "
-            "init sets up the relay and creates your one permanent channel "
-            "(first device); join adds another device to it with just the "
-            "channel password; channel shows its relay + devices; send / "
-            "receive move files "
-            "across your devices via the Cloudflare Worker relay you deploy "
-            "yourself (receive listens until Ctrl-C); relay manages the relay "
-            "config; peers manages pinned identities; reset wipes "
-            "~/.config/nomnom/. run `nomnom <subcommand> --help`."
-        ),
+        prog="nomnom",
+        usage="nomnom <command> [options]   |   nomnom [repo] [bundle options]",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=_OVERVIEW,
+        epilog="run `nomnom <command> --help` for a command's options.",
     )
+    parser.add_argument("-V", "--version", action="version", version=f"nomnom {__version__}")
     _add_repo_positional(parser)
     parser.add_argument(
         "--all",

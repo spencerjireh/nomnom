@@ -533,7 +533,12 @@ def _relay_delete_member(
     feed_id: str,
     auth_key: bytes,
     member_id: str,
+    *,
+    strict: bool = False,
 ) -> None:
+    """Remove a device's card from the roster. Removing one that is not there
+    is fine. With `strict`, a relay that cannot be reached raises instead of
+    being ignored."""
     try:
         status, data = _feed_request(
             relay,
@@ -542,7 +547,9 @@ def _relay_delete_member(
             f"/feeds/{feed_id}/members/{member_id}",
         )
     except NomnomError:
-        return  # leave is best-effort
+        if strict:
+            raise
+        return
     if status not in (204, 404):
         _raise_feed_error(status, data)
 
