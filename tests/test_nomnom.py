@@ -5232,7 +5232,8 @@ class _MockRelay:
                 clen = int(self.headers.get("Content-Length", "0"))
                 body = self.rfile.read(clen) if clen > 0 else b""
                 # The signature covered the declared hash; the body must match it.
-                if _h.sha256(body).hexdigest() != self.headers.get("X-Nomnom-Sha256", ""):
+                declared = self.headers.get("X-Nomnom-Sha256", "")
+                if (body or declared) and _h.sha256(body).hexdigest() != declared:
                     self._json(400, {"error": "body-hash-mismatch"})
                     return
                 m = re.match(r"^/members/([A-Za-z0-9_-]{8,64})$", sub)
