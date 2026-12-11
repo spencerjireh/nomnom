@@ -23,10 +23,17 @@ from .tui.state import (
 # ----- identity + known-peer (pin) store -----
 
 
-def _nomnom_config_dir() -> Path:
+def _resolve_nomnom_dir() -> Path:
+    """The config dir path, without creating it (`nomnom reset` needs to tell
+    "nothing to reset" from an empty dir)."""
     base = os.environ.get("XDG_CONFIG_HOME")
     root = Path(base) if base else Path.home() / ".config"
-    d = root / "nomnom"
+    return root / "nomnom"
+
+
+def _nomnom_config_dir() -> Path:
+    """The config dir, created on first use."""
+    d = _resolve_nomnom_dir()
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -446,18 +453,6 @@ def _find_feed(config: dict, nickname: str) -> Feed | None:
         if isinstance(f, Feed) and f.name == nickname:
             return f
     return None
-
-
-def _default_feed(config: dict) -> Feed | None:
-    """Return the configured default feed, or None.
-
-    Legacy: the single-channel model uses `feeds[0]` via `_the_channel`; the
-    `default` field and this helper are retained for back-compat with configs
-    written by the old multi-feed code."""
-    name = config.get("default")
-    if not isinstance(name, str):
-        return None
-    return _find_feed(config, name)
 
 
 def _add_or_replace_feed(config: dict, feed: Feed) -> dict:

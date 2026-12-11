@@ -3805,113 +3805,6 @@ class TestCmdRebuild:
 # ---------- encryption (wire format) ----------
 
 
-class TestPayloadPackUnpack:
-    def test_round_trip_text(self):
-        blob = nomnom._pack_payload("hi.txt", b"hello\n")
-        name, body = nomnom._unpack_payload(blob)
-        assert name == "hi.txt"
-        assert body == b"hello\n"
-
-    def test_round_trip_binary(self):
-        body = bytes(range(256))
-        blob = nomnom._pack_payload("weird.bin", body)
-        n, b = nomnom._unpack_payload(blob)
-        assert n == "weird.bin"
-        assert b == body
-
-    def test_truncated_payload_rejected(self):
-        with pytest.raises(ValueError, match="truncated"):
-            nomnom._unpack_payload(b"\x00")
-        # Claims 1000-byte header but supplies none.
-        with pytest.raises(ValueError, match="truncated"):
-            nomnom._unpack_payload((1000).to_bytes(2, "big") + b"")
-
-    def test_unsafe_name_rejected(self):
-        bad = nomnom._pack_payload("../evil", b"x")
-        with pytest.raises(ValueError, match="unsafe name"):
-            nomnom._unpack_payload(bad)
-
-    def test_missing_name_rejected(self):
-        # Hand-craft a header without a "name" field.
-        import json as _json
-
-        header = _json.dumps({"v": 1}).encode()
-        blob = len(header).to_bytes(2, "big") + header + b"body"
-        with pytest.raises(ValueError, match="missing 'name'"):
-            nomnom._unpack_payload(blob)
-
-
-class TestSealBytes:
-    def test_round_trip_random(self):
-        data = bytes(range(256)) * 5
-        blob = nomnom.seal_bytes(data, "thing.bin", "pw")
-        name, body = nomnom.open_bytes(blob, "pw")
-        assert name == "thing.bin"
-        assert body == data
-
-    def test_empty_body(self):
-        blob = nomnom.seal_bytes(b"", "empty.txt", "pw")
-        assert nomnom.open_bytes(blob, "pw") == ("empty.txt", b"")
-
-    def test_two_encrypts_differ(self):
-        # Fresh salt + nonce per call means two encrypts of the same input
-        # must produce different ciphertexts.
-        a = nomnom.seal_bytes(b"same", "n", "pw")
-        b = nomnom.seal_bytes(b"same", "n", "pw")
-        assert a != b
-
-    def test_deterministic_with_pinned_salt_and_nonce(self):
-        a = nomnom.seal_bytes(
-            b"same",
-            "n",
-            "pw",
-            _salt=b"\x00" * 16,
-            _nonce=b"\x01" * 12,
-        )
-        b = nomnom.seal_bytes(
-            b"same",
-            "n",
-            "pw",
-            _salt=b"\x00" * 16,
-            _nonce=b"\x01" * 12,
-        )
-        assert a == b
-
-    def test_wrong_passphrase_fails_auth(self):
-        blob = nomnom.seal_bytes(b"secret", "f.txt", "right")
-        with pytest.raises(ValueError, match="authentication failed"):
-            nomnom.open_bytes(blob, "wrong")
-
-    def test_tampered_ciphertext_fails_auth(self):
-        blob = bytearray(nomnom.seal_bytes(b"secret bytes", "f.txt", "pw"))
-        # Flip a bit deep in the ciphertext region (well past the 65-byte header).
-        blob[100] ^= 0x01
-        with pytest.raises(ValueError, match="authentication failed"):
-            nomnom.open_bytes(bytes(blob), "pw")
-
-    def test_tampered_mac_fails_auth(self):
-        blob = bytearray(nomnom.seal_bytes(b"secret", "f.txt", "pw"))
-        # MAC sits at offset 33..65.
-        blob[40] ^= 0x80
-        with pytest.raises(ValueError, match="authentication failed"):
-            nomnom.open_bytes(bytes(blob), "pw")
-
-    def test_truncated_blob_rejected(self):
-        blob = nomnom.seal_bytes(b"x", "f.txt", "pw")
-        with pytest.raises(ValueError, match="too short"):
-            nomnom.open_bytes(blob[:30], "pw")
-
-    def test_wrong_magic_rejected(self):
-        blob = nomnom.seal_bytes(b"x", "f.txt", "pw")
-        bad = b"WRONG" + blob[5:]
-        with pytest.raises(ValueError, match="bad magic"):
-            nomnom.open_bytes(bad, "pw")
-
-    def test_empty_passphrase_rejected(self):
-        with pytest.raises(ValueError, match="passphrase"):
-            nomnom.seal_bytes(b"x", "f.txt", "")
-
-
 class TestPickDecryptedPath:
     def test_returns_base_when_free(self, tmp_path):
         assert nomnom._pick_decrypted_path(tmp_path, "a.txt") == tmp_path / "a.txt"
@@ -5051,45 +4944,6 @@ class TestCmdReceiveContinuous:
         rc = nomnom.cmd_receive()
         assert rc == 130  # nothing received → SIGINT status
         assert fetched == []
-
-
-class TestJoinToken:
-    def test_format_then_parse_round_trip(self):
-        host = "relay.spencerjireh.com"
-        secret = "k4n2pX9qLm3T"
-        token = nomnom._format_join_token(host, secret)
-        assert token == f"{host}#{secret}"
-        assert nomnom._parse_join_token(token) == (host, secret)
-
-    def test_parse_strips_outer_whitespace(self):
-        host, secret = nomnom._parse_join_token("  host.example#abc  ")
-        assert host == "host.example"
-        assert secret == "abc"
-
-    @pytest.mark.parametrize(
-        "token",
-        [
-            "",
-            "    ",
-            "no-hash-here",
-            "two##hashes",
-            "a#b#c",
-            "#secretonly",
-            "hostonly#",
-            "https://host.example#abc",
-            "host.example/path#abc",
-            "host.example:8443#abc",
-            "host with space#abc",
-            "host.example#bad secret",
-        ],
-    )
-    def test_parse_rejects_malformed(self, token):
-        with pytest.raises(nomnom.NomnomError):
-            nomnom._parse_join_token(token)
-
-    def test_parse_rejects_non_string(self):
-        with pytest.raises(nomnom.NomnomError):
-            nomnom._parse_join_token(None)  # type: ignore[arg-type]
 
 
 class TestRelayConfig:
@@ -6827,13 +6681,6 @@ class TestFeedsConfig:
         cfg = nomnom._empty_feeds_config()
         nomnom._add_or_replace_feed(cfg, _make_feed(name="home"))
         assert nomnom._find_feed(cfg, "work") is None
-
-    def test_default_feed_returns_dataclass(self):
-        cfg = nomnom._empty_feeds_config()
-        nomnom._add_or_replace_feed(cfg, _make_feed(name="home"))
-        d = nomnom._default_feed(cfg)
-        assert isinstance(d, nomnom.Feed)
-        assert d.name == "home"
 
 
 class TestCmdInit:

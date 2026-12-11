@@ -61,12 +61,10 @@ from .store import (
     _load_known_peers,
     _persist_members_cache,
     _pin_feed_member,
+    _resolve_nomnom_dir,
     _resolve_peer,
     _save_feeds_config,
     _set_peer_nickname,
-)
-from .tui.state import (
-    _in_tui,
 )
 
 
@@ -159,40 +157,6 @@ def cmd_relay(args) -> int:
         )
         return 2
     return handlers[action](args)
-
-
-def _ensure_relay_configured(*, interactive: bool = True) -> dict | None:
-    """Return loaded relay config; prompt to run init if missing.
-
-    `interactive=False` (TUI callers) skips the input() prompt entirely and
-    raises NomnomError so the caller surfaces a clean error — calling input()
-    while curses owns the terminal would hang the TUI. The TUI flag
-    (`_in_tui()`) also forces non-interactive even if the caller forgot to
-    pass it.
-
-    None means the CLI caller should bail (rc=2) — the user declined or the
-    inline setup failed.
-    """
-    cfg = _load_relay_config()
-    if cfg is not None:
-        return cfg
-    hint = "run `nomnom init` (first device) or `nomnom join` (other devices)"
-    if not interactive or _in_tui():
-        raise NomnomError(f"no relay configured. {hint}.")
-    if not sys.stdin.isatty():
-        sys.stderr.write(f"error: no relay configured. {hint}.\n")
-        return None
-    sys.stderr.write("no relay configured. set one up now? [Y/n]: ")
-    sys.stderr.flush()
-    try:
-        ans = input().strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        sys.stderr.write("\n")
-        return None
-    if ans not in ("", "y", "yes"):
-        sys.stderr.write(f"{hint}.\n")
-        return None
-    return _cmd_relay_init_interactive()
 
 
 def _wrangler_deploy_hint(secret: str) -> str:
@@ -556,18 +520,6 @@ def _cmd_relay_clear(_args) -> int:
     _relay_clear_config()
     sys.stderr.write("cleared.\n")
     return 0
-
-
-def _resolve_nomnom_dir() -> Path:
-    """Return the config dir path WITHOUT creating it.
-
-    `_nomnom_config_dir` has a `mkdir` side effect; `cmd_reset` needs to
-    detect "nothing to reset" and refuse the prompt on a missing dir, so
-    it can't use that helper.
-    """
-    base = os.environ.get("XDG_CONFIG_HOME")
-    root = Path(base) if base else Path.home() / ".config"
-    return root / "nomnom"
 
 
 def cmd_reset(_args) -> int:

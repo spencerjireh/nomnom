@@ -158,35 +158,6 @@ def _format_join_token(host: str, secret: str) -> str:
     return f"{host}#{secret}"
 
 
-def _parse_join_token(token: str) -> tuple[str, str]:
-    """Parse `host#secret`. Raises NomnomError on anything malformed.
-
-    Strict: rejects schemes, paths, ports, embedded whitespace, multiple `#`,
-    or empty halves. The point is to refuse anything that isn't a bare-host
-    rendezvous string so we can keep `https://{host}` substitution safe."""
-    if not isinstance(token, str):
-        raise NomnomError("join token must be a string")
-    token = token.strip()
-    if not token:
-        raise NomnomError("join token is empty")
-    if token.count("#") != 1:
-        raise NomnomError(
-            "join token must contain exactly one '#' separating host and secret",
-        )
-    host, secret = token.split("#", 1)
-    if not host:
-        raise NomnomError("join token has empty host")
-    if not secret:
-        raise NomnomError("join token has empty secret")
-    if "://" in host or "/" in host or ":" in host:
-        raise NomnomError(
-            f"join token host must be bare (no scheme/port/path): {host!r}",
-        )
-    if any(c.isspace() for c in host) or any(c.isspace() for c in secret):
-        raise NomnomError("join token must not contain whitespace")
-    return host, secret
-
-
 # --- HMAC + HTTP ---
 
 
@@ -547,18 +518,6 @@ def _relay_list_members(
         "GET",
         f"/feeds/{feed_id}/members{_qs(wait=wait_ms, since=since_ts)}",
     )
-
-
-def _relay_close_feed(relay: dict, feed_id: str, auth_key: bytes) -> None:
-    status, data = _feed_request(
-        relay,
-        auth_key,
-        "DELETE",
-        f"/feeds/{feed_id}",
-    )
-    if status in (204, 404):
-        return
-    _raise_feed_error(status, data)
 
 
 def _slot_path(feed_id: str, slot_id: str, rev: int = 1) -> str:

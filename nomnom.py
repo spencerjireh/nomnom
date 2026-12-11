@@ -1374,10 +1374,17 @@ def cmd_register(
 # ----- identity + known-peer (pin) store -----
 
 
-def _nomnom_config_dir() -> Path:
+def _resolve_nomnom_dir() -> Path:
+    """The config dir path, without creating it (`nomnom reset` needs to tell
+    "nothing to reset" from an empty dir)."""
     base = os.environ.get("XDG_CONFIG_HOME")
     root = Path(base) if base else Path.home() / ".config"
-    d = root / "nomnom"
+    return root / "nomnom"
+
+
+def _nomnom_config_dir() -> Path:
+    """The config dir, created on first use."""
+    d = _resolve_nomnom_dir()
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -1799,18 +1806,6 @@ def _find_feed(config: dict, nickname: str) -> Feed | None:
     return None
 
 
-def _default_feed(config: dict) -> Feed | None:
-    """Return the configured default feed, or None.
-
-    Legacy: the single-channel model uses `feeds[0]` via `_the_channel`; the
-    `default` field and this helper are retained for back-compat with configs
-    written by the old multi-feed code."""
-    name = config.get("default")
-    if not isinstance(name, str):
-        return None
-    return _find_feed(config, name)
-
-
 def _add_or_replace_feed(config: dict, feed: Feed) -> dict:
     """Insert `feed` into config (replacing any existing entry with the same name).
 
@@ -2071,40 +2066,11 @@ def collect_stats(root: Path, items: list[ScanItem]) -> dict[str, tuple[int, int
 # ========== nomnom/crypto.py ==========
 # Channel keys, post sealing and signatures.
 
-# ---------- encryption ----------
+# ---------- stream cipher ----------
 #
-# Self-contained passphrase-based encryption for nomnom bundle .txt files
-# (or any file). Stdlib-only by design: scrypt for key derivation, an
-# HMAC-SHA256 keystream for the stream cipher (HMAC-SHA256 is a PRF under
-# its key, so HMAC(key, nonce || counter) is a sound stream construction),
-# and encrypt-then-HMAC for authentication. Wrong-passphrase / tamper /
-# truncation all surface as a single `ValueError("authentication failed")`
-# raised before any output file is written.
-
-_NMNM_MAGIC = b"NMNM\x01"  # 4-byte tag + 1-byte format version
-_NMNM_SALT_LEN = 16
-_NMNM_NONCE_LEN = 12
-_NMNM_MAC_LEN = 32
-_NMNM_HEADER_LEN = len(_NMNM_MAGIC) + _NMNM_SALT_LEN + _NMNM_NONCE_LEN + _NMNM_MAC_LEN
-
-# scrypt parameters: ~100ms on a modern laptop; fine for interactive use.
-_NMNM_SCRYPT_N = 2**16
-_NMNM_SCRYPT_R = 8
-_NMNM_SCRYPT_P = 1
-_NMNM_KEY_LEN = 64  # 32 bytes enc_key + 32 bytes mac_key
-
-
-def _derive_keys(passphrase: str, salt: bytes) -> tuple[bytes, bytes]:
-    dk = hashlib.scrypt(
-        passphrase.encode("utf-8"),
-        salt=salt,
-        n=_NMNM_SCRYPT_N,
-        r=_NMNM_SCRYPT_R,
-        p=_NMNM_SCRYPT_P,
-        maxmem=128 * 1024 * 1024,
-        dklen=_NMNM_KEY_LEN,
-    )
-    return dk[:32], dk[32:]
+# HMAC-SHA256 in counter mode: HMAC is a PRF under its key, so
+# HMAC(key, nonce || counter) is a sound keystream. Posts and blobs are
+# encrypted with it and authenticated separately (encrypt-then-MAC).
 
 
 def _stream_xor(enc_key: bytes, nonce: bytes, data: bytes) -> bytes:
@@ -2128,88 +2094,6 @@ def _stream_xor(enc_key: bytes, nonce: bytes, data: bytes) -> bytes:
         out[off : off + len(chunk)] = xored.to_bytes(len(chunk), "big")
         counter += 1
     return bytes(out)
-
-
-def _pack_payload(name: str, body: bytes) -> bytes:
-    header = json.dumps({"name": name, "v": 1}, ensure_ascii=False).encode("utf-8")
-    if len(header) > 0xFFFF:
-        raise ValueError("payload header too large")
-    return len(header).to_bytes(2, "big") + header + body
-
-
-def _unpack_payload(payload: bytes) -> tuple[str, bytes]:
-    if len(payload) < 2:
-        raise ValueError("payload truncated")
-    header_len = int.from_bytes(payload[:2], "big")
-    if len(payload) < 2 + header_len:
-        raise ValueError("payload truncated")
-    try:
-        header = json.loads(payload[2 : 2 + header_len].decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as e:
-        raise ValueError(f"payload header is not valid JSON: {e}") from e
-    name = header.get("name")
-    if not isinstance(name, str) or not name:
-        raise ValueError("payload header missing 'name'")
-    # Defense in depth: the embedded name is supposed to be a basename.
-    if "/" in name or "\\" in name or name in (".", ".."):
-        raise ValueError(f"refusing unsafe name in payload: {name!r}")
-    return name, payload[2 + header_len :]
-
-
-def seal_bytes(
-    data: bytes,
-    name: str,
-    passphrase: str,
-    *,
-    _salt: bytes | None = None,
-    _nonce: bytes | None = None,
-) -> bytes:
-    """Encrypt `data` under `passphrase`, embedding `name` in the payload.
-
-    `_salt` and `_nonce` are test hooks; production callers leave them None
-    so they're freshly random per call.
-    """
-    if not passphrase:
-        raise ValueError("passphrase must not be empty")
-    salt = _salt if _salt is not None else secrets.token_bytes(_NMNM_SALT_LEN)
-    nonce = _nonce if _nonce is not None else secrets.token_bytes(_NMNM_NONCE_LEN)
-    enc_key, mac_key = _derive_keys(passphrase, salt)
-    payload = _pack_payload(name, data)
-    ciphertext = _stream_xor(enc_key, nonce, payload)
-    mac_input = _NMNM_MAGIC + salt + nonce + ciphertext
-    mac = hmac.new(mac_key, mac_input, hashlib.sha256).digest()
-    return _NMNM_MAGIC + salt + nonce + mac + ciphertext
-
-
-def open_bytes(blob: bytes, passphrase: str) -> tuple[str, bytes]:
-    """Verify and decrypt `blob` produced by `seal_bytes`.
-
-    Returns (original_name, original_bytes). Raises ValueError on any
-    structural problem, wrong passphrase, or tampering.
-    """
-    if len(blob) < _NMNM_HEADER_LEN:
-        raise ValueError("ciphertext too short")
-    if blob[: len(_NMNM_MAGIC)] != _NMNM_MAGIC:
-        raise ValueError("not a nomnom-encrypted file (bad magic)")
-    off = len(_NMNM_MAGIC)
-    salt = blob[off : off + _NMNM_SALT_LEN]
-    off += _NMNM_SALT_LEN
-    nonce = blob[off : off + _NMNM_NONCE_LEN]
-    off += _NMNM_NONCE_LEN
-    mac = blob[off : off + _NMNM_MAC_LEN]
-    off += _NMNM_MAC_LEN
-    ciphertext = blob[off:]
-    enc_key, mac_key = _derive_keys(passphrase, salt)
-    expected = hmac.new(
-        mac_key,
-        _NMNM_MAGIC + salt + nonce + ciphertext,
-        hashlib.sha256,
-    ).digest()
-    if not hmac.compare_digest(expected, mac):
-        raise ValueError("authentication failed")
-    payload = _stream_xor(enc_key, nonce, ciphertext)
-    name, body = _unpack_payload(payload)
-    return name, body
 
 
 def _pick_decrypted_path(parent: Path, name: str) -> Path:
@@ -2247,13 +2131,6 @@ _POST_MAX_NAME_BYTES = 255
 _POST_MAX_MIME_BYTES = 127
 _POST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-
-
-def _urlsafe_b64decode_loose(s: str) -> bytes:
-    """Decode URL-safe base64, tolerating missing padding."""
-    s = s.strip()
-    pad = (-len(s)) % 4
-    return base64.urlsafe_b64decode(s + "=" * pad)
 
 
 # --- channel password -> keys ---
@@ -3362,35 +3239,6 @@ def _format_join_token(host: str, secret: str) -> str:
     return f"{host}#{secret}"
 
 
-def _parse_join_token(token: str) -> tuple[str, str]:
-    """Parse `host#secret`. Raises NomnomError on anything malformed.
-
-    Strict: rejects schemes, paths, ports, embedded whitespace, multiple `#`,
-    or empty halves. The point is to refuse anything that isn't a bare-host
-    rendezvous string so we can keep `https://{host}` substitution safe."""
-    if not isinstance(token, str):
-        raise NomnomError("join token must be a string")
-    token = token.strip()
-    if not token:
-        raise NomnomError("join token is empty")
-    if token.count("#") != 1:
-        raise NomnomError(
-            "join token must contain exactly one '#' separating host and secret",
-        )
-    host, secret = token.split("#", 1)
-    if not host:
-        raise NomnomError("join token has empty host")
-    if not secret:
-        raise NomnomError("join token has empty secret")
-    if "://" in host or "/" in host or ":" in host:
-        raise NomnomError(
-            f"join token host must be bare (no scheme/port/path): {host!r}",
-        )
-    if any(c.isspace() for c in host) or any(c.isspace() for c in secret):
-        raise NomnomError("join token must not contain whitespace")
-    return host, secret
-
-
 # --- HMAC + HTTP ---
 
 
@@ -3751,18 +3599,6 @@ def _relay_list_members(
         "GET",
         f"/feeds/{feed_id}/members{_qs(wait=wait_ms, since=since_ts)}",
     )
-
-
-def _relay_close_feed(relay: dict, feed_id: str, auth_key: bytes) -> None:
-    status, data = _feed_request(
-        relay,
-        auth_key,
-        "DELETE",
-        f"/feeds/{feed_id}",
-    )
-    if status in (204, 404):
-        return
-    _raise_feed_error(status, data)
 
 
 def _slot_path(feed_id: str, slot_id: str, rev: int = 1) -> str:
@@ -6937,40 +6773,6 @@ def cmd_relay(args) -> int:
     return handlers[action](args)
 
 
-def _ensure_relay_configured(*, interactive: bool = True) -> dict | None:
-    """Return loaded relay config; prompt to run init if missing.
-
-    `interactive=False` (TUI callers) skips the input() prompt entirely and
-    raises NomnomError so the caller surfaces a clean error — calling input()
-    while curses owns the terminal would hang the TUI. The TUI flag
-    (`_in_tui()`) also forces non-interactive even if the caller forgot to
-    pass it.
-
-    None means the CLI caller should bail (rc=2) — the user declined or the
-    inline setup failed.
-    """
-    cfg = _load_relay_config()
-    if cfg is not None:
-        return cfg
-    hint = "run `nomnom init` (first device) or `nomnom join` (other devices)"
-    if not interactive or _in_tui():
-        raise NomnomError(f"no relay configured. {hint}.")
-    if not sys.stdin.isatty():
-        sys.stderr.write(f"error: no relay configured. {hint}.\n")
-        return None
-    sys.stderr.write("no relay configured. set one up now? [Y/n]: ")
-    sys.stderr.flush()
-    try:
-        ans = input().strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        sys.stderr.write("\n")
-        return None
-    if ans not in ("", "y", "yes"):
-        sys.stderr.write(f"{hint}.\n")
-        return None
-    return _cmd_relay_init_interactive()
-
-
 def _wrangler_deploy_hint(secret: str) -> str:
     """The two-line `wrangler secret put / deploy` hint shown on the Worker side."""
     return (
@@ -7332,18 +7134,6 @@ def _cmd_relay_clear(_args) -> int:
     _relay_clear_config()
     sys.stderr.write("cleared.\n")
     return 0
-
-
-def _resolve_nomnom_dir() -> Path:
-    """Return the config dir path WITHOUT creating it.
-
-    `_nomnom_config_dir` has a `mkdir` side effect; `cmd_reset` needs to
-    detect "nothing to reset" and refuse the prompt on a missing dir, so
-    it can't use that helper.
-    """
-    base = os.environ.get("XDG_CONFIG_HOME")
-    root = Path(base) if base else Path.home() / ".config"
-    return root / "nomnom"
 
 
 def cmd_reset(_args) -> int:
