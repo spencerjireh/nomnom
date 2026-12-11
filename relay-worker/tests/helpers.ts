@@ -3,20 +3,24 @@
 // out of sync with the production code they're checking.
 
 import {
+  BODY_HASH_HEADER,
   bytesToHex,
   hexToBytes,
   hmacSha256Hex,
-  urlsafeBase64Encode,
+  sha256Hex,
+  signedMessage,
 } from "../src/crypto-util";
 import type { Feed } from "../src/feed";
 import type { AuthLimiter } from "../src/limiter";
 import { env, SELF } from "cloudflare:test";
 
-declare module "cloudflare:test" {
-  interface ProvidedEnv {
-    BUCKET: R2Bucket;
-    FEED: DurableObjectNamespace<Feed>;
-    AUTH_LIMITER: DurableObjectNamespace<AuthLimiter>;
+declare global {
+  namespace Cloudflare {
+    interface Env {
+      BUCKET: R2Bucket;
+      FEED: DurableObjectNamespace<Feed>;
+      AUTH_LIMITER: DurableObjectNamespace<AuthLimiter>;
+    }
   }
 }
 
@@ -46,80 +50,76 @@ export function randomFeedId(): string {
   return randomBase64(16);
 }
 
-function pathOnly(p: string): string {
-  const q = p.indexOf("?");
-  return q < 0 ? p : p.slice(0, q);
+type Body = string | Uint8Array;
+
+export interface SignOpts {
+  body?: Body;
+  // Send this Content-Length instead of the body's real length.
+  contentLength?: number;
+  tsOverride?: number;
+  // Leave out, or lie about, the body hash header.
+  bodyHash?: string | null;
+  ip?: string;
 }
 
-export async function signedHmacRequest(
+// Build a request signed the way the clients sign: the MAC covers the method,
+// path, query, timestamp and the SHA-256 of the body.
+async function signed(
+  scheme: string,
+  key: Uint8Array | string,
   method: string,
   path: string,
-  opts: {
-    body?: BodyInit;
-    contentLength?: number;
-    tsOverride?: number;
-    secret?: string;
-  } = {},
+  opts: SignOpts,
 ): Promise<Request> {
+  const url = new URL(`${BASE}${path}`);
   const ts = opts.tsOverride ?? Math.floor(Date.now() / 1000);
-  const msg = `${method}\n${pathOnly(path)}\n${ts}`;
-  const mac = await hmacSha256Hex(opts.secret ?? TEST_SECRET, msg);
-  const headers: Record<string, string> = {
-    Authorization: `${HMAC_PREFIX} ${ts}:${mac}`,
-  };
-  if (opts.contentLength !== undefined) {
-    headers["Content-Length"] = String(opts.contentLength);
+  const hash = opts.body === undefined ? "" : await sha256Hex(opts.body);
+  const mac = await hmacSha256Hex(key, signedMessage(method, url, String(ts), hash));
+  const headers: Record<string, string> = { Authorization: `${scheme} ${ts}:${mac}` };
+  const declared = opts.bodyHash === undefined ? hash : opts.bodyHash;
+  if (declared) headers[BODY_HASH_HEADER] = declared;
+  if (opts.ip !== undefined) headers["CF-Connecting-IP"] = opts.ip;
+  if (opts.body !== undefined) {
+    const len = typeof opts.body === "string" ? new TextEncoder().encode(opts.body).byteLength : opts.body.byteLength;
+    headers["Content-Length"] = String(opts.contentLength ?? len);
   }
-  return new Request(`${BASE}${path}`, {
-    method,
-    headers,
-    body: opts.body,
-  });
+  return new Request(url, { method, headers, body: opts.body });
 }
 
-export async function signedFeedRequest(
+export function signedHmacRequest(
+  method: string,
+  path: string,
+  opts: SignOpts & { secret?: string } = {},
+): Promise<Request> {
+  return signed(HMAC_PREFIX, opts.secret ?? TEST_SECRET, method, path, opts);
+}
+
+export function signedFeedRequest(
   method: string,
   path: string,
   feedId: string,
-  opts: { body?: BodyInit; contentLength?: number; ip?: string } = {},
+  opts: SignOpts = {},
 ): Promise<Request> {
-  const ts = Math.floor(Date.now() / 1000);
-  const msg = `${method}\n${pathOnly(path)}\n${ts}`;
-  const mac = await hmacSha256Hex(authKeyFor(feedId), msg);
-  const headers: Record<string, string> = {
-    Authorization: `${FEED_KEY_PREFIX} ${ts}:${mac}`,
-  };
-  if (opts.ip !== undefined) headers["CF-Connecting-IP"] = opts.ip;
-  if (opts.contentLength !== undefined) {
-    headers["Content-Length"] = String(opts.contentLength);
-  }
-  return new Request(`${BASE}${path}`, {
-    method,
-    headers,
-    body: opts.body,
-  });
+  return signed(FEED_KEY_PREFIX, authKeyFor(feedId), method, path, opts);
 }
 
-// Build a /ws URL carrying the feed-key MAC in the `?auth=` query param (the
-// shape a browser WebSocket must use, since it can't set headers). `tsOverride`
-// lets a test forge an out-of-window timestamp to exercise the clock-skew gate.
 export async function feedWsUrl(
   feedId: string,
   sinceSeq = 0,
   opts: { tsOverride?: number; macOverride?: string } = {},
 ): Promise<string> {
-  const path = `/feeds/${feedId}/ws`;
+  const url = new URL(`${BASE}/feeds/${feedId}/ws?since=${sinceSeq}`);
   const ts = opts.tsOverride ?? Math.floor(Date.now() / 1000);
   const mac =
     opts.macOverride ??
-    (await hmacSha256Hex(authKeyFor(feedId), `GET\n${path}\n${ts}`));
-  return `${BASE}${path}?since=${sinceSeq}&auth=${ts}:${mac}`;
+    (await hmacSha256Hex(authKeyFor(feedId), signedMessage("GET", url, String(ts), "")));
+  return `${url.toString()}&auth=${ts}:${mac}`;
 }
 
 export interface WsFrame {
   type: string;
   seq?: number;
-  slot_id?: string;
+  post_id?: string;
   created_at?: number;
   size?: number;
   rev?: number;
@@ -127,6 +127,7 @@ export interface WsFrame {
   deleted?: number;
   action?: string;
   member?: { member_id: string; name: string };
+  cursor?: number;
 }
 
 export interface OpenWs {
@@ -188,17 +189,15 @@ export async function openFeedWs(url: string): Promise<OpenWs> {
   };
 }
 
-export async function putSlot(
+export async function putPost(
   feedId: string,
-  slotId: string,
+  postId: string,
   body = "p",
 ): Promise<Response> {
   const bytes = new TextEncoder().encode(body);
   return SELF.fetch(
-    await signedFeedRequest("PUT", `/feeds/${feedId}/slots/${slotId}`, feedId, {
-      body: bytes,
-      contentLength: bytes.byteLength,
-    }),
+    await signedFeedRequest("PUT", `/feeds/${feedId}/posts/${postId}`, feedId, {
+      body: bytes}),
   );
 }
 
@@ -215,7 +214,9 @@ export function randomMemberId(): string {
 export function randomBase64(byteLen: number): string {
   const bytes = new Uint8Array(byteLen);
   crypto.getRandomValues(bytes);
-  return urlsafeBase64Encode(bytes);
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
 export interface MintedFeed {

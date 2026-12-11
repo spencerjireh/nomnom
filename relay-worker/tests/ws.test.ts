@@ -5,7 +5,7 @@ import {
   feedWsUrl,
   mintFeed,
   openFeedWs,
-  putSlot,
+  putPost,
   randomBase64,
   randomFeedId,
   randomMemberId,
@@ -39,13 +39,13 @@ describe("GET /feeds/:id/ws (WebSocket push)", () => {
 
   it("replays posts with seq > since on connect, in order", async () => {
     const m = await mintFeed(SELF);
-    await putSlot(m.feed_id, "back-1");
-    await putSlot(m.feed_id, "back-2");
+    await putPost(m.feed_id, "back-1");
+    await putPost(m.feed_id, "back-2");
     const conn = await openFeedWs(await feedWsUrl(m.feed_id, 0));
     try {
       const frames = await conn.next(2);
       expect(frames.map((f) => f.type)).toEqual(["post", "post"]);
-      expect(frames.map((f) => f.slot_id)).toEqual(["back-1", "back-2"]);
+      expect(frames.map((f) => f.post_id)).toEqual(["back-1", "back-2"]);
       expect(frames.map((f) => f.seq)).toEqual([1, 2]);
     } finally {
       conn.close();
@@ -54,14 +54,14 @@ describe("GET /feeds/:id/ws (WebSocket push)", () => {
 
   it("respects the since cursor", async () => {
     const m = await mintFeed(SELF);
-    await putSlot(m.feed_id, "old");
+    await putPost(m.feed_id, "old");
     const conn = await openFeedWs(await feedWsUrl(m.feed_id, 1));
     try {
       const none = await conn.next(1, 800);
       expect(none).toEqual([]);
-      await putSlot(m.feed_id, "new");
+      await putPost(m.feed_id, "new");
       const frames = await conn.next(1);
-      expect(frames.map((f) => f.slot_id)).toEqual(["new"]);
+      expect(frames.map((f) => f.post_id)).toEqual(["new"]);
       expect(frames[0].seq).toBe(2);
     } finally {
       conn.close();
@@ -72,9 +72,9 @@ describe("GET /feeds/:id/ws (WebSocket push)", () => {
     const m = await mintFeed(SELF);
     const conn = await openFeedWs(await feedWsUrl(m.feed_id));
     try {
-      await putSlot(m.feed_id, "live-1");
+      await putPost(m.feed_id, "live-1");
       const frames = await conn.next(1);
-      expect(frames[0]).toMatchObject({ type: "post", slot_id: "live-1", seq: 1 });
+      expect(frames[0]).toMatchObject({ type: "post", post_id: "live-1", seq: 1 });
       expect(typeof frames[0].created_at).toBe("number");
     } finally {
       conn.close();
@@ -117,23 +117,23 @@ describe("GET /feeds/:id/ws (WebSocket push)", () => {
 
   it("pushes edits and pins as post frames carrying the row's new state", async () => {
     const m = await mintFeed(SELF);
-    await putSlot(m.feed_id, "note");
+    await putPost(m.feed_id, "note");
     const conn = await openFeedWs(await feedWsUrl(m.feed_id, 1));
     try {
       const body = new TextEncoder().encode("edited");
       await SELF.fetch(
-        await signedFeedRequest("PUT", `/feeds/${m.feed_id}/slots/note/rev/2`, m.feed_id, {
+        await signedFeedRequest("PUT", `/feeds/${m.feed_id}/posts/note/rev/2`, m.feed_id, {
           body,
           contentLength: body.byteLength,
         }),
       );
       await SELF.fetch(
-        await signedFeedRequest("PUT", `/feeds/${m.feed_id}/slots/note/pin`, m.feed_id),
+        await signedFeedRequest("PUT", `/feeds/${m.feed_id}/posts/note/pin`, m.feed_id),
       );
       const frames = await conn.next(2);
       expect(frames).toMatchObject([
-        { type: "post", slot_id: "note", seq: 2, rev: 2, size: 6, pinned: 0, deleted: 0 },
-        { type: "post", slot_id: "note", seq: 3, rev: 2, pinned: 1 },
+        { type: "post", post_id: "note", seq: 2, rev: 2, size: 6, pinned: 0, deleted: 0 },
+        { type: "post", post_id: "note", seq: 3, rev: 2, pinned: 1 },
       ]);
     } finally {
       conn.close();
@@ -142,13 +142,13 @@ describe("GET /feeds/:id/ws (WebSocket push)", () => {
 
   it("a reconnect replays only the latest state of a changed post", async () => {
     const m = await mintFeed(SELF);
-    await putSlot(m.feed_id, "a");
-    await putSlot(m.feed_id, "b");
-    await SELF.fetch(await signedFeedRequest("PUT", `/feeds/${m.feed_id}/slots/a/pin`, m.feed_id));
+    await putPost(m.feed_id, "a");
+    await putPost(m.feed_id, "b");
+    await SELF.fetch(await signedFeedRequest("PUT", `/feeds/${m.feed_id}/posts/a/pin`, m.feed_id));
     const conn = await openFeedWs(await feedWsUrl(m.feed_id, 0));
     try {
       const frames = await conn.next(2);
-      expect(frames.map((f) => [f.slot_id, f.seq])).toEqual([
+      expect(frames.map((f) => [f.post_id, f.seq])).toEqual([
         ["b", 2],
         ["a", 3],
       ]);
@@ -159,14 +159,14 @@ describe("GET /feeds/:id/ws (WebSocket push)", () => {
 
   it("a deleted post arrives as a post frame with deleted: 1", async () => {
     const m = await mintFeed(SELF);
-    await putSlot(m.feed_id, "doomed");
+    await putPost(m.feed_id, "doomed");
     const conn = await openFeedWs(await feedWsUrl(m.feed_id, 1));
     try {
       await SELF.fetch(
-        await signedFeedRequest("DELETE", `/feeds/${m.feed_id}/slots/doomed`, m.feed_id),
+        await signedFeedRequest("DELETE", `/feeds/${m.feed_id}/posts/doomed`, m.feed_id),
       );
       const [del] = await conn.next(1);
-      expect(del).toMatchObject({ type: "post", slot_id: "doomed", seq: 2, deleted: 1, size: 0 });
+      expect(del).toMatchObject({ type: "post", post_id: "doomed", seq: 2, deleted: 1, size: 0 });
     } finally {
       conn.close();
     }
@@ -177,11 +177,11 @@ describe("GET /feeds/:id/ws (WebSocket push)", () => {
     const a = await openFeedWs(await feedWsUrl(m.feed_id));
     const b = await openFeedWs(await feedWsUrl(m.feed_id));
     try {
-      await putSlot(m.feed_id, "fanout");
+      await putPost(m.feed_id, "fanout");
       const [fa] = await a.next(1);
       const [fb] = await b.next(1);
-      expect(fa.slot_id).toBe("fanout");
-      expect(fb.slot_id).toBe("fanout");
+      expect(fa.post_id).toBe("fanout");
+      expect(fb.post_id).toBe("fanout");
     } finally {
       a.close();
       b.close();

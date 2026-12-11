@@ -1,54 +1,58 @@
 // Per-feed Durable Object: the single owner of everything about one feed.
 //
-// SQLite holds the post index, the attachment index, the member roster, and
-// the feed's own bookkeeping. R2 holds ciphertext only (post bodies and
-// attachment blobs); nothing ever lists the bucket. The object also owns the
-// live connections: hibernatable WebSockets for the web client and awaited
-// long-polls for the CLI. Posts are kept until deleted; nothing expires.
+// SQLite (src/feed-schema.ts) holds the post index, the attachment index, the
+// device roster and the feed's bookkeeping. R2 holds ciphertext only: post
+// bodies and attachment blobs. The object also owns the live connections:
+// hibernatable WebSockets for the web client and parked long-polls for the
+// CLI. Posts are kept until deleted; nothing expires.
 //
-// Tables (created by `create()`, or brought up to date by `migrate()`):
-//   feed    (feed_id, auth_key, schema, created_at, last_used_at, seq)  one row
-//   members (member_id PK, card, identity_pubkey, name, joined_at)
-//   posts   (slot_id PK, seq UNIQUE, created_at, size, rev, pinned, deleted)
-//   blobs   (slot_id, blob_id, size, created_at; PK (slot_id, blob_id))
+// Keeping the two stores in step
+// ------------------------------
+// SQLite writes are transactional; R2 writes are not, and either side can
+// fail between the two. The rules that keep a failure harmless:
 //
-// `feed.seq` is the change counter. Every mutation of a post (create, edit,
-// pin, unpin, delete) takes the next value and stamps it on the row, in one
-// transaction, so a client that asks for "rows with seq > my cursor" learns
-// of edits and deletes as well as new posts. A deleted post stays as a
-// tombstone row (`deleted = 1`, size 0) for exactly that reason.
+// 1. Going in, write R2 first and the row second. A crash in between leaves
+//    an object no row points at. The retry overwrites it (an id is only
+//    "taken" once its row exists), and if no retry comes the sweep removes it.
+// 2. Going out, change the row first and queue the object's key in the `gc`
+//    table in the same transaction. Deleting from R2 then happens right away
+//    and, if that fails, again from the alarm until it succeeds.
+// 3. Once a day the alarm lists the feed's R2 prefix and queues every object
+//    that no row accounts for and that is older than a day. That catches
+//    whatever rules 1 and 2 could not.
 //
-// `feed_id` is stored because `ctx.id.name` is undefined inside the object.
-// `auth_key` (hex) is what the Worker checks request MACs against; it is a
-// password-derived value that cannot decrypt anything.
+// So the failure mode is always "an unreferenced object lingers for a while",
+// never "a row points at nothing".
 //
-// Ordering rule for anything that touches both stores: write R2 before the
-// row on the way in, and change the row before R2 on the way out. A crash in
-// between then leaves an unreferenced object (a leak), never a row that
-// points at nothing.
-//
-// Expected failures cross the RPC boundary as `DoResult` (throws lose their
-// class over RPC and the Worker maps them to 502).
+// Durable Object input gates serialise storage operations but not R2 I/O, so
+// two requests can interleave across an `await bucket.put(...)`. `busy` holds
+// every post id, blob id and R2 key with I/O in flight; a second writer to
+// the same thing is refused before it touches R2.
 
 import { DurableObject } from "cloudflare:workers";
-import { errorResponse, MAX_BUDGET_MS, parseSince } from "./http";
+import { BODY_HASH_HEADER } from "./crypto-util";
+import { errorResponse, errorText, feedTag, log, parseCount } from "./http";
+import { POST_COLS, SCHEMA, createTables, loadFeed } from "./feed-schema";
 import {
-  BLOB_ORPHAN_SEC,
   DEFAULT_QUOTA_BYTES,
   LIST_LIMIT_DEFAULT,
   LIST_LIMIT_MAX,
   MAX_MEMBER_COUNT,
+  ORPHAN_AGE_SEC,
+  SWEEP_INTERVAL_SEC,
   TOUCH_THROTTLE_SEC,
   blobKey,
   fail,
+  feedPrefix,
   ok,
-  slotKey,
+  postKey,
   type DoResult,
   type MemberCard,
   type MemberRow,
   type PostRow,
   type WsFrame,
 } from "./feed-types";
+import { Waiters } from "./waiters";
 
 interface FeedEnv {
   BUCKET: R2Bucket;
@@ -56,16 +60,10 @@ interface FeedEnv {
   FEED_QUOTA_BYTES?: string;
 }
 
-const SCHEMA = 2;
-const POST_COLS = "seq, slot_id, created_at, size, rev, pinned, deleted";
-
-interface Waiter {
-  resolve: () => void;
-  timer: ReturnType<typeof setTimeout>;
-}
-
-// R2 bulk delete accepts up to this many keys per call.
-const R2_DELETE_BATCH = 1000;
+// R2 bulk delete and list both work in pages of up to 1000 keys.
+const R2_PAGE = 1000;
+// How soon the alarm retries R2 work that just failed.
+const RETRY_SEC = 600;
 
 function nowSec(): number {
   return Math.floor(Date.now() / 1000);
@@ -81,64 +79,57 @@ function closeQuietly(ws: WebSocket, code: number, reason: string): void {
 }
 
 export class Feed extends DurableObject<FeedEnv> {
-  // True once `create()` has run and until a purge. Every entry point 404s
-  // when false and writes nothing, so a stray authed request to a never-minted
-  // or already-purged id leaves zero storage behind.
-  private live: boolean;
+  // True from `create()` until a purge begins. Every entry point answers 404
+  // when false and writes nothing, so a request to a never-created or deleted
+  // id leaves no storage behind.
+  private live = false;
+  // A purge has begun and its R2 deletes are not finished (see `purge`).
+  private purging = false;
+  // Storage was written by a newer Worker; refuse everything (see SCHEMA).
+  private newer = false;
+  // Storage holds tables from an older schema; `create()` wipes it first.
+  private stale = false;
+
   private feedId = "";
   private authKeyHex = "";
   private createdAt = 0;
   private lastUsedAt = 0;
-  // The change counter (mirrors feed.seq) and the bytes held in R2 (mirrors
-  // SUM(size) over posts and blobs). `reserved` is the declared size of
-  // uploads still streaming, so concurrent uploads cannot jointly overshoot.
+  // Mirrors of feed.seq and feed.member_seq.
   private seq = 0;
+  private memberSeq = 0;
+  // Bytes held in R2 (mirrors SUM(size) over posts and blobs), and the
+  // declared size of uploads still streaming, so that concurrent uploads
+  // cannot jointly overshoot the quota.
   private used = 0;
   private reserved = 0;
   private quota: number;
-  // Long-poll waiters. Only meaningful while an RPC is in flight, which blocks
-  // hibernation, so losing them on eviction is safe (the caller's RPC rejects
-  // and its retry loop reconnects).
-  private slotWaiters = new Set<Waiter>();
-  private memberWaiters = new Set<Waiter>();
-  // Slot ids (and `slot/blob` pairs) with an R2 put or delete in flight. DO
-  // input gates serialise storage ops but NOT R2 I/O, so two writes to one id
-  // can interleave across `await bucket.put`; the loser must be refused before
-  // it touches R2 or its cleanup would delete the winner's object.
-  private pendingSlots = new Set<string>();
+
+  private postWaiters = new Waiters();
+  private memberWaiters = new Waiters();
+  private busy = new Set<string>();
 
   constructor(ctx: DurableObjectState, env: FeedEnv) {
     super(ctx, env);
     const q = Number.parseInt(env.FEED_QUOTA_BYTES ?? "", 10);
     this.quota = Number.isFinite(q) && q > 0 ? q : DEFAULT_QUOTA_BYTES;
-    // The feed row exists iff `create()` ran, so a "no such table" throw is
-    // the not-live signal. A feed left over from the pre-password relay has
-    // no auth_key column, throws the same way, and so reads as not live.
-    type FeedRow = {
-      feed_id: string;
-      auth_key: string;
-      schema: number;
-      created_at: number;
-      last_used_at: number;
-    };
-    let row: FeedRow | null;
-    try {
-      row = ctx.storage.sql
-        .exec<FeedRow>(
-          "SELECT feed_id, auth_key, schema, created_at, last_used_at FROM feed",
-        )
-        .one();
-    } catch {
-      row = null;
-    }
-    this.live = row !== null;
-    if (row) {
+
+    const loaded = loadFeed(ctx.storage.sql);
+    if (loaded.state === "newer") {
+      this.newer = true;
+      log("feed-schema-newer", { found: loaded.schema, supported: SCHEMA });
+    } else if (loaded.state === "stale") {
+      this.stale = true;
+    } else if (loaded.state === "ok") {
+      const row = loaded.row;
       this.feedId = row.feed_id;
       this.authKeyHex = row.auth_key;
       this.createdAt = row.created_at;
       this.lastUsedAt = row.last_used_at;
-      if (row.schema < SCHEMA) this.migrate();
-      this.loadCounters();
+      this.seq = row.seq;
+      this.memberSeq = row.member_seq;
+      this.purging = row.purging === 1;
+      this.live = !this.purging;
+      if (this.live) this.loadUsed();
     }
     // Answer client keepalives at the edge without waking the object.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
@@ -148,62 +139,14 @@ export class Feed extends DurableObject<FeedEnv> {
     return this.ctx.storage.sql;
   }
 
-  private createPostTables(): void {
-    this.sql.exec(
-      `CREATE TABLE posts (
-         slot_id TEXT PRIMARY KEY,
-         seq INTEGER NOT NULL UNIQUE,
-         created_at INTEGER NOT NULL,
-         size INTEGER NOT NULL,
-         rev INTEGER NOT NULL DEFAULT 1,
-         pinned INTEGER NOT NULL DEFAULT 0,
-         deleted INTEGER NOT NULL DEFAULT 0
-       )`,
-    );
-    this.sql.exec(
-      `CREATE TABLE blobs (
-         slot_id TEXT NOT NULL,
-         blob_id TEXT NOT NULL,
-         size INTEGER NOT NULL,
-         created_at INTEGER NOT NULL,
-         PRIMARY KEY (slot_id, blob_id)
-       )`,
-    );
+  // Why a request cannot be served, or null when the feed is live.
+  private refusal(): { status: number; error: string } | null {
+    if (this.newer) return { status: 503, error: "relay-outdated" };
+    if (!this.live) return { status: 404, error: "feed-not-found" };
+    return null;
   }
 
-  // Schema 1 -> 2, in place and in one transaction: `posts` was an
-  // append-only (seq AUTOINCREMENT, slot_id, created_at, size). Existing rows
-  // keep their seq (clients hold cursors into it) and become revision 1.
-  private migrate(): void {
-    this.ctx.storage.transactionSync(() => {
-      // The counter must start at or above every seq ever handed out, not
-      // just the highest surviving one: a client whose cursor sits on a
-      // since-deleted top post would otherwise miss the next change.
-      let top = this.sql
-        .exec<{ n: number }>("SELECT COALESCE(MAX(seq), 0) AS n FROM posts")
-        .one().n;
-      try {
-        const hw = this.sql
-          .exec<{ seq: number }>("SELECT seq FROM sqlite_sequence WHERE name = 'posts'")
-          .toArray();
-        if (hw.length > 0) top = Math.max(top, hw[0].seq);
-      } catch {
-        // sqlite_sequence not readable here: MAX(seq) it is.
-      }
-      this.sql.exec("ALTER TABLE posts RENAME TO posts_v1");
-      this.createPostTables();
-      this.sql.exec(
-        `INSERT INTO posts (slot_id, seq, created_at, size)
-         SELECT slot_id, seq, created_at, size FROM posts_v1`,
-      );
-      this.sql.exec("DROP TABLE posts_v1");
-      this.sql.exec("ALTER TABLE feed ADD COLUMN seq INTEGER NOT NULL DEFAULT 0");
-      this.sql.exec("UPDATE feed SET seq = ?, schema = ?", top, SCHEMA);
-    });
-  }
-
-  private loadCounters(): void {
-    this.seq = this.sql.exec<{ seq: number }>("SELECT seq FROM feed").one().seq;
+  private loadUsed(): void {
     this.used = this.sql
       .exec<{ n: number }>(
         `SELECT (SELECT COALESCE(SUM(size), 0) FROM posts)
@@ -212,17 +155,33 @@ export class Feed extends DurableObject<FeedEnv> {
       .one().n;
   }
 
-  // Take the next change number. Call inside the transaction that stamps it
-  // on a row, so the counter and the row cannot disagree.
+  // Take the next post change number. Call inside the transaction that
+  // stamps it on a row, so the counter and the row cannot disagree.
   private bumpSeq(): number {
     this.seq += 1;
     this.sql.exec("UPDATE feed SET seq = ?", this.seq);
     return this.seq;
   }
 
-  private postRow(slotId: string): PostRow | null {
+  private bumpMemberSeq(): number {
+    this.memberSeq += 1;
+    this.sql.exec("UPDATE feed SET member_seq = ?", this.memberSeq);
+    return this.memberSeq;
+  }
+
+  // Re-read the counters after a transaction rolled back under the mirrors.
+  private resyncCounters(): void {
+    const row = this.sql
+      .exec<{ seq: number; member_seq: number }>("SELECT seq, member_seq FROM feed")
+      .one();
+    this.seq = row.seq;
+    this.memberSeq = row.member_seq;
+    this.loadUsed();
+  }
+
+  private postRow(postId: string): PostRow | null {
     const rows = this.sql
-      .exec<PostRow>(`SELECT ${POST_COLS} FROM posts WHERE slot_id = ?`, slotId)
+      .exec<PostRow>(`SELECT ${POST_COLS} FROM posts WHERE post_id = ?`, postId)
       .toArray();
     return rows.length > 0 ? rows[0] : null;
   }
@@ -231,7 +190,15 @@ export class Feed extends DurableObject<FeedEnv> {
     return this.used + this.reserved + extra > this.quota;
   }
 
-  // ---------- RPC: feed lifecycle ----------
+  // Record activity, at most once per TOUCH_THROTTLE_SEC. Informational only
+  // (reported by /meta); nothing expires on it.
+  private touch(now: number): void {
+    if (now - this.lastUsedAt < TOUCH_THROTTLE_SEC) return;
+    this.sql.exec("UPDATE feed SET last_used_at = ?", now);
+    this.lastUsedAt = now;
+  }
+
+  // ---------- feed lifecycle ----------
 
   async create(
     feedId: string,
@@ -239,31 +206,19 @@ export class Feed extends DurableObject<FeedEnv> {
     card: MemberCard,
     cardJson: string,
   ): Promise<DoResult<{ created_at: number }>> {
+    if (this.newer) return fail(503, "relay-outdated");
     if (this.live) return fail(409, "feed-exists");
+    if (this.purging) return fail(503, "feed-purging");
+    if (this.stale) {
+      await this.ctx.storage.deleteAll();
+      this.stale = false;
+    }
     const now = nowSec();
     this.ctx.storage.transactionSync(() => {
+      createTables(this.sql);
       this.sql.exec(
-        `CREATE TABLE feed (
-           feed_id TEXT NOT NULL,
-           auth_key TEXT NOT NULL,
-           schema INTEGER NOT NULL DEFAULT 1,
-           created_at INTEGER NOT NULL,
-           last_used_at INTEGER NOT NULL,
-           seq INTEGER NOT NULL DEFAULT 0
-         )`,
-      );
-      this.sql.exec(
-        `CREATE TABLE members (
-           member_id TEXT PRIMARY KEY,
-           card TEXT NOT NULL,
-           identity_pubkey TEXT NOT NULL,
-           name TEXT NOT NULL,
-           joined_at INTEGER NOT NULL
-         )`,
-      );
-      this.createPostTables();
-      this.sql.exec(
-        "INSERT INTO feed (feed_id, auth_key, schema, created_at, last_used_at) VALUES (?, ?, ?, ?, ?)",
+        `INSERT INTO feed (feed_id, auth_key, schema, created_at, last_used_at, member_seq)
+         VALUES (?, ?, ?, ?, ?, 1)`,
         feedId,
         authKeyHex,
         SCHEMA,
@@ -285,6 +240,7 @@ export class Feed extends DurableObject<FeedEnv> {
     this.createdAt = now;
     this.lastUsedAt = now;
     this.seq = 0;
+    this.memberSeq = 1;
     this.used = 0;
     return ok({ created_at: now });
   }
@@ -298,7 +254,8 @@ export class Feed extends DurableObject<FeedEnv> {
   async meta(): Promise<
     DoResult<{ created_at: number; last_used_at: number; used: number; quota: number }>
   > {
-    if (!this.live) return fail(404, "feed-not-found");
+    const no = this.refusal();
+    if (no) return fail(no.status, no.error);
     this.touch(nowSec());
     return ok({
       created_at: this.createdAt,
@@ -308,17 +265,48 @@ export class Feed extends DurableObject<FeedEnv> {
     });
   }
 
-  // DELETE /feeds/:id — everything goes: rows, blobs, sockets.
+  // DELETE /feeds/:id. The feed is gone for every caller as soon as this
+  // returns; the R2 objects follow. The `purging` flag is persisted first, so
+  // if deleting from R2 fails (or the object is evicted half way) the alarm
+  // carries on, and the feed can never come back to life with rows that point
+  // at deleted objects.
   async purge(): Promise<DoResult<null>> {
-    if (!this.live) return fail(404, "feed-not-found");
-    await this.purgeStorage();
+    const no = this.refusal();
+    if (no) return fail(no.status, no.error);
+    this.sql.exec("UPDATE feed SET purging = 1");
+    this.live = false;
+    this.purging = true;
+    for (const ws of this.ctx.getWebSockets()) closeQuietly(ws, 1000, "feed-deleted");
+    this.postWaiters.wake();
+    this.memberWaiters.wake();
+    try {
+      await this.finishPurge();
+    } catch (e) {
+      log("purge-deferred", { feed: feedTag(this.feedId), error: errorText(e) });
+      await this.ctx.storage.setAlarm(Date.now() + 60_000);
+    }
     return ok(null);
   }
 
-  // ---------- RPC: members ----------
+  // Delete everything under the feed's R2 prefix (listed, so leaked objects
+  // go too), then the object's own storage.
+  private async finishPurge(): Promise<void> {
+    const prefix = feedPrefix(this.feedId);
+    for (;;) {
+      const page = await this.env.BUCKET.list({ prefix, limit: R2_PAGE });
+      if (page.objects.length === 0) break;
+      await this.env.BUCKET.delete(page.objects.map((o) => o.key));
+    }
+    await this.ctx.storage.deleteAlarm();
+    await this.ctx.storage.deleteAll();
+    this.purging = false;
+  }
+
+  // ---------- members ----------
 
   async putMember(card: MemberCard, cardJson: string): Promise<DoResult<null>> {
-    if (!this.live) return fail(404, "feed-not-found");
+    const no = this.refusal();
+    if (no) return fail(no.status, no.error);
     const now = nowSec();
     this.touch(now);
     // One scan (the roster is at most 64 rows) answers both "is this an
@@ -330,411 +318,376 @@ export class Feed extends DurableObject<FeedEnv> {
       )
       .one();
     if (!known && n >= MAX_MEMBER_COUNT) return fail(409, "feed-full");
-    // A re-PUT (rename/rekey) overwrites the card and bumps joined_at, which is
-    // what wakes a members long-poll and what the `fresh` filter keys on.
-    this.sql.exec(
-      `INSERT INTO members (member_id, card, identity_pubkey, name, joined_at)
-       VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(member_id) DO UPDATE SET
-         card = excluded.card,
-         identity_pubkey = excluded.identity_pubkey,
-         name = excluded.name,
-         joined_at = excluded.joined_at`,
-      card.member_id,
-      cardJson,
-      card.identity_pubkey,
-      card.name,
-      now,
-    );
-    this.broadcast({
-      type: "member",
-      action: "join",
-      member: { ...card, joined_at: now },
+    // A repeat PUT renames the device; it keeps its original joined_at.
+    const cursor = this.ctx.storage.transactionSync(() => {
+      this.sql.exec(
+        `INSERT INTO members (member_id, card, identity_pubkey, name, joined_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(member_id) DO UPDATE SET
+           card = excluded.card,
+           identity_pubkey = excluded.identity_pubkey,
+           name = excluded.name`,
+        card.member_id,
+        cardJson,
+        card.identity_pubkey,
+        card.name,
+        now,
+      );
+      return this.bumpMemberSeq();
     });
-    this.wake(this.memberWaiters);
+    const member = this.sql
+      .exec<MemberRow>(
+        "SELECT member_id, identity_pubkey, name, joined_at FROM members WHERE member_id = ?",
+        card.member_id,
+      )
+      .one();
+    this.broadcast({ type: "member", action: "join", member, cursor });
+    this.memberWaiters.wake();
     return ok(null);
   }
 
   async deleteMember(memberId: string): Promise<DoResult<null>> {
-    if (!this.live) return fail(404, "feed-not-found");
+    const no = this.refusal();
+    if (no) return fail(no.status, no.error);
     this.touch(nowSec());
-    const gone = this.sql
-      .exec<MemberRow>(
-        "DELETE FROM members WHERE member_id = ? RETURNING member_id, identity_pubkey, name, joined_at",
-        memberId,
-      )
-      .toArray();
+    let gone: MemberRow[] = [];
+    let cursor = this.memberSeq;
+    this.ctx.storage.transactionSync(() => {
+      gone = this.sql
+        .exec<MemberRow>(
+          "DELETE FROM members WHERE member_id = ? RETURNING member_id, identity_pubkey, name, joined_at",
+          memberId,
+        )
+        .toArray();
+      if (gone.length > 0) cursor = this.bumpMemberSeq();
+    });
     if (gone.length > 0) {
-      this.broadcast({ type: "member", action: "leave", member: gone[0] });
+      this.broadcast({ type: "member", action: "leave", member: gone[0], cursor });
+      this.memberWaiters.wake();
     }
     return ok(null);
   }
 
-  // `since` is a joined_at timestamp: the response always carries the full
-  // roster, `fresh` is only the wake-up hint for a long-poll.
+  // The whole roster plus the roster's change cursor. With `wait`, parks
+  // until the roster has changed since the caller's cursor.
   async listMembers(
-    sinceTs: number,
+    since: number,
     waitMs: number,
-  ): Promise<DoResult<{ members: MemberRow[]; fresh: MemberRow[] }>> {
-    const members = await this.longPoll(
-      this.memberWaiters,
-      waitMs,
-      () => this.queryMembers(),
-      (rows) => rows.some((m) => m.joined_at > sinceTs),
-    );
-    if (members === null) return fail(404, "feed-not-found");
-    return ok({ members, fresh: members.filter((m) => m.joined_at > sinceTs) });
-  }
-
-  private queryMembers(): MemberRow[] {
-    return this.sql
+  ): Promise<DoResult<{ members: MemberRow[]; cursor: number }>> {
+    const no = this.refusal();
+    if (no) return fail(no.status, no.error);
+    this.touch(nowSec());
+    if (this.memberSeq <= since && waitMs > 0) {
+      await this.memberWaiters.wait(waitMs);
+      if (!this.live) return fail(404, "feed-not-found");
+    }
+    const members = this.sql
       .exec<MemberRow>(
         "SELECT member_id, identity_pubkey, name, joined_at FROM members ORDER BY joined_at, member_id",
       )
       .toArray();
+    return ok({ members, cursor: this.memberSeq });
   }
 
-  // ---------- RPC: posts ----------
+  // ---------- posts ----------
 
   // Rows changed since the caller's cursor, oldest change first, at most
   // `limit` of them; `more` says another page is waiting (ask again with the
-  // last row's seq). Long-polls when there is nothing to return.
-  async listSlots(
-    sinceSeq: number,
+  // last row's seq). With `wait`, parks while there is nothing to return.
+  async listPosts(
+    since: number,
     waitMs: number,
     limit = LIST_LIMIT_DEFAULT,
-  ): Promise<DoResult<{ slots: PostRow[]; more: boolean }>> {
-    const n = Math.min(Math.max(Math.floor(limit) || LIST_LIMIT_DEFAULT, 1), LIST_LIMIT_MAX);
-    const rows = await this.longPoll(
-      this.slotWaiters,
-      waitMs,
-      () => this.querySlots(sinceSeq, n + 1),
-      (r) => r.length > 0,
-    );
-    if (rows === null) return fail(404, "feed-not-found");
-    return ok({ slots: rows.slice(0, n), more: rows.length > n });
-  }
-
-  // Shared long-poll shape: query; if nothing satisfies `ready` and the caller
-  // will wait, park until a writer wakes the set or the deadline passes, then
-  // query once more. A wake always coincides with a committed write, and the
-  // deadline path returns whatever is there (the client re-polls). Returns
-  // null if the feed is not live (including a purge during the wait).
-  private async longPoll<T>(
-    set: Set<Waiter>,
-    waitMs: number,
-    query: () => T[],
-    ready: (rows: T[]) => boolean,
-  ): Promise<T[] | null> {
-    if (!this.live) return null;
+  ): Promise<DoResult<{ posts: PostRow[]; more: boolean }>> {
+    const no = this.refusal();
+    if (no) return fail(no.status, no.error);
     this.touch(nowSec());
-    let rows = query();
-    if (!ready(rows) && waitMs > 0) {
-      await this.waitFor(set, waitMs);
-      if (!this.live) return null;
-      rows = query();
+    const n = Math.min(Math.max(Math.floor(limit) || LIST_LIMIT_DEFAULT, 1), LIST_LIMIT_MAX);
+    let rows = this.queryPosts(since, n + 1);
+    if (rows.length === 0 && waitMs > 0) {
+      await this.postWaiters.wait(waitMs);
+      if (!this.live) return fail(404, "feed-not-found");
+      rows = this.queryPosts(since, n + 1);
     }
-    return rows;
+    return ok({ posts: rows.slice(0, n), more: rows.length > n });
   }
 
-  private querySlots(sinceSeq: number, limit = -1): PostRow[] {
+  private queryPosts(since: number, limit: number): PostRow[] {
     return this.sql
-      .exec<PostRow>(
-        `SELECT ${POST_COLS} FROM posts WHERE seq > ? ORDER BY seq LIMIT ?`,
-        sinceSeq,
-        limit,
-      )
+      .exec<PostRow>(`SELECT ${POST_COLS} FROM posts WHERE seq > ? ORDER BY seq LIMIT ?`, since, limit)
       .toArray();
   }
 
   // Announce a row's new state to both kinds of listener.
   private published(row: PostRow): void {
     this.broadcast({ type: "post", ...row });
-    this.wake(this.slotWaiters);
+    this.postWaiters.wake();
   }
 
-  // DELETE /slots/:sid. The row becomes a tombstone (so other devices hear
+  // Is there a live row behind this download? The Worker asks before it
+  // streams an object straight from R2, so an object the index no longer
+  // accounts for (awaiting deletion, or leaked) is never served.
+  async readable(postId: string, rev: number, blobId: string | null): Promise<boolean> {
+    if (!this.live) return false;
+    const row = this.postRow(postId);
+    if (blobId === null) return row !== null && !row.deleted && row.rev === rev;
+    if (row?.deleted) return false;
+    return (
+      this.sql
+        .exec("SELECT 1 FROM blobs WHERE post_id = ? AND blob_id = ?", postId, blobId)
+        .toArray().length > 0
+    );
+  }
+
+  // DELETE /posts/:pid. The row becomes a tombstone (so other devices hear
   // about it through the cursor); the body and every attachment go.
-  async deletePost(slotId: string): Promise<DoResult<null>> {
-    if (!this.live) return fail(404, "feed-not-found");
+  async deletePost(postId: string): Promise<DoResult<null>> {
+    const no = this.refusal();
+    if (no) return fail(no.status, no.error);
     this.touch(nowSec());
-    if (this.pendingSlots.has(slotId)) return fail(409, "slot-busy");
-    const row = this.postRow(slotId);
+    if (this.busy.has(postId)) return fail(409, "post-busy");
+    const row = this.postRow(postId);
     if (row === null || row.deleted) return fail(404, "not-found");
-    const keys = [this.slotKey(slotId, row.rev)];
     let freed = row.size;
     let tomb!: PostRow;
     this.ctx.storage.transactionSync(() => {
+      const keys = [postKey(this.feedId, postId, row.rev)];
       for (const b of this.sql
         .exec<{ blob_id: string; size: number }>(
-          "DELETE FROM blobs WHERE slot_id = ? RETURNING blob_id, size",
-          slotId,
+          "DELETE FROM blobs WHERE post_id = ? RETURNING blob_id, size",
+          postId,
         )
         .toArray()) {
-        keys.push(blobKey(this.feedId, slotId, b.blob_id));
+        keys.push(blobKey(this.feedId, postId, b.blob_id));
         freed += b.size;
       }
       tomb = { ...row, seq: this.bumpSeq(), size: 0, pinned: 0, deleted: 1 };
       this.sql.exec(
-        "UPDATE posts SET seq = ?, size = 0, pinned = 0, deleted = 1 WHERE slot_id = ?",
+        "UPDATE posts SET seq = ?, size = 0, pinned = 0, deleted = 1 WHERE post_id = ?",
         tomb.seq,
-        slotId,
+        postId,
       );
+      this.queueGc(keys);
     });
     this.used -= freed;
     this.published(tomb);
-    // Hold the id while the objects go so nothing else writes under it.
-    this.pendingSlots.add(slotId);
-    try {
-      await this.deleteKeys(keys);
-    } finally {
-      this.pendingSlots.delete(slotId);
-    }
+    await this.drainGc();
     return ok(null);
   }
 
-  // PUT / DELETE /slots/:sid/pin. Idempotent: setting the state a post
+  // PUT / DELETE /posts/:pid/pin. Idempotent: setting the state a post
   // already has changes nothing and tells nobody.
-  async setPinned(slotId: string, pinned: boolean): Promise<DoResult<null>> {
-    if (!this.live) return fail(404, "feed-not-found");
+  async setPinned(postId: string, pinned: boolean): Promise<DoResult<null>> {
+    const no = this.refusal();
+    if (no) return fail(no.status, no.error);
     this.touch(nowSec());
-    const row = this.postRow(slotId);
+    const row = this.postRow(postId);
     if (row === null || row.deleted) return fail(404, "not-found");
     const want = pinned ? 1 : 0;
     if (row.pinned === want) return ok(null);
     let next!: PostRow;
     this.ctx.storage.transactionSync(() => {
       next = { ...row, seq: this.bumpSeq(), pinned: want };
-      this.sql.exec(
-        "UPDATE posts SET seq = ?, pinned = ? WHERE slot_id = ?",
-        next.seq,
-        want,
-        slotId,
-      );
+      this.sql.exec("UPDATE posts SET seq = ?, pinned = ? WHERE post_id = ?", next.seq, want, postId);
     });
     this.published(next);
     return ok(null);
   }
 
-  // Collect attachment blobs that belong to no live post: an upload whose
-  // post never arrived, or one that raced a delete. Scheduled by blob uploads.
-  async alarm(): Promise<void> {
-    if (!this.live) return;
-    const orphans = (): { slot_id: string; blob_id: string; size: number; created_at: number }[] =>
-      this.sql
-        .exec<{ slot_id: string; blob_id: string; size: number; created_at: number }>(
-          `SELECT b.slot_id, b.blob_id, b.size, b.created_at FROM blobs b
-           LEFT JOIN posts p ON p.slot_id = b.slot_id AND p.deleted = 0
-           WHERE p.slot_id IS NULL`,
-        )
-        .toArray();
-    const cutoff = nowSec() - BLOB_ORPHAN_SEC;
-    const stale = orphans().filter(
-      (b) => b.created_at <= cutoff && !this.pendingSlots.has(`${b.slot_id}/${b.blob_id}`),
-    );
-    for (const b of stale) {
-      this.sql.exec(
-        "DELETE FROM blobs WHERE slot_id = ? AND blob_id = ?",
-        b.slot_id,
-        b.blob_id,
-      );
-      this.used -= b.size;
-    }
-    await this.deleteKeys(stale.map((b) => blobKey(this.feedId, b.slot_id, b.blob_id)));
-    // Younger orphans are usually a post still on its way; look again later.
-    if (orphans().length > 0) {
-      await this.ctx.storage.setAlarm(Date.now() + BLOB_ORPHAN_SEC * 1000);
-    }
-  }
-
   // ---------- fetch(): only what cannot cross RPC ----------
-  // The upload body is a stream and the WebSocket upgrade is a Response, so
-  // these two ride the stub's fetch(). The Worker has already authenticated
-  // and validated ids; paths here are internal.
+  // An upload body is a stream and a WebSocket upgrade is a Response, so those
+  // two ride the stub's fetch(). The Worker has already authenticated the
+  // request and validated the ids; paths here are internal.
 
   async fetch(req: Request): Promise<Response> {
     const url = new URL(req.url);
+    const no = this.refusal();
+    if (no) return errorResponse(no.error, no.status);
     if (req.method === "PUT") {
-      let m = url.pathname.match(/^\/slots\/([^/]+)$/);
-      if (m) return this.handlePutSlot(m[1], req);
-      m = url.pathname.match(/^\/slots\/([^/]+)\/rev\/(\d+)$/);
-      if (m) return this.handlePutRev(m[1], Number(m[2]), req);
-      m = url.pathname.match(/^\/slots\/([^/]+)\/blobs\/([^/]+)$/);
-      if (m) return this.handlePutBlob(m[1], m[2], req);
+      let m = url.pathname.match(/^\/posts\/([^/]+)$/);
+      if (m) return this.putPost(m[1], req);
+      m = url.pathname.match(/^\/posts\/([^/]+)\/rev\/(\d+)$/);
+      if (m) return this.putRev(m[1], Number(m[2]), req);
+      m = url.pathname.match(/^\/posts\/([^/]+)\/blobs\/([^/]+)$/);
+      if (m) return this.putBlob(m[1], m[2], req);
     }
-    if (req.method === "GET" && url.pathname === "/ws") {
-      return this.handleWs(req, url);
-    }
+    if (req.method === "GET" && url.pathname === "/ws") return this.openSocket(url);
     return errorResponse("not-found", 404);
   }
 
-  // Stream one request body into R2 under `key`, holding `pendingId` and a
-  // quota reservation for the duration. The Worker validated Content-Length
-  // (`rejectBody`) and forwarded the original request, so the length is known
-  // (R2 needs it) and the body is present. Returns false when `createOnly`
-  // and an object is already there.
-  private async store(
-    pendingId: string,
-    key: string,
-    req: Request,
-    len: number,
-    createOnly: boolean,
-  ): Promise<boolean> {
-    this.pendingSlots.add(pendingId);
+  // Stream a request body into R2 under `key`. `ids` are held in `busy`, and
+  // the declared length is reserved against the quota, for the duration.
+  //
+  // R2 checks the body against the SHA-256 the request signed and rejects the
+  // write on a mismatch, so what lands is what the client authenticated.
+  // Returns the stored size, or the Response to send instead.
+  private async store(ids: string[], key: string, req: Request): Promise<number | Response> {
+    const sha256 = req.headers.get(BODY_HASH_HEADER) ?? "";
+    const len = Number(req.headers.get("Content-Length"));
+    if (this.busy.has(key)) return errorResponse("post-busy", 409);
+    // A key about to be rewritten must not stay queued for deletion.
+    this.sql.exec("DELETE FROM gc WHERE key = ?", key);
+    for (const id of [...ids, key]) this.busy.add(id);
     this.reserved += len;
     try {
-      const put = await this.env.BUCKET.put(
-        key,
-        req.body!,
-        createOnly ? { onlyIf: { etagDoesNotMatch: "*" } } : undefined,
-      );
-      return put !== null;
+      const put = await this.env.BUCKET.put(key, req.body, { sha256 });
+      if (!this.live) {
+        // The feed was deleted while this upload was streaming.
+        await this.env.BUCKET.delete(key).catch(() => undefined);
+        return errorResponse("feed-not-found", 404);
+      }
+      return put.size;
+    } catch (e) {
+      const text = errorText(e);
+      // R2 reports a checksum mismatch as a bad-digest error.
+      if (/digest|checksum|sha-?256/i.test(text)) {
+        return errorResponse("body-hash-mismatch", 400);
+      }
+      log("r2-put-failed", { feed: feedTag(this.feedId), error: text });
+      return errorResponse("storage-unavailable", 502);
     } finally {
       this.reserved -= len;
-      this.pendingSlots.delete(pendingId);
+      for (const id of [...ids, key]) this.busy.delete(id);
     }
   }
 
-  // PUT /slots/:sid: a new post (revision 1).
-  private async handlePutSlot(slotId: string, req: Request): Promise<Response> {
-    if (!this.live) return errorResponse("feed-not-found", 404);
+  // PUT /posts/:pid: a new post (revision 1).
+  private async putPost(postId: string, req: Request): Promise<Response> {
     const now = nowSec();
     this.touch(now);
     // Everything up to the first await is one synchronous block: the guards
-    // must run before any R2 I/O (see `pendingSlots`). A tombstone occupies
-    // its id for good.
-    if (this.pendingSlots.has(slotId) || this.postRow(slotId) !== null) {
-      return errorResponse("slot-occupied", 409);
+    // must run before any R2 I/O (see `busy`). The id is taken once its row
+    // exists, and a tombstone keeps it for good. An object with no row (an
+    // earlier attempt that died before its row was written) is overwritten.
+    if (this.busy.has(postId)) return errorResponse("post-busy", 409);
+    if (this.postRow(postId) !== null) return errorResponse("post-exists", 409);
+    if (this.overQuota(Number(req.headers.get("Content-Length")))) {
+      return errorResponse("quota-exceeded", 507);
     }
-    const len = Number(req.headers.get("Content-Length"));
-    if (this.overQuota(len)) return errorResponse("quota-exceeded", 507);
-    const key = this.slotKey(slotId);
-    if (!(await this.store(slotId, key, req, len, true))) {
-      // An object already exists under this key (a previous incarnation's row
-      // was lost, or a purge is racing). Do not delete it; refuse the write.
-      return errorResponse("slot-occupied", 409);
-    }
+    const key = postKey(this.feedId, postId);
+    const size = await this.store([postId], key, req);
+    if (size instanceof Response) return size;
     let row: PostRow;
     try {
       row = this.ctx.storage.transactionSync(() => {
         const r: PostRow = {
           seq: this.bumpSeq(),
-          slot_id: slotId,
+          post_id: postId,
           created_at: now,
-          size: len,
+          size,
           rev: 1,
           pinned: 0,
           deleted: 0,
         };
         this.sql.exec(
-          "INSERT INTO posts (slot_id, seq, created_at, size) VALUES (?, ?, ?, ?)",
-          slotId,
+          "INSERT INTO posts (post_id, seq, created_at, size) VALUES (?, ?, ?, ?)",
+          postId,
           r.seq,
           now,
-          len,
+          size,
         );
         return r;
       });
-    } catch {
-      // The transaction rolled the counter's row back; resync the mirror.
-      this.loadCounters();
-      await this.env.BUCKET.delete(key).catch(() => undefined);
+    } catch (e) {
+      // The object stays; a retry overwrites it and the sweep covers the rest.
+      this.resyncCounters();
+      log("post-index-failed", { feed: feedTag(this.feedId), error: errorText(e) });
       return errorResponse("post-index-failed", 500);
     }
-    this.used += len;
+    this.used += size;
     this.published(row);
+    await this.ensureAlarm(SWEEP_INTERVAL_SEC);
     return new Response(null, { status: 204 });
   }
 
-  // PUT /slots/:sid/rev/:n: replace a post's body. `n` must be exactly the
+  // PUT /posts/:pid/rev/:n: replace a post's body. `n` must be exactly the
   // current revision + 1, so two devices editing at once cannot silently
   // overwrite each other: the second gets 409 `rev-conflict` and must re-read.
-  private async handlePutRev(slotId: string, rev: number, req: Request): Promise<Response> {
-    if (!this.live) return errorResponse("feed-not-found", 404);
+  private async putRev(postId: string, rev: number, req: Request): Promise<Response> {
     this.touch(nowSec());
-    if (this.pendingSlots.has(slotId)) return errorResponse("slot-busy", 409);
-    const before = this.postRow(slotId);
+    if (this.busy.has(postId)) return errorResponse("post-busy", 409);
+    const before = this.postRow(postId);
     if (before === null || before.deleted) return errorResponse("not-found", 404);
     if (rev !== before.rev + 1) return errorResponse("rev-conflict", 409);
-    const len = Number(req.headers.get("Content-Length"));
-    if (this.overQuota(len - before.size)) return errorResponse("quota-exceeded", 507);
-    // Not create-only: a leftover from an attempt that died before its row
-    // update is simply overwritten. `pendingSlots` keeps delete and other
-    // edits of this post out until the row is updated.
-    await this.store(slotId, this.slotKey(slotId, rev), req, len, false);
+    if (this.overQuota(Number(req.headers.get("Content-Length")) - before.size)) {
+      return errorResponse("quota-exceeded", 507);
+    }
+    // `busy` keeps delete and other edits of this post out until the row is
+    // updated. A leftover from an attempt that died is simply overwritten.
+    const size = await this.store([postId], postKey(this.feedId, postId, rev), req);
+    if (size instanceof Response) return size;
     let row: PostRow;
     try {
       row = this.ctx.storage.transactionSync(() => {
-        const r: PostRow = { ...before, seq: this.bumpSeq(), rev, size: len };
+        const r: PostRow = { ...before, seq: this.bumpSeq(), rev, size };
         this.sql.exec(
-          "UPDATE posts SET seq = ?, rev = ?, size = ? WHERE slot_id = ?",
+          "UPDATE posts SET seq = ?, rev = ?, size = ? WHERE post_id = ?",
           r.seq,
           rev,
-          len,
-          slotId,
+          size,
+          postId,
         );
+        this.queueGc([postKey(this.feedId, postId, before.rev)]);
         return r;
       });
-    } catch {
-      this.loadCounters();
+    } catch (e) {
+      this.resyncCounters();
+      log("post-index-failed", { feed: feedTag(this.feedId), error: errorText(e) });
       return errorResponse("post-index-failed", 500);
     }
-    this.used += len - before.size;
+    this.used += size - before.size;
     this.published(row);
-    await this.env.BUCKET.delete(this.slotKey(slotId, before.rev)).catch(() => undefined);
+    await this.drainGc();
     return new Response(null, { status: 204 });
   }
 
-  // PUT /slots/:sid/blobs/:bid: one attachment. Uploaded before the post
+  // PUT /posts/:pid/blobs/:bid: one attachment. Uploaded before the post
   // that names it, so the post never points at something missing; a blob
-  // whose post never arrives is collected by `alarm()`.
-  private async handlePutBlob(slotId: string, blobId: string, req: Request): Promise<Response> {
-    if (!this.live) return errorResponse("feed-not-found", 404);
+  // whose post never arrives is collected by the alarm.
+  private async putBlob(postId: string, blobId: string, req: Request): Promise<Response> {
     const now = nowSec();
     this.touch(now);
-    const pendingId = `${slotId}/${blobId}`;
-    if (this.postRow(slotId)?.deleted) return errorResponse("not-found", 404);
-    if (
-      this.pendingSlots.has(pendingId) ||
+    const id = `${postId}/${blobId}`;
+    if (this.postRow(postId)?.deleted) return errorResponse("not-found", 404);
+    if (this.busy.has(id)) return errorResponse("post-busy", 409);
+    const exists =
       this.sql
-        .exec("SELECT 1 FROM blobs WHERE slot_id = ? AND blob_id = ?", slotId, blobId)
-        .toArray().length > 0
-    ) {
-      return errorResponse("blob-exists", 409);
+        .exec("SELECT 1 FROM blobs WHERE post_id = ? AND blob_id = ?", postId, blobId)
+        .toArray().length > 0;
+    if (exists) return errorResponse("blob-exists", 409);
+    if (this.overQuota(Number(req.headers.get("Content-Length")))) {
+      return errorResponse("quota-exceeded", 507);
     }
-    const len = Number(req.headers.get("Content-Length"));
-    if (this.overQuota(len)) return errorResponse("quota-exceeded", 507);
-    const key = blobKey(this.feedId, slotId, blobId);
-    if (!(await this.store(pendingId, key, req, len, true))) {
-      return errorResponse("blob-exists", 409);
-    }
+    const size = await this.store([id], blobKey(this.feedId, postId, blobId), req);
+    if (size instanceof Response) return size;
     this.sql.exec(
-      "INSERT INTO blobs (slot_id, blob_id, size, created_at) VALUES (?, ?, ?, ?)",
-      slotId,
+      "INSERT INTO blobs (post_id, blob_id, size, created_at) VALUES (?, ?, ?, ?)",
+      postId,
       blobId,
-      len,
+      size,
       now,
     );
-    this.used += len;
-    if ((await this.ctx.storage.getAlarm()) === null) {
-      await this.ctx.storage.setAlarm(Date.now() + (BLOB_ORPHAN_SEC + 3600) * 1000);
-    }
+    this.used += size;
+    await this.ensureAlarm(SWEEP_INTERVAL_SEC);
     return new Response(null, { status: 204 });
   }
 
-  private handleWs(_req: Request, url: URL): Response {
-    if (!this.live) return errorResponse("feed-not-found", 404);
+  // GET /ws?since=: replay every change after the cursor, then stay open for
+  // live frames.
+  private openSocket(url: URL): Response {
     // The Worker already required `Upgrade: websocket`.
-    const since = parseSince(url.searchParams.get("since"));
+    const since = parseCount(url.searchParams.get("since"));
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
-    // Accept -> query -> send is one synchronous run, so a post landing "during"
-    // replay is impossible: by the time any other event runs, `server` is in
-    // getWebSockets() and gets the live broadcast.
+    // Accept, query and send are one synchronous run, so a change cannot fall
+    // between the replay and the live stream: by the time any other event
+    // runs, `server` is in getWebSockets() and gets the broadcast.
     this.ctx.acceptWebSocket(server);
-    // Accept -> query -> send is one synchronous run.
-    for (const p of this.querySlots(since)) {
-      server.send(JSON.stringify({ type: "post", ...p } satisfies WsFrame));
+    for (const row of this.sql.exec<PostRow>(
+      `SELECT ${POST_COLS} FROM posts WHERE seq > ? ORDER BY seq`,
+      since,
+    )) {
+      server.send(JSON.stringify({ type: "post", ...row } satisfies WsFrame));
     }
     this.touch(nowSec());
     return new Response(null, { status: 101, webSocket: client });
@@ -743,8 +696,7 @@ export class Feed extends DurableObject<FeedEnv> {
   // ---------- Hibernation API ----------
 
   async webSocketMessage(): Promise<void> {
-    // Clients only send "ping", which the edge auto-answers without waking us.
-    // Anything else is ignored.
+    // Clients only send "ping", which the edge answers without waking us.
   }
 
   async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
@@ -758,7 +710,7 @@ export class Feed extends DurableObject<FeedEnv> {
   private broadcast(frame: WsFrame): void {
     const data = JSON.stringify(frame);
     // Always read the live set from the runtime; a cached Set<WebSocket> would
-    // not survive hibernation. The set may include CLOSING sockets, hence the
+    // not survive hibernation. It may include CLOSING sockets, hence the
     // try/catch around send.
     for (const ws of this.ctx.getWebSockets()) {
       try {
@@ -769,67 +721,152 @@ export class Feed extends DurableObject<FeedEnv> {
     }
   }
 
-  // ---------- helpers ----------
+  // ---------- housekeeping ----------
 
-  private slotKey(slotId: string, rev = 1): string {
-    return slotKey(this.feedId, slotId, rev);
+  // Queue R2 keys for deletion. Call inside the transaction that stops
+  // referring to them.
+  private queueGc(keys: string[]): void {
+    const now = nowSec();
+    for (const key of keys) {
+      this.sql.exec("INSERT OR IGNORE INTO gc (key, added_at) VALUES (?, ?)", key, now);
+    }
   }
 
-  // Record activity, at most once per TOUCH_THROTTLE_SEC. Informational only
-  // (reported by /meta); nothing expires on it.
-  private touch(now: number): void {
-    if (now - this.lastUsedAt < TOUCH_THROTTLE_SEC) return;
-    this.sql.exec("UPDATE feed SET last_used_at = ?", now);
-    this.lastUsedAt = now;
+  // Delete queued keys from R2. Never throws: whatever fails stays queued and
+  // the alarm tries again.
+  private async drainGc(): Promise<void> {
+    try {
+      for (;;) {
+        const keys = this.sql
+          .exec<{ key: string }>("SELECT key FROM gc ORDER BY added_at LIMIT ?", R2_PAGE)
+          .toArray()
+          .map((r) => r.key)
+          .filter((k) => !this.busy.has(k));
+        if (keys.length === 0) return;
+        for (const k of keys) this.busy.add(k);
+        try {
+          await this.env.BUCKET.delete(keys);
+        } finally {
+          for (const k of keys) this.busy.delete(k);
+        }
+        if (!this.live) return;
+        for (const k of keys) this.sql.exec("DELETE FROM gc WHERE key = ?", k);
+      }
+    } catch (e) {
+      log("gc-deferred", { feed: feedTag(this.feedId), error: errorText(e) });
+      await this.ensureAlarm(RETRY_SEC).catch(() => undefined);
+    }
   }
 
-  private waitFor(set: Set<Waiter>, waitMs: number): Promise<void> {
-    const ms = Math.min(Math.max(waitMs, 0), MAX_BUDGET_MS);
-    return new Promise<void>((resolve) => {
-      const w: Waiter = {
-        resolve,
-        timer: setTimeout(() => {
-          set.delete(w);
-          resolve();
-        }, ms),
-      };
-      set.add(w);
+  // Make sure the alarm fires within `withinSec`.
+  private async ensureAlarm(withinSec: number): Promise<void> {
+    const want = Date.now() + withinSec * 1000;
+    const have = await this.ctx.storage.getAlarm();
+    if (have === null || have > want) await this.ctx.storage.setAlarm(want);
+  }
+
+  // Housekeeping, at most daily while the feed holds anything:
+  //   1. finish a purge that could not complete;
+  //   2. drop attachments whose post never arrived;
+  //   3. queue R2 objects that no row accounts for;
+  //   4. delete everything queued.
+  async alarm(): Promise<void> {
+    if (this.purging) {
+      try {
+        await this.finishPurge();
+      } catch (e) {
+        log("purge-deferred", { feed: feedTag(this.feedId), error: errorText(e) });
+        await this.ctx.storage.setAlarm(Date.now() + RETRY_SEC * 1000);
+      }
+      return;
+    }
+    if (!this.live) return;
+    this.collectOrphanBlobs();
+    try {
+      await this.sweep();
+    } catch (e) {
+      log("sweep-failed", { feed: feedTag(this.feedId), error: errorText(e) });
+    }
+    await this.drainGc();
+    if (!this.live) return;
+    const holds = this.sql
+      .exec<{ n: number }>(
+        `SELECT (SELECT COUNT(*) FROM posts WHERE deleted = 0)
+              + (SELECT COUNT(*) FROM blobs) + (SELECT COUNT(*) FROM gc) AS n`,
+      )
+      .one().n;
+    if (holds > 0) await this.ensureAlarm(SWEEP_INTERVAL_SEC);
+  }
+
+  // Attachment rows that belong to no live post and are older than a day: an
+  // upload whose post never arrived.
+  private collectOrphanBlobs(): void {
+    const cutoff = nowSec() - ORPHAN_AGE_SEC;
+    this.ctx.storage.transactionSync(() => {
+      const orphans = this.sql
+        .exec<{ post_id: string; blob_id: string; size: number }>(
+          `SELECT b.post_id, b.blob_id, b.size FROM blobs b
+           LEFT JOIN posts p ON p.post_id = b.post_id AND p.deleted = 0
+           WHERE p.post_id IS NULL AND b.created_at <= ?`,
+          cutoff,
+        )
+        .toArray()
+        .filter((b) => !this.busy.has(`${b.post_id}/${b.blob_id}`));
+      for (const b of orphans) {
+        this.sql.exec("DELETE FROM blobs WHERE post_id = ? AND blob_id = ?", b.post_id, b.blob_id);
+        this.used -= b.size;
+      }
+      this.queueGc(orphans.map((b) => blobKey(this.feedId, b.post_id, b.blob_id)));
     });
   }
 
-  private wake(set: Set<Waiter>): void {
-    for (const w of set) {
-      clearTimeout(w.timer);
-      w.resolve();
+  // List the feed's R2 prefix and queue every object that no row accounts for
+  // and that has been there longer than a day (younger ones may be an upload
+  // whose row is about to be written).
+  private async sweep(): Promise<void> {
+    const expected = new Set<string>();
+    for (const r of this.sql.exec<{ post_id: string; rev: number }>(
+      "SELECT post_id, rev FROM posts WHERE deleted = 0",
+    )) {
+      expected.add(postKey(this.feedId, r.post_id, r.rev));
     }
-    set.clear();
-  }
-
-  private async deleteKeys(keys: string[]): Promise<void> {
-    for (let i = 0; i < keys.length; i += R2_DELETE_BATCH) {
-      await this.env.BUCKET.delete(keys.slice(i, i + R2_DELETE_BATCH));
+    for (const b of this.sql.exec<{ post_id: string; blob_id: string }>(
+      "SELECT post_id, blob_id FROM blobs",
+    )) {
+      expected.add(blobKey(this.feedId, b.post_id, b.blob_id));
     }
-  }
-
-  private async purgeStorage(): Promise<void> {
-    const keys = this.sql
-      .exec<{ slot_id: string; rev: number }>(
-        "SELECT slot_id, rev FROM posts WHERE deleted = 0",
-      )
-      .toArray()
-      .map((r) => this.slotKey(r.slot_id, r.rev));
-    for (const b of this.sql
-      .exec<{ slot_id: string; blob_id: string }>("SELECT slot_id, blob_id FROM blobs")
-      .toArray()) {
-      keys.push(blobKey(this.feedId, b.slot_id, b.blob_id));
-    }
-    for (const ws of this.ctx.getWebSockets()) closeQuietly(ws, 1000, "feed-deleted");
-    // Flip before the waiters run so they see a dead feed on re-query.
-    this.live = false;
-    this.wake(this.slotWaiters);
-    this.wake(this.memberWaiters);
-    await this.deleteKeys(keys);
-    await this.ctx.storage.deleteAll();
-    await this.ctx.storage.deleteAlarm();
+    const cutoff = Date.now() - ORPHAN_AGE_SEC * 1000;
+    const stray: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await this.env.BUCKET.list({
+        prefix: feedPrefix(this.feedId),
+        limit: R2_PAGE,
+        cursor,
+      });
+      for (const o of page.objects) {
+        if (!expected.has(o.key) && !this.busy.has(o.key) && o.uploaded.getTime() <= cutoff) {
+          stray.push(o.key);
+        }
+      }
+      cursor = page.truncated ? page.cursor : undefined;
+    } while (cursor !== undefined);
+    if (!this.live || stray.length === 0) return;
+    log("sweep-found", { feed: feedTag(this.feedId), objects: stray.length });
+    // Re-check against the index: a row may have appeared while listing.
+    this.ctx.storage.transactionSync(() => {
+      const live = new Set<string>();
+      for (const r of this.sql.exec<{ post_id: string; rev: number }>(
+        "SELECT post_id, rev FROM posts WHERE deleted = 0",
+      )) {
+        live.add(postKey(this.feedId, r.post_id, r.rev));
+      }
+      for (const b of this.sql.exec<{ post_id: string; blob_id: string }>(
+        "SELECT post_id, blob_id FROM blobs",
+      )) {
+        live.add(blobKey(this.feedId, b.post_id, b.blob_id));
+      }
+      this.queueGc(stray.filter((k) => !live.has(k)));
+    });
   }
 }
