@@ -1,189 +1,93 @@
 # nomnom-web
 
-A browser client for [nomnom](../README.md): your channel as a private feed
-of notes and files. It speaks the same relay protocol as the Python CLI with
-**full crypto interop**: a post written in the browser opens on a CLI Mac and
-vice versa. The browser is just another nomnom device with its own Ed25519
-identity.
+The web app for [nomnom](../README.md): your channel's notes and files in a browser. It joins the same channel as the command-line tool with nothing but the channel password, and a post written in one opens in the other.
 
-## Using it
+This page is for working on the app. For using it, see the [root README](../README.md); for how the encryption works, [docs/security.md](../docs/security.md).
 
-Open the site, type your channel password, and the feed appears. Nothing else
-is needed on a new device.
+Stack: TypeScript, React, Vite, zustand. No backend of its own: it is static files plus the relay.
 
-- **Write** in the box at the top. Text is markdown; `#tags` (and nested
-  `#tags/like-this`) are picked up automatically. Attach files with the
-  button, by dropping them on the box, or by pasting. Text, files or both go
-  out as one post. Ctrl/Cmd+Enter posts.
-- **Read** newest first, grouped by day, with pinned posts on top. Small
-  images (PNG, JPEG, GIF, WebP up to 1 MB) show inline; text files have a
-  "view" button; everything has "download".
-- **Find** with the search box (every word must appear in a post's text, a
-  file name or the author's name) or by clicking a tag.
-- **Change** any post from any device: copy, edit (the text; files stay),
-  pin, delete. Delete removes the post and its files from the relay and
-  every device. If two devices edit the same post at once, the second is
-  told the post changed and nothing is overwritten.
-- **Offline**, the feed you last saw is still there: posts and small files
-  are cached in the browser. Posting, editing and deleting need the relay.
-- **Settings** shows how much of the channel's storage is used (5 GB by
-  default; a full channel refuses new posts until something is deleted).
+## What it does
 
-Posts are kept until you delete them. Limits: 100 MB per file, 32 files per
-post.
+- **Read and write the feed.** Markdown notes, files, or both as one post; pinned posts on top, then newest first by day; search over text, file names and authors; edit, pin, delete and copy from a menu on each post.
+- **Keep working offline.** Posts and small files are cached in the browser, so the feed opens at once. A post written with no connection waits in an outbox and is sent by itself later. A status line says whether the device is up to date.
+- **Install.** A manifest and a service worker make it installable on a phone, and let it open with no network.
+- **Light and dark,** following the system or pinned in Settings. A sidebar on wide screens, a top bar on phones.
 
-Stack: Vite + React + TypeScript. The stream cipher runs in a Web Worker.
-Deployed as a static-assets Cloudflare Worker at `nomnom.spencerjireh.com`.
-
-## How it works
-
-- **Crypto** (`src/crypto/`) is a byte-for-byte TypeScript port of `nomnom.py`'s
-  feed primitives: Ed25519 sender signatures (via `@noble/curves`, identical to
-  the CLI's RFC 8032 reference impl), the channel password stretch (scrypt via
-  `@noble/hashes`, then HKDF-SHA256 into a feed id, an auth key and a feed
-  key; `src/crypto/channel.ts`), the `feed_seal` / `feed_open` post format and the `blob_seal` / `blob_open`
-  attachment format (HMAC-SHA256 keystream + encrypt-then-MAC; a post is a
-  signed, length-prefixed JSON header plus markdown text, and names its
-  attached files by blob id, size and hash), the shared `#tag` grammar, and
-  the per-request `NMNM-FEEDKEY-SHA256` auth header. `@noble/hashes` provides sha256/hmac.
-- **Web Worker** (`src/worker/`) runs the post and attachment crypto (the
-  stream cipher over files up to 100 MB) and the password stretch off the
-  main thread, reporting progress.
-- **Relay client** (`src/relay/`) implements the `/feeds/*` surface: mint
-  (HMAC-gated), member cards, roster, post create/edit/read/pin/delete, attachment
-  upload/download, the paged change list, and a WebSocket subscription to
-  `/feeds/:id/ws` carrying `post` frames (a post was created, edited, pinned
-  or deleted) and `member` frames (the auth-key MAC rides the `?auth=` query, since a browser WebSocket
-  can't set headers; it reconnects itself with a fresh signature and the
-  current `seq` cursor). It stops for good when the relay answers `401
-  unauthorized` (the channel is gone) and waits a minute on `429`, because the
-  relay counts failed lookups per network address.
-- **Sync** (`src/orchestration/sync.ts`) keeps the device's copy of the feed
-  equal to the relay's. The relay numbers every change (a post created,
-  edited, pinned, unpinned or deleted) with one rising counter; the device
-  remembers the last number it applied (its cursor). On load it lists the
-  changes after its cursor, fetches and decrypts what it needs (a pin change
-  needs no download; a delete needs none either), applies them as one step,
-  then holds a WebSocket open for what comes next. The cursor never moves
-  past a post that failed to download, so nothing is skipped; a post that
-  fails its signature or decryption is skipped for good.
-- **Publishing** (`src/orchestration/post.ts`) uploads each attached file as
-  its own sealed blob, then the post that names them (by id, size and hash).
-  An edit reseals the post one revision up; the relay refuses it if the post
-  moved on meanwhile.
-- **Post cache** (`src/state/postStore.ts`) is IndexedDB database `nomnom`:
-  decrypted posts, the cursor, and attachment bytes up to 1 MB each. It makes
-  a reload instant and the feed readable offline. If IndexedDB is unavailable
-  (some private-browsing modes) it falls back to memory and the feed is
-  re-downloaded on each load. Leaving the channel or resetting the device
-  empties it.
-- **UI** (`src/components/`, zustand store in `src/state/`): `Composer`,
-  `Feed` (search, tags, pinned section, day groups), `PostCard`,
-  `AttachmentView`, Settings. The ordering, search, tag and date rules are
-  pure functions in `src/feedView.ts`. Styling is the two-pane "diner
-  receipt" look in `src/styles.css`. nomnom has a single permanent
-  **channel** shared across your devices, not a list of feeds.
-- **What is shown inline** is deliberately narrow. Markdown is rendered
-  without raw HTML. An attachment is displayed as an image only if its file
-  name ends in png/jpg/jpeg/gif/webp and it is at most 1 MB, and it is
-  displayed under a media type chosen from that list, never one the sender
-  supplied. SVG is never inlined. Every attachment's bytes are checked
-  against the size and hash its post signed before they are shown or saved.
-
-A channel is one-to-many: every device derives the same keys from the channel
-password, posts are encrypted under the feed key, and each post carries an
-Ed25519 signature so senders are authenticated even though the key is shared.
-New devices are recorded silently; there is no trust prompt.
-
-Identity, the channel (its relay and derived keys, never the password), seen
-devices, and the relay passphrase live in `localStorage`, with shapes matching
-the CLI's `identity.json` / feed record / `known_peers.json`. Decrypted posts
-live in IndexedDB. **Accepted tradeoff:** the Ed25519 seed (`sig_priv`), the
-channel keys, the relay secret and the cached posts are readable by any
-script on this origin, and by anyone with access to this browser profile — the same trust model as
-the CLI's `~/.config/nomnom` files. The site ships a strict CSP
-(`public/_headers`) and no third-party scripts to keep the origin clean.
-
-**Joining** takes the channel password and nothing else, so the app is usable
-on first load. **Creating** a channel takes a password typed twice plus the
-relay passphrase, which lives in Settings. The relay defaults to
-`relay.spencerjireh.com`; the "advanced" field on the join form overrides it,
-but the deployed site's CSP (`public/_headers`) only allows connections to that
-relay, so the override is for local development.
+Limits: 100 MB per file, 32 files per post. Small images (PNG, JPEG, GIF, WebP up to 1 MB) show inline and open larger on a click; text files have "View"; everything has "Download".
 
 ## Develop
 
+Needs Node.js 22.19 or newer (wrangler requires it).
+
 ```sh
 npm install
-npm run dev          # http://localhost:5173 — hits the live relay (allowlisted in the Worker CORS)
+npm run dev          # http://localhost:5173
 npm run typecheck
-npm test             # crypto interop vectors + sync, cache and feed logic (vitest)
-npm run test:e2e     # Playwright UI smoke (offline; builds + previews on :4173)
-npm run gen:fixtures # regenerate the crypto vectors from nomnom.py (needs uv)
-npm run build        # tsc --noEmit && vite build -> dist/
+npm test             # unit tests (vitest)
+npm run test:e2e     # browser tests (Playwright); builds the app first
+npm run build        # type-check, then build into dist/
 ```
 
-`npm run dev` talks to the production relay; the Worker's CORS allowlist includes
-`http://localhost:5173`. To use a local relay instead (`npx wrangler dev` in
-`relay-worker/`), enter `http://localhost:8787` under "advanced" when joining,
-and as the relay URL in Settings when creating.
+`npm run dev` talks to the production relay unless told otherwise, and the production relay only accepts the production site's origin. So for local work, run a local relay and point the app at it:
+
+```sh
+cd ../relay-worker && cp .dev.vars.example .dev.vars && npx wrangler dev    # http://localhost:8787
+VITE_RELAY_URL=http://localhost:8787 npm run dev
+```
+
+Under `npm run dev` the join screen also shows a relay field. A production build has none: the relay is fixed at build time (`VITE_RELAY_URL`, default in `src/config.ts`), and the site's Content Security Policy allows connections to that relay only.
+
+The first browser-test run needs `npx playwright install chromium`, and `npm install` in `../relay-worker` (the tests start a local relay).
+
+## How it is put together
+
+```
+src/
+  crypto/          password to keys, sealing, signatures: a byte-for-byte port of the CLI's
+  worker/          a Web Worker that runs the crypto, so the page never freezes
+  relay/           HTTP and WebSocket client for the relay; error messages
+  orchestration/   sync, publishing, joining. No React in here.
+  state/           the zustand store, the IndexedDB cache and outbox, and the actions
+                   that keep screen and disk in step
+  components/      the screens
+  styles/          tokens.css (every colour, size and radius) and one small file per area
+  feedView.ts      ordering, search and date grouping, as pure functions
+tools/
+  service-worker.js, pwa-plugin.mjs   the offline shell (see below)
+  gen_feeds_fixtures.py               regenerates the shared crypto test vectors
+  gen-icons.mjs                       redraws the PNG icons
+```
+
+- **Sync** (`orchestration/sync.ts`). The relay numbers every change with one rising counter, and the device remembers the last number it applied. On load it asks for the changes after that, applies them as one step, then holds a WebSocket open for what comes next. The idea is explained in [docs/architecture.md](../docs/architecture.md#how-devices-stay-in-step).
+- **Publishing** (`orchestration/post.ts`). Files are sealed and uploaded first, then the post that names them. An edit is the same post one revision up; the relay refuses it if the post moved on meanwhile.
+- **The outbox** (`state/actions.ts`, `state/postStore.ts`). Posting saves the post to IndexedDB and returns at once. Posts are sent from there one at a time, oldest first. A network failure makes a post wait and retry by itself (after a pause, when the browser comes online, when the live connection reopens); a refusal from the relay leaves it marked failed until retried or discarded. A post's id is fixed when it is written, and a retry first asks the relay whether the earlier try got through, so nothing is published twice.
+- **The cache** (`state/postStore.ts`). IndexedDB database `nomnom`: decrypted posts, the sync cursor, file contents up to 1 MB each, and the outbox. If IndexedDB is unavailable (some private windows) everything still works from memory, without surviving a reload.
+- **The offline shell** (`tools/service-worker.js`). A short service worker that keeps a copy of the built files and answers same-origin GETs from it. It never touches a request to the relay. `tools/pwa-plugin.mjs` writes the list of built files into it at build time. A new version waits until the user clicks "Reload to update".
+- **What is shown inline is deliberately narrow.** Markdown is rendered without raw HTML. A file is shown as an image only if its name ends in png, jpg, jpeg, gif or webp and it is at most 1 MB, under a media type chosen from that list, never one the sender supplied. SVG is never inlined. Every file is checked against the size and hash its post signed before it is shown or saved.
+
+**What lives in the browser.** The device's signing key and the channel's keys are in `localStorage`; decrypted posts are in IndexedDB. Any script on this origin, and anyone with access to the browser profile, can read them. That is the same trust as the CLI's `~/.config/nomnom`, and it is why the site ships a strict CSP (`public/_headers`), loads nothing from any other origin, and has few dependencies. The channel password and the relay secret are never stored.
 
 ## Tests
 
-Three layers, each proving a different thing:
+- **`npm test`** (vitest, no browser):
+  - **Shared crypto vectors** (`feeds.vectors.test.ts`). `test/fixtures/feeds-vectors.json` is generated from the Python code with fixed keys and nonces (`npm run gen:fixtures`, needs uv). The tests must open the Python bytes and produce the same bytes back. A diff in that file is a format change and should be deliberate.
+  - **Logic with the relay stubbed:** sync, publishing, the outbox, the cache on both IndexedDB (`fake-indexeddb`) and memory, the relay client and its WebSocket reconnects, ordering and search.
+- **`npm run test:e2e`** (Playwright, Chromium), three groups:
+  - **`smoke.spec.ts`, on a desktop and a phone viewport.** The whole UI with the relay unreachable: state is seeded into the browser and every request to the relay is aborted.
+  - **`pwa.spec.ts`.** The manifest and icons are served, the app opens with the network off, and the service worker caches only the app's own files.
+  - **`relay.spec.ts`.** The app against a real relay on this machine (`wrangler dev`, started by the test run with a made-up secret and an empty data folder), with two browser contexts as two devices: create, join by password, post, edit, pin, delete, files, and a post written while the relay is unreachable.
 
-- **`npm test`** (vitest), two kinds:
-  - Cross-language crypto vectors (`feeds.vectors.test.ts`). Proves the TS
-    port reproduces `nomnom.py` byte-for-byte: HKDF, Ed25519 sign/verify, the
-    channel password stretch (real scrypt parameters; non-ASCII passwords;
-    several relay addresses), feed subkeys, post and attachment seal/open,
-    the tag grammar, and the request MAC.
-  - Feed logic with the relay stubbed: sync (`sync.test.ts`: catch-up, live
-    changes, failed downloads, spoofed posts, a channel the relay no longer
-    has), publishing and editing (`post.test.ts`), the post cache against
-    both IndexedDB (via `fake-indexeddb`) and memory (`post-store.test.ts`),
-    the store and cache changing together (`actions.test.ts`), and the
-    ordering/search/tag/date rules (`feed-view.test.ts`).
-- **`npm run test:e2e`** — Playwright UI smoke (`e2e/`). Drives the built app
-  through `vite preview`, fully **offline and secret-free**: the channel is seeded
-  into `localStorage`, posts into IndexedDB, and every request to the relay is
-  aborted or faked. It covers joining, the composer, the cached feed (pinned,
-  day groups, markdown), search and tags, edit/delete failure paths and reset.
-  First run needs `npx playwright install chromium`.
-- **Manual CLI↔browser round-trip** — the real interop proof, run by hand against
-  the live relay: create a channel with `nomnom init`, join it in the browser
-  with the same password (or vice versa), post text and a file each way,
-  edit and delete from one side, and watch the other follow.
-  Not in CI (it needs the relay passphrase + a running CLI).
+Nothing in the tests can reach the production relay or needs a real secret.
 
-## Crypto interop fixtures
+Not covered by tests: Safari and Firefox, installing to a real home screen, and the CLI and the browser on one channel at the same moment (the shared vectors prove they agree on the format; the live round trip is a manual check).
 
-`test/fixtures/feeds-vectors.json` is generated by `tools/gen_feeds_fixtures.py`
-(`npm run gen:fixtures`) from `nomnom.py` with fixed seeds/nonce, so the output
-is deterministic and meaningful in a diff. It freezes what both clients must
-agree on byte for byte: the password-to-keys derivation, sealed posts (text
-only, with attachments, non-ASCII text and file names, an edit), sealed
-attachment blobs, the request signature, and which `#tags` a text contains.
-The vitest suite asserts the TS port opens the CLI's bytes and re-seals to
-the same bytes. Re-run it whenever `nomnom.py`'s feed crypto or tag grammar
-changes; a diff in the fixture file is a format change and should be
-deliberate.
+## Deploy
 
-## Deploy (Cloudflare Worker — static assets)
-
-Hosted as a static-assets Worker bound to `nomnom.spencerjireh.com` (see
-`wrangler.toml`). We use a Worker rather than Pages because `wrangler deploy`
-auto-provisions the custom domain's DNS + TLS through the Workers API — the same
-path the relay Worker uses for `relay.spencerjireh.com` — so the whole deploy is
-one CLI command with no dashboard step. Workers Static Assets honors
-`dist/_headers`, so the strict CSP ships unchanged.
+Deployed together with the relay by the release workflow when a version tag is pushed: see [docs/operations.md](../docs/operations.md#releasing-a-new-version). By hand:
 
 ```sh
-npm run build
+VITE_APP_VERSION=v2.0.0 npm run build
 npx wrangler deploy
 ```
 
-No build-time env is required — the relay URL is hardcoded in `src/config.ts` and
-the passphrase is entered at runtime in Settings. The `spencerjireh.com` zone is
-already on Cloudflare, so the custom domain + cert are provisioned automatically
-on first deploy.
+It is a Cloudflare Worker that serves `dist/` as static assets (`wrangler.toml`), bound to a custom domain. `dist/_headers` carries the CSP; `dist/sw.js` is served `no-cache` so a new version is noticed.

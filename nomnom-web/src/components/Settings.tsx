@@ -1,3 +1,4 @@
+import { APP_VERSION } from "../config";
 import { useState } from "react";
 import { useStore } from "../state/store";
 import { leaveChannel, removeDevice, renameDevice, resetDevice } from "../state/actions";
@@ -212,6 +213,7 @@ export function Settings({ onClose }: { onClose: () => void }) {
           </div>
         )}
       </section>
+      <p className="small muted">nomnom {APP_VERSION}</p>
     </Dialog>
   );
 }
