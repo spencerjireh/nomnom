@@ -537,7 +537,9 @@ def _dispatch_subcommand(argv: list[str]) -> int:
         return handler(parser_factory().parse_args(argv[1:]))
     except NomnomError as e:
         print(f"error: {e}", file=sys.stderr)
-        return 1
+        return e.exit_code
+    except KeyboardInterrupt:
+        return 130
 
 
 _RETIRED_VERBS = {

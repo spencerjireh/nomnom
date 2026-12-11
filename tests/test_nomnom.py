@@ -6341,7 +6341,7 @@ class TestCmdJoin:
         monkeypatch.setattr(nomnom, "_relay_get_feed_meta", no_such_channel)
         # Through the dispatcher: cmd_join lets NomnomError propagate there.
         rc = nomnom._dispatch_subcommand(["join"])
-        assert rc == 1
+        assert rc == 4  # NomnomAuthError.exit_code
         assert "no channel for that password" in capsys.readouterr().err
         assert nomnom._the_channel() is None
         assert fake_feed_endpoints["roster"] == []  # no member card published

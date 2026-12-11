@@ -21,6 +21,7 @@ from .crypto import (
 from .errors import (
     NomnomAuthError,
     NomnomError,
+    NomnomQuotaError,
     NomnomRateLimited,
     NomnomTransportError,
 )
@@ -222,25 +223,22 @@ def _relay_full_path(relay: dict, path: str) -> str:
     return f"{base}{path}" if base else path
 
 
-def _http_send(
-    relay: dict,
-    method: str,
-    full_path: str,
-    *,
-    body: bytes | None,
-    headers: dict[str, str],
-    content_type: str = "application/octet-stream",
-) -> tuple[int, bytes]:
-    """Open a connection, send one request, return (status, body).
+# Waits between attempts when the relay cannot be reached or answers 502/503.
+# Two retries: enough to ride out a blip, short enough not to feel hung.
+_RELAY_RETRY_DELAYS: tuple[float, ...] = (0.5, 2.0)
 
-    Shared core for the HMAC (`_relay_request`) and feed-key (`_feed_request`)
-    schemes — they differ only in which auth headers they build. Enforces the
-    response-size ceiling (declared Content-Length and actual bytes) and maps
-    network errors to NomnomError. `_relay_open` is the injection seam for
-    tests (monkeypatch it to feed canned responses without a live socket)."""
-    if body is not None:
-        headers.setdefault("Content-Length", str(len(body)))
-        headers.setdefault("Content-Type", content_type)
+
+class _Reply(tuple):
+    """`(status, body)`, plus how many attempts it took. A PUT that needed a
+    retry may find its first attempt already landed; callers check `attempts`
+    to tell that from a real conflict."""
+
+    attempts: int = 1
+
+
+def _http_send_once(
+    relay: dict, method: str, full_path: str, body: bytes | None, headers: dict[str, str]
+) -> tuple[int, bytes]:
     conn = _relay_open(relay)
     try:
         try:
@@ -265,12 +263,48 @@ def _http_send(
                 )
             return resp.status, data
         except (OSError, http.client.HTTPException) as e:
-            raise NomnomError(f"relay request failed: {e}") from e
+            raise NomnomTransportError(f"could not reach the relay: {e}") from e
     finally:
         try:
             conn.close()
         except Exception:
             pass
+
+
+def _http_send(
+    relay: dict,
+    method: str,
+    full_path: str,
+    *,
+    body: bytes | None,
+    headers: dict[str, str],
+    content_type: str = "application/octet-stream",
+) -> _Reply:
+    """Send one request and return `(status, body)`.
+
+    Shared by both auth schemes. A network error or a 502/503 is retried after
+    a short wait (every relay request is safe to repeat); a long-poll is not,
+    because its caller is already a loop. Enforces the response-size ceiling.
+    `_relay_open` is the seam tests replace to answer without a socket."""
+    if body is not None:
+        headers.setdefault("Content-Length", str(len(body)))
+        headers.setdefault("Content-Type", content_type)
+    delays = () if "wait=" in full_path else _RELAY_RETRY_DELAYS
+    attempt = 0
+    while True:
+        attempt += 1
+        last = attempt > len(delays)
+        try:
+            status, data = _http_send_once(relay, method, full_path, body, headers)
+        except NomnomTransportError:
+            if last:
+                raise
+        else:
+            if status not in (502, 503) or last:
+                reply = _Reply((status, data))
+                reply.attempts = attempt
+                return reply
+        time.sleep(delays[attempt - 1])
 
 
 def _relay_request(
@@ -281,7 +315,7 @@ def _relay_request(
     body: bytes | None = None,
     extra_headers: dict[str, str] | None = None,
     signed: bool = True,
-) -> tuple[int, bytes]:
+) -> _Reply:
     """One-shot HMAC-signed relay request. Returns (status, body)."""
     full_path = _relay_full_path(relay, path)
     headers: dict[str, str] = {}
@@ -324,7 +358,7 @@ def _feed_request(
     *,
     body: bytes | None = None,
     content_type: str = "application/octet-stream",
-) -> tuple[int, bytes]:
+) -> _Reply:
     """One-shot auth-key-signed request against `relay`. Returns (status, body)."""
     full_path = _relay_full_path(relay, path)
     headers = _feed_auth_headers(auth_key, method, full_path, body)
@@ -366,11 +400,17 @@ def _raise_feed_error(status: int, body: bytes) -> NoReturn:
             "`nomnom init`.",
         )
     if status == 429:
+        wait = 0
+        try:
+            wait = max(0, int(json.loads(body).get("retry_after") or 0))
+        except (ValueError, AttributeError, TypeError):
+            pass
+        mins = max(1, round(wait / 60)) if wait else 15
         raise NomnomRateLimited(
             "the relay is throttling this network after too many failed "
-            "channel lookups. wait about 15 minutes and try again.",
+            f"channel lookups. wait about {mins} minute{'' if mins == 1 else 's'} and try again.",
+            retry_after=wait,
         )
-    # Malformed ids arrive as 400 (older relays sent 403); both stay specific.
     if status in (400, 403):
         raise NomnomError(f"relay refused feed request: {reason or '(no detail)'}")
     if status == 404:
@@ -382,9 +422,13 @@ def _raise_feed_error(status: int, body: bytes) -> NoReturn:
     if status == 409:
         raise NomnomError(f"relay returned 409: {reason or '(no detail)'}")
     if status == 413:
-        raise NomnomError("payload too large for relay")
+        raise NomnomError("that is too large for the relay (100 MB at most).")
+    if status in (502, 503):
+        raise NomnomTransportError(
+            f"the relay is having trouble ({reason or status}). try again in a moment."
+        )
     if status == 507:
-        raise NomnomError(
+        raise NomnomQuotaError(
             "your channel is full (the relay's storage quota is reached). "
             "delete some posts to make room.",
         )
@@ -529,10 +573,19 @@ def _post_path(feed_id: str, post_id: str, rev: int = 1) -> str:
 def _relay_put(relay: dict, auth_key: bytes, path: str, body: bytes) -> None:
     if len(body) > _RELAY_MAX_BODY:
         raise NomnomError(
-            f"payload too large for relay: {len(body)} > {_RELAY_MAX_BODY} bytes",
+            f"that is too large for the relay: {len(body) / 1048576:.0f} MB, "
+            f"and the limit is {_RELAY_MAX_BODY // 1048576} MB.",
         )
-    status, data = _feed_request(relay, auth_key, "PUT", path, body=body)
+    reply = _feed_request(relay, auth_key, "PUT", path, body=body)
+    status, data = reply
     if status == 204:
+        return
+    if (
+        status == 409
+        and reply.attempts > 1
+        and _decode_relay_reason(data) in ("post-exists", "blob-exists")
+    ):
+        # An earlier attempt got through and only its answer was lost.
         return
     _raise_feed_error(status, data)
 
