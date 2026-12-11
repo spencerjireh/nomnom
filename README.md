@@ -329,7 +329,7 @@ Each edit alphabetizes + dedupes the block and prints the diff. Conflicting kind
 
 ## Requirements
 
-Python 3.8+. macOS or Linux (Windows stock CPython lacks `curses`). Bundling works on any Python; the channel (`init` / `join`) additionally needs one built against OpenSSL 1.1+, which rules out macOS's `/usr/bin/python3`. The feed cache uses the standard library's `sqlite3`.
+Python 3.9+. macOS or Linux (Windows stock CPython lacks `curses`). Bundling works on any Python; the channel (`init` / `join`) additionally needs one built against OpenSSL 1.1+, which rules out macOS's `/usr/bin/python3`. The feed cache uses the standard library's `sqlite3`.
 
 ## Development
 
@@ -341,7 +341,7 @@ pytest
 
 Or with [uv](https://github.com/astral-sh/uv): `uv venv && uv pip install -r requirements-dev.txt && uv run pytest`.
 
-CI runs on macOS and Linux against Python 3.8 – 3.12.
+CI runs on macOS and Linux against Python 3.9 – 3.13.
 
 ## License
 

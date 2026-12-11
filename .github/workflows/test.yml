@@ -10,13 +10,31 @@ permissions:
   contents: read
 
 jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Install ruff and mypy
+        run: pip install "ruff>=0.9" "mypy>=1.13"
+      - name: Lint
+        run: ruff check nomnom tools tests
+      - name: Format
+        run: ruff format --check nomnom tools tests
+      - name: Type check
+        run: mypy
+      - name: nomnom.py matches the package
+        run: python tools/build_single.py --check
+
   test:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-latest]
-        python-version: ["3.8", "3.9", "3.10", "3.11", "3.12"]
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
 
     steps:
       - uses: actions/checkout@v6
@@ -26,8 +44,14 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Install dev dependencies
         run: pip install -r requirements-dev.txt
-      - name: Run tests
-        run: pytest -v
+      - name: Test the package
+        run: pytest -q
+      - name: Test the generated nomnom.py
+        run: pytest -q
+        env:
+          NOMNOM_TEST_TARGET: single
+      - name: Run the single file
+        run: python nomnom.py --help
 
   relay-worker:
     runs-on: ubuntu-24.04
