@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import curses
 import locale
 import os
 import sys
@@ -83,10 +82,8 @@ from .store import (
     _load_known_peers,
 )
 from .tui.app import (
-    _run_picker_loop,
-    _scan_to_nodes,
+    _run_home,
 )
-from .tui.state import _set_tui_active
 from .version import (
     __version__,
 )
@@ -715,7 +712,8 @@ bundle a repo for an LLM
   rebuild BUNDLE            recreate the files from a bundle
   register / unregister     edit the file-type lists
 
-with no arguments in a terminal, nomnom opens the interactive view.
+with no arguments in a terminal, nomnom opens the feed (b there goes to the
+bundler's file picker; `nomnom .` opens it directly).
 """
 
 
@@ -739,42 +737,7 @@ def main() -> int:
         return _dispatch_subcommand(sys.argv[1:])
 
     if len(sys.argv) == 1 and sys.stdin.isatty() and sys.stdout.isatty():
-        # Interactive home: the file picker on the current directory. Scan
-        # BEFORE curses so progress prints stay off the display and the
-        # empty-guard can bail without ever entering the picker loop.
-        root = Path.cwd()
-        if not root.name:
-            print(f"error: cannot derive a repo name from {root}", file=sys.stderr)
-            return 1
-        try:
-            print(f"scanning {root} ...", file=sys.stderr)
-            nodes, file_items = _scan_to_nodes(root)
-        except NomnomError as e:
-            print(f"error: {e}", file=sys.stderr)
-            return 1
-        if not file_items:
-            # A picker with no file nodes returns immediately and would
-            # busy-loop the driver; bail here instead. Git verbs live in the
-            # picker's `v` cycle, so point at their CLI form when there's
-            # nothing to pick in a git repo.
-            print("no files found after applying excludes.", file=sys.stderr)
-            if _is_inside_git_repo(root):
-                print(
-                    "  (for git context, run `nomnom commit` / `pr` / `item`.)",
-                    file=sys.stderr,
-                )
-            return 0
-        _set_tui_active(True)
-        try:
-            curses.wrapper(_run_picker_loop, root, nodes)
-        except KeyboardInterrupt:
-            return 130
-        except NomnomError as e:
-            print(f"error: {e}", file=sys.stderr)
-            return 1
-        finally:
-            _set_tui_active(False)
-        return 0
+        return _run_home(Path.cwd())
 
     if "--copy" in sys.argv[1:]:
         return _refuse_copy_bare()
